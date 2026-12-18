@@ -306,6 +306,7 @@ const SEARCH: &[(NavPage, &str, &str)] = &[
     (Voice, "Speech engine", "tts voice model"),
     (Voice, "Personality", "persona expressive speech"),
     (Voice, "Voice preview", "test"),
+    (Voice, "Voice speed test", "performance benchmark silent"),
     (Voice, "Voice cloning", "record profiles import"),
     (Vocabulary, "Saved terms", "sounds like corrections csv"),
     (Skills, "Personal", "import bundled skills"),

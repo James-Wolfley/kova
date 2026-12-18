@@ -331,11 +331,7 @@ impl FishS2SidecarTts {
         }
         let bin = find_native_engine(paths, "s2").ok_or_else(|| {
             VoiceError::Tts(
-                if cfg!(windows) {
-                    "Missing s2.exe. See windows.md for licensing and installation."
-                } else {
-                    "Fish S2 Pro native engine (`s2`) not installed. Run ./scripts/build-tts-engines.sh s2 for license and build instructions."
-                }.into(),
+                "The Fish voice helper is missing. Choose Kokoro or Orpheus in Voice to set up speech inside Kova.".into(),
             )
         })?;
 

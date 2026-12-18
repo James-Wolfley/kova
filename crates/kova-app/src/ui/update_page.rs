@@ -67,11 +67,7 @@ pub(super) fn view_updates(state: &UiState, k: &Kit, page: El) -> El {
     } else {
         &panel.status.message
     };
-    let install = if cfg!(windows) {
-        "Update kova.exe and its DLLs in this writable folder. Restart Kova and its service afterward."
-    } else {
-        "Check again and replace ~/.local/bin/kova if a newer release is available."
-    };
+    let install = "Install a newer version if available. Then select Quit Kova in the sidebar and open Kova again.";
     page.child(section_card("Kova updates", vec![
         setting_row(&format!("Running Kova {} · {}", env!("CARGO_PKG_VERSION"), updates::target()), info,
             action("Check now", Action::Check, ready, false), k),
@@ -86,13 +82,13 @@ pub(super) fn view_updates(state: &UiState, k: &Kit, page: El) -> El {
             action(if mode == Mode::Off { "Enable" } else { "Disable" },
                 Action::Schedule { mode: if mode == Mode::Off { Mode::Check } else { Mode::Off } },
                 ready || mode != Mode::Off, false), k),
-        setting_row("Automatic installs", "Install verified releases during daily checks. Restart Kova and its service to use the new binary.",
+        setting_row("Automatic installs", "Install verified updates during daily checks. Select Quit Kova and reopen the app to use the new version.",
             action(if mode == Mode::Install { "Stop installs" } else { "Enable installs" },
                 Action::Schedule { mode: if mode == Mode::Install { Mode::Check } else { Mode::Install } },
                 ready && mode != Mode::Off, mode != Mode::Install), k),
         setting_row("Install latest", install,
             action("Install", Action::Apply, ready, true), k),
-        setting_row("Previous version", "Restore the saved release and disable daily checks. Restart Kova and its service after rollback.",
+        setting_row("Previous version", "Restore the saved version and turn off daily checks. Then select Quit Kova and reopen the app.",
             action("Roll back", Action::Rollback, true, true), k),
     ], k))
 }

@@ -64,7 +64,7 @@ mod running {
     pub(crate) fn ensure_current() -> Result<()> {
         ensure!(
             IMAGE.get() == Some(&identity(&std::env::current_exe()?)?),
-            "Restart Kova and its service before checking for updates"
+            "Select Quit Kova and reopen the app before checking for updates."
         );
         Ok(())
     }
@@ -441,9 +441,9 @@ pub(super) fn recover(dir: &Path, root: &Path) -> Result<Option<&'static str>> {
     }
     // Leave the journal retryable until the opt-out has also been persisted.
     let message = if committed {
-        "Verified the completed swap. Daily updates disabled. Restart Kova and its service."
+        "Update verified. Daily updates are off. Select Quit Kova and reopen the app."
     } else {
-        "Restored the installation from before the interrupted swap. Daily updates disabled. Restart Kova and its service."
+        "Restored the previous version after an interrupted update. Daily updates are off. Select Quit Kova and reopen the app."
     };
     let mut state = super::status_in(dir)?;
     state.mode = super::Mode::Off;

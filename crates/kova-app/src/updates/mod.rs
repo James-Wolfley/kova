@@ -282,7 +282,7 @@ fn execute(paths: &KovaPaths, action: Option<Action>) -> Result<String> {
             state.mode = Mode::Off;
             state.save(&dir)?;
             install::rollback(&dir, &path)?;
-            state.message = "Previous release restored. Restart Kova and its service.".into();
+            state.message = "Previous version restored. Select Quit Kova and reopen the app.".into();
             state.save(&dir)?;
             Ok(state.message)
         }
@@ -334,7 +334,7 @@ fn check(dir: &Path, apply: bool, channel: Channel) -> Result<String> {
     #[cfg(windows)]
     install::apply(dir, &path, &release, input, backend() == "cuda")?;
     Ok(format!(
-        "Installed Kova {version}. Restart Kova and its service."
+        "Installed Kova {version}. Select Quit Kova and reopen the app."
     ))
 }
 

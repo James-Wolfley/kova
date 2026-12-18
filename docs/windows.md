@@ -2,12 +2,8 @@
 
 Extract the entire archive to a permanent folder your account can write to.
 Keep the DLLs beside `kova.exe`. Kova needs write access there to update itself.
-Windows builds currently lack a publisher signature. Before extraction,
-run `Get-FileHash .\kova-windows-x64-vulkan.zip -Algorithm SHA256` in PowerShell.
-Compare the hash with the `sha256:` digest beside the ZIP on the matching
-[GitHub release](https://github.com/James-Wolfley/kova/releases).
-Stop if the digest is missing or differs. This checks the download against
-GitHub's copy. If SmartScreen offers
+Windows builds currently lack a publisher signature. [Check the ZIP](alpha.md#windows-x64)
+before extraction. If SmartScreen offers
 **More info → Run anyway**, that choice applies to this launch. If Smart App
 Control or an administrator blocks the app, leave those protections enabled.
 Kova cannot guarantee installation on those systems.
@@ -20,14 +16,8 @@ choose **Use local file** and supply the [pinned baseline ZIP or EXE](opencode-b
 Use the model installer for local recognition and Kokoro speech. Allow desktop
 apps microphone access in Windows privacy settings.
 
-```powershell
-.\kova.exe chat
-.\kova.exe ctl status --json
-.\kova.exe ctl listen-now
-.\kova.exe ctl say "What is running?"
-.\kova.exe service logs -n 50
-.\kova.exe service stop
-```
+Use **Voice → Voice preview** to listen to a sample or check speed silently.
+To stop Kova completely, choose **Quit Kova** at the bottom of the sidebar.
 
 `service enable` adds the current executable to the current user's Run key.
 `service disable` removes that entry. The daemon runs in your desktop session.

@@ -30,6 +30,7 @@ mod memory;
 mod panel;
 mod recommendations;
 mod setup;
+mod speed_test;
 mod system;
 mod tasks;
 use crate::voice_preview;
@@ -86,6 +87,7 @@ pub struct UiState {
     pub vocab_term: TextEdit,
     pub vocab_sounds_like: TextEdit,
     pub test_speech: TextEdit,
+    speed_test: speed_test::State,
     answers: HashMap<String, TextEdit>,
     pub brain_dir_synced: bool,
     pub wake_phrases_synced: bool,
@@ -211,6 +213,7 @@ impl Default for UiState {
             vocab_term: TextEdit::new(""),
             vocab_sounds_like: TextEdit::new(""),
             test_speech: TextEdit::new(""),
+            speed_test: Default::default(),
             answers: HashMap::new(),
             brain_dir_synced: false,
             wake_phrases_synced: false,
@@ -2548,7 +2551,7 @@ fn connections_page(state: &UiState, k: &Kit, _overlays: &mut Vec<El>, mut page:
     let snap = &state.snapshot;
     page = page.child(page_header(
         "Connections",
-        "Pair an OpenCode server with a link from opencode pair.",
+        "Use setup to connect on this computer, or paste a one-time pairing link.",
         k,
     ));
 
@@ -2569,7 +2572,7 @@ fn connections_page(state: &UiState, k: &Kit, _overlays: &mut Vec<El>, mut page:
                 )
                 .child(
                     TextInput::new(&state.pair_link)
-                        .placeholder("Paste opencode pair link or http://127.0.0.1:4096")
+                        .placeholder("Paste a pairing link or server address")
                         .on_edit(|s: &mut UiState| &mut s.pair_link)
                         .build(k)
                         .grow(1.0),
@@ -2610,7 +2613,7 @@ fn connections_page(state: &UiState, k: &Kit, _overlays: &mut Vec<El>, mut page:
     let mut conn_rows = Vec::new();
     if snap.config.connections.is_empty() {
         conn_rows.push(
-            text("No servers paired yet. Run opencode pair and paste the link above.")
+            text("No connections yet. Open System → Preferences → Run setup to get started.")
                 .font(k.ty.caption())
                 .color(k.c.text_muted),
         );
@@ -3340,13 +3343,11 @@ fn voice_page(state: &UiState, k: &Kit, overlays: &mut Vec<El>, mut page: El) ->
                 k,
             ));
             tts_rows.push(setting_row(
-                "Vulkan executable",
+                "Fish voice helper",
                 if snap.native_engines.s2_installed {
-                    "Kova found the s2 executable."
-                } else if cfg!(windows) {
-                    "See windows.md for the Fish Audio Research License and s2.exe setup."
+                    "Kova found the Fish voice helper."
                 } else {
-                    "Run ./scripts/build-tts-engines.sh s2 for Fish Audio Research License and build instructions."
+                    "Fish needs a separate helper. Choose Kokoro or Orpheus for setup inside Kova."
                 },
                 Badge::new(if snap.native_engines.s2_installed {
                     "Installed"
@@ -3651,9 +3652,13 @@ fn voice_page(state: &UiState, k: &Kit, overlays: &mut Vec<El>, mut page: El) ->
                 .key("test-voice"),
         );
 
+    let mut preview_rows = vec![test_row];
+    if cfg.tts.backend != TtsBackendKind::RemoteOpenAi || state.speed_test.running.is_some() {
+        preview_rows.push(speed_test::view(state, k, missing_tts.is_empty()));
+    }
     page = page
         .child(section_card("Voice", tts_rows, k))
-        .child(section_card("Voice preview", vec![test_row], k));
+        .child(section_card("Voice preview", preview_rows, k));
 
     // Saved voices for Fish S2 Pro
     let mut clone_rows = vec![
@@ -6405,6 +6410,7 @@ mod tests {
                     assert_eq!(rt.find(&format!("setting-{label}")).is_some(), visible, "{label}");
                 }
                 let (x, y) = rt.find("test-voice").unwrap();
+                assert!(rt.find("test-speed").is_some());
                 rt.pointer_down(x, y);
                 rt.pointer_up(x, y);
                 rt.frame(0.);

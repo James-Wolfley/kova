@@ -1,3 +1,5 @@
+#![cfg_attr(all(windows, feature = "ui", not(test)), windows_subsystem = "windows")]
+
 mod brain_project;
 mod context_capture;
 mod daemon;
@@ -167,6 +169,19 @@ enum OverlayCtlAction {
 }
 
 fn main() -> Result<()> {
+    #[cfg(all(windows, feature = "ui"))]
+    {
+        use windows_sys::Win32::System::Console::*;
+        // Explorer launches must never create a console. Preserve redirected
+        // handles for automation and reuse the caller's console for CLI tools.
+        if std::env::args_os().len() > 1 {
+            unsafe {
+                if GetStdHandle(STD_OUTPUT_HANDLE).is_null() {
+                    AttachConsole(ATTACH_PARENT_PROCESS);
+                }
+            }
+        }
+    }
     #[cfg(windows)]
     updates::remember_executable();
     let cli = Cli::parse();
@@ -191,7 +206,19 @@ fn main() -> Result<()> {
         Some(Command::Tts(tts)) => tts.run(&paths),
         None => {
             // Hex-style default launch: ensure the background daemon is running, then open the Control Panel.
-            ensure_daemon_started(&paths)?;
+            if let Err(error) = ensure_daemon_started(&paths) {
+                #[cfg(windows)]
+                unsafe {
+                    use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR};
+                    MessageBoxW(
+                        std::ptr::null_mut(),
+                        windows_sys::w!("Kova couldn't start. Make sure you extracted the entire ZIP into a folder you can write to, then open Kova again."),
+                        windows_sys::w!("Kova"),
+                        MB_ICONERROR,
+                    );
+                }
+                return Err(error);
+            }
             launch_ui(paths)
         }
         Some(Command::Daemon) => {

@@ -452,7 +452,7 @@ pub(super) fn card(state: &UiState, k: &Kit) -> El {
         let wizard = state.panel.wizard == Some(1);
         rows.push(setting_row(
             "Pair with a link",
-            "Run opencode pair on the server and paste its one-time link.",
+            "Paste the one-time link from the person who manages your OpenCode server.",
             Button::new(if wizard && setup.pair {
                 "Hide pairing"
             } else {

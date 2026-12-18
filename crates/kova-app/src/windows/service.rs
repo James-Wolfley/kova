@@ -71,11 +71,11 @@ pub fn start_service(paths: &KovaPaths) -> Result<()> {
             return Ok(());
         }
         if let Some(status) = child.try_wait()? {
-            bail!("daemon exited ({status}), see `kova service logs`");
+            bail!("Kova stopped during startup ({status}). Check that you extracted the entire ZIP.");
         }
         std::thread::sleep(Duration::from_millis(100));
     }
-    bail!("daemon did not respond in 15 seconds, see `kova service logs`")
+    bail!("Kova took too long to start. Close it and try again.")
 }
 
 pub fn stop_service(paths: &KovaPaths) -> Result<()> {

@@ -316,7 +316,7 @@ fn load_cloned_voice_profile(paths: &KovaPaths, id: &str) -> Option<ClonedVoiceP
     ClonedVoiceProfile::load(&meta)
 }
 
-fn build_speak_request(cfg: &KovaConfig, text: String) -> Result<SpeakRequest, String> {
+pub fn build_speak_request(cfg: &KovaConfig, text: String) -> Result<SpeakRequest, String> {
     let mut req = SpeakRequest::simple(text, cfg.tts.voice.clone(), cfg.tts.expressive);
     let paths = KovaPaths::resolve();
 
@@ -1401,7 +1401,7 @@ async fn run_voice_actor(
                             if rt.speaker_verifier.is_none() {
                                 let _ = events
                                     .send(VoiceEvent::SpeakerEnrollmentDone(Err(
-                                        "Speaker verifier model not installed. Run ./scripts/fetch-models.sh."
+                                        "Download the speaker verification model in System → Models."
                                             .into(),
                                     )))
                                     .await;

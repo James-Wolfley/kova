@@ -162,11 +162,11 @@ async fn run(cli: &Path, args: &[&str]) -> Result<String> {
     cmd.creation_flags(0x08000000);
     let out = tokio::time::timeout(Duration::from_secs(25), cmd.output())
         .await
-        .context("OpenCode timed out. Check opencode service status or use a pairing link.")?
+        .context("OpenCode took too long to respond. Reopen OpenCode and try again or use a pairing link.")?
         .context("Could not run the selected OpenCode CLI. Try a pairing link.")?;
     ensure!(
         out.status.success(),
-        "OpenCode could not complete setup. Check opencode service status or use a pairing link."
+        "OpenCode could not complete setup. Reopen OpenCode and try again or use a pairing link."
     );
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
 }
