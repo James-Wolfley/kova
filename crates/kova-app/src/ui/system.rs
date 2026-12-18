@@ -391,6 +391,7 @@ impl SystemState {
 }
 impl UiState {
     pub(super) fn check_system(&mut self, logs: bool) {
+        self.refresh_managed();
         let Some(handle) = self.ui_handle.clone() else {
             return;
         };
@@ -517,7 +518,6 @@ pub(super) struct Hardware {
     pub(super) gpu: Option<(String, u64)>,
     disk: String,
     audio_ready: bool,
-    opencode: bool,
 }
 impl Hardware {
     pub fn detect() -> Self {
@@ -562,7 +562,6 @@ impl Hardware {
                 let (inputs, outputs) = kova_voice::list_audio_devices();
                 !inputs.is_empty() && !outputs.is_empty()
             },
-            opencode: command("opencode", &["--version"]).is_some(),
         }
     }
 }
@@ -638,11 +637,7 @@ fn health(state: &UiState, k: &Kit) -> El {
                 } else {
                     "Check PipeWire and install pw-cli for audio checks."
                 },
-                if hw.opencode {
-                    "OpenCode installed"
-                } else {
-                    "Install OpenCode or pair a remote server."
-                },
+                state.opencode_summary(),
                 hw.voice_summary(state)
             ),
             k,
@@ -768,6 +763,9 @@ pub(super) fn wizard(state: &UiState, step: usize, k: &Kit, overlays: &mut Vec<E
                 })
                 .on_press(move |s: &mut UiState, tx: &mut Tx| {
                     s.panel.wizard = next;
+                    if next == Some(1) {
+                        s.refresh_managed();
+                    }
                     s.notice = None;
                     tx.scroll_to_instant("setup", 0., 0.);
                     if next.is_none() {
@@ -1560,7 +1558,6 @@ mod tests {
                 gpu: Some(("Test GPU".into(), 8 << 30)),
                 disk: String::new(),
                 audio_ready: true,
-                opencode: true,
             });
             let mut rt = rune::Runtime::new(state, view, (890., 530.), rune::Env::new(dark, 1.0));
             rt.frame(0.);

@@ -20,6 +20,7 @@ mod overlay;
 mod tray;
 #[cfg(feature = "ui")]
 mod ui;
+mod local_opencode;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};

@@ -4,6 +4,8 @@ pub(super) const MANAGED: &str = "@managed";
 
 #[derive(serde::Deserialize)]
 struct Status {
+    #[serde(default)]
+    local: crate::local_opencode::Local,
     installed: bool,
     running: bool,
     selected: bool,
@@ -15,6 +17,7 @@ struct Status {
 }
 
 pub(super) enum Choice {
+    Local(crate::local_opencode::Local),
     Install(Option<String>),
     Upgrade,
     Start,
@@ -40,6 +43,29 @@ impl Setup {
 }
 
 impl UiState {
+    pub(super) fn opencode_summary(&self) -> &'static str {
+        let Some(status) = &self.setup.status else {
+            return "Check OpenCode status in Brain setup.";
+        };
+        if status.selected && status.running {
+            "Managed OpenCode is running."
+        } else if !self.snapshot.config.connections.is_empty() {
+            "Saved OpenCode connection found."
+        } else if status.installed {
+            "Managed OpenCode is installed. Resume it in setup."
+        } else if status.local.incompatible {
+            "Local OpenCode needs an update. Kova requires 2.6 or later in V2."
+        } else if status.local.running.is_some() {
+            "A local OpenCode service is listening."
+        } else if status.local.cli.is_some() {
+            "OpenCode CLI found. Start it in setup."
+        } else if status.local.configured {
+            "OpenCode settings found. Pair with a link or install the CLI."
+        } else {
+            "Install managed OpenCode or pair a server in setup."
+        }
+    }
+
     pub(super) fn managed_selected(&self) -> bool {
         self.snapshot.config.brain.connection_id.as_deref() == Some(MANAGED)
     }
@@ -62,6 +88,9 @@ impl UiState {
 
     fn confirm_switch(&mut self) {
         match self.setup.confirm.take() {
+            Some(Choice::Local(local)) => {
+                self.request_managed("pair-local", serde_json::to_string(&local).ok())
+            }
             Some(Choice::Install(source)) => self.request_managed("install", source),
             Some(Choice::Upgrade) => self.request_managed("upgrade", None),
             Some(Choice::Start) => self.request_managed("start", None),
@@ -104,13 +133,17 @@ pub(super) async fn dispatch(
         Err(_) => Err("No reply from Kova. Refresh status before retrying.".into()),
     };
     handle.update(move |s, _| {
+        let pairing = s.setup.pending == Some("pair-local");
         let switching = s.setup.switching();
         s.setup.pending = None;
         match result {
             Ok(status) => {
                 if switching {
                     s.setup.local = false;
-                    s.setup.pair = !status.selected;
+                    s.setup.pair = !status.selected && !pairing;
+                    if pairing {
+                        s.notice = Some(("Local OpenCode connected. Review your Brain and model next.".into(), false));
+                    }
                     if status.selected && status.running {
                         s.refresh_connection_debounced(Some(MANAGED.into()));
                     }
@@ -132,6 +165,16 @@ pub(super) async fn dispatch(
 fn confirmation(state: &UiState, choice: &Choice, k: &Kit) -> El {
     let project = &state.snapshot.config.brain.project_dir;
     let destination = match choice {
+        Choice::Local(local) => {
+            let cli = local.cli.as_deref().unwrap_or(Path::new("opencode"));
+            let effect = if state.snapshot.config.connections.is_empty() && state.snapshot.config.brain.connection_id.is_none() {
+                "This will become your first Brain."
+            } else {
+                "Your current Brain will stay selected."
+            };
+            let target = local.running.as_deref().unwrap_or("the local service");
+            format!("Run {} to connect to {target}? Kova can start OpenCode if needed and reuse a saved pairing or request a new link. This uses the server's accounts and settings. {effect}", cli.display())
+        }
         Choice::Server(id) => format!(
             "Start a new conversation on {} in {}? Choose a model after switching.",
             state.server_name(id),
@@ -153,7 +196,7 @@ fn confirmation(state: &UiState, choice: &Choice, k: &Kit) -> El {
         .child(text(destination).font(k.ty.ui_medium).color(k.c.text_base).wrap())
         .child(hint("Each conversation and its accounts stay on the original server. Managed OpenCode has a separate local working notebook. Kova's local Chat log stays shared.", k))
         .child(row().gap(8.)
-            .child(Button::new("Confirm switch").variant(ButtonVariant::Contrast)
+            .child(Button::new(if matches!(choice, Choice::Local(_)) { "Connect locally" } else { "Confirm switch" }).variant(ButtonVariant::Contrast)
                 .on_press(UiState::confirm_switch).build(k).key("brain-confirm"))
             .child(Button::new("Cancel").on_press(|s: &mut UiState| s.setup.confirm = None)
                 .build(k).key("brain-cancel")))
@@ -165,7 +208,12 @@ fn install(state: &UiState, status: &Status, k: &Kit) -> El {
         return controls
             .child(
                 Button::new("Download and install")
-                    .variant(ButtonVariant::Contrast)
+                    .variant(if state.setup.status.as_ref().is_some_and(|s| s.local.cli.is_some())
+                        || !state.snapshot.config.connections.is_empty() {
+                        ButtonVariant::Ghost
+                    } else {
+                        ButtonVariant::Contrast
+                    })
                     .on_press(|s: &mut UiState| s.setup.confirm = Some(Choice::Install(None)))
                     .build(k)
                     .key("brain-download"),
@@ -256,11 +304,17 @@ fn open_folder(state: &mut UiState) {
 pub(super) fn card(state: &UiState, k: &Kit) -> El {
     let setup = &state.setup;
     if let Some(choice) = &setup.confirm {
-        return section_card("Switch Brain", vec![confirmation(state, choice, k)], k);
+        let title = if matches!(choice, Choice::Local(_)) { "Connect local OpenCode" } else { "Switch Brain" };
+        return section_card(title, vec![confirmation(state, choice, k)], k);
     }
     let brain = &state.snapshot.config.brain;
     let managed = state.managed_selected();
     let mut rows = vec![];
+    let local = setup.status.as_ref().map(|s| &s.local);
+    let saved = &state.snapshot.config.connections;
+    let matching = local.and_then(|l| l.running.as_deref()).and_then(|url| {
+        saved.iter().find(|c| crate::local_opencode::same_server(url, &c.base_url))
+    });
     if let Some(id) = &brain.connection_id {
         rows.push(setting_row(
             &format!("Current Brain: {}", state.server_name(id)),
@@ -273,8 +327,47 @@ pub(super) fn card(state: &UiState, k: &Kit) -> El {
             k,
         ));
     }
+    if !managed && !setup.switching() {
+        if let Some(conn) = brain.connection_id.as_deref().and_then(|id| state.snapshot.config.connection(id)).or(matching).or_else(|| saved.first()) {
+            let online = state.snapshot.inventories.iter().any(|i| i.connection_id == conn.id && i.connected);
+            let id = conn.id.clone();
+            rows.push(setting_row(
+                &format!("{} · {}", conn.name, if online { "Connected" } else { "Saved connection" }),
+                if online { "Your server is ready. Choose a model in Brain settings." }
+                else { "Check that OpenCode is running, then retry with your saved credentials." },
+                Button::new(if online { "Refresh models" } else { "Reconnect" })
+                    .on_press(move |s: &mut UiState| s.refresh_connection_debounced(Some(id.clone())))
+                    .build(k).key("brain-reconnect"), k,
+            ));
+        }
+        if let Some(local) = local.filter(|_| matching.is_none()) {
+            if local.incompatible {
+                rows.push(hint("Kova requires OpenCode 2.x starting at 2.6.0. Update your service or use managed OpenCode.", k));
+            } else if local.cli.is_some() {
+                let local = local.clone();
+                let running = local.running.is_some();
+                rows.push(setting_row(
+                    if running { "OpenCode is running on this computer" } else { "OpenCode CLI found" },
+                    if running { "Connect to use your existing providers and settings." }
+                    else { "Kova can start the local service and verify compatibility." },
+                    Button::new(if running { "Connect locally" } else { "Start and connect" })
+                        .disabled(setup.pending.is_some())
+                        .variant(if saved.is_empty() && !setup.status.as_ref().is_some_and(|s| s.installed) { ButtonVariant::Contrast } else { ButtonVariant::Ghost })
+                        .on_press(move |s: &mut UiState| s.setup.confirm = Some(Choice::Local(local.clone())))
+                        .build(k).key("brain-connect-local"), k,
+                ));
+            } else if local.running.is_some() || local.configured {
+                rows.push(hint(if local.running.is_some() {
+                    "A local OpenCode service is listening. Use a pairing link or add the OpenCode CLI to PATH."
+                } else {
+                    "OpenCode settings found, but no CLI. Use a pairing link or install OpenCode V2."
+                }, k));
+            }
+        }
+    }
     let description = match setup.pending {
         Some("install") => "Installing and verifying OpenCode…",
+        Some("pair-local") => "Connecting to local OpenCode and checking models…",
         Some("upgrade") => "Updating managed OpenCode and checking history…",
         Some("start") => "Starting managed OpenCode…",
         Some("stop") => "Returning to paired OpenCode…",
@@ -286,11 +379,12 @@ pub(super) fn card(state: &UiState, k: &Kit) -> El {
             Some(s) if !s.download => {
                 "Provide a compatible OpenCode executable for Kova to verify."
             }
-            Some(_) => "Kova runs a private copy of OpenCode on this computer.",
+            Some(_) => "Kova runs a private copy with separate accounts, settings and history.",
             None => "Managed status unavailable.",
         },
     };
-    let title = if brain.connection_id.is_none() {
+    let title = if setup.status.is_some() && brain.connection_id.is_none() && saved.is_empty()
+        && !local.is_some_and(|l| l.cli.is_some() || l.running.is_some()) {
         "Managed by Kova (recommended)"
     } else {
         "Managed by Kova"
@@ -357,8 +451,8 @@ pub(super) fn card(state: &UiState, k: &Kit) -> El {
     if !managed && !setup.switching() {
         let wizard = state.panel.wizard == Some(1);
         rows.push(setting_row(
-            "Connect existing OpenCode",
-            "Keep your server's accounts and settings.",
+            "Pair with a link",
+            "Run opencode pair on the server and paste its one-time link.",
             Button::new(if wizard && setup.pair {
                 "Hide pairing"
             } else {
@@ -396,6 +490,7 @@ mod tests {
 
     fn status(installed: bool, selected: bool) -> Status {
         Status {
+            local: Default::default(),
             installed,
             selected,
             running: selected,
@@ -403,6 +498,49 @@ mod tests {
             error: None,
             download: true,
             upgrade_available: false,
+        }
+    }
+
+    #[test]
+    fn local_discovery_requires_consent_and_never_replaces_a_saved_brain() {
+        for dark in [true, false] {
+            for running in [true, false] {
+                let mut state = UiState::default();
+                state.panel.wizard = Some(1);
+                state.connected_to_daemon = true;
+                let (tx, rx) = std_mpsc::channel();
+                state.cmd_tx = Some(tx);
+                let mut initial = status(false, false);
+                let path = if cfg!(windows) { r"C:\Program Files\OpenCode\opencode.exe" } else { "/opt/opencode" };
+                initial.local.cli = Some(path.into());
+                initial.local.running = running.then(|| "http://127.0.0.1:4000".into());
+                state.setup.status = Some(initial);
+                let mut rt = rune::Runtime::new(state, view, (890., 530.), rune::Env::new(dark, 1.));
+                rt.frame(0.);
+                click(&mut rt, "brain-connect-local");
+                click(&mut rt, "brain-cancel");
+                click(&mut rt, "brain-connect-local");
+                assert!(rx.try_recv().is_err());
+                click(&mut rt, "brain-confirm");
+                assert!(matches!(rx.try_recv(), Ok((ControlRequest::ManagedBrain { action, source }, _))
+                    if action == "pair-local" && source.as_deref().and_then(|s| serde_json::from_str::<crate::local_opencode::Local>(s).ok())
+                        .is_some_and(|l| l.cli.as_deref() == Some(Path::new(path)) && l.running.is_some() == running)));
+                assert!(rt.find("brain-connect-local").is_none());
+                assert!(rt.find("brain-download").is_none());
+            }
+            let mut state = preview_state(NavPage::Brain);
+            let (tx, rx) = std_mpsc::channel();
+            state.cmd_tx = Some(tx);
+            let mut initial = status(false, false);
+            initial.local.cli = Some("opencode".into());
+            initial.local.running = Some("http://127.0.0.1:4000".into());
+            state.setup.status = Some(initial);
+            state.snapshot.config.connections[0].base_url = "http://localhost:4000".into();
+            let mut rt = rune::Runtime::new(state, view, (980., 760.), rune::Env::new(dark, 1.));
+            rt.frame(0.);
+            assert!(rt.find("brain-connect-local").is_none());
+            click(&mut rt, "brain-reconnect");
+            assert!(matches!(rx.try_recv(), Ok((ControlRequest::RefreshInventory { .. }, _))));
         }
     }
 

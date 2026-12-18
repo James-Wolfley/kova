@@ -882,20 +882,18 @@ impl DaemonCore {
             }
         };
         let mut inv = client.fetch_inventory(&conn_id, dir.as_deref()).await;
-        // A cold managed server may initially return only built-in models.
+        // A cold local server may initially return no models or only built-ins.
         // Retry the read without changing the user's selection or blocking
         // attachment indefinitely if a provider really is unavailable.
-        if conn_id == managed::ID
+        if (conn_id == managed::ID || inv.models.is_empty())
             && inv.connected
             && let Some(directory) = dir.as_deref()
         {
-            let model = self.inner.read().await.config.brain.model.clone();
-            if let Some(model) = model {
+            let brain = self.inner.read().await.config.brain.clone();
+            if brain.connection_id.as_deref() == Some(&conn_id) {
                 let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
-                while !inv
-                    .models
-                    .iter()
-                    .any(|m| m.provider_id == model.provider_id && m.model_id == model.model_id)
+                while inv.models.is_empty() || brain.model.as_ref().is_some_and(|model|
+                    !inv.models.iter().any(|m| m.provider_id == model.provider_id && m.model_id == model.model_id))
                 {
                     let Ok(Ok(models)) = tokio::time::timeout_at(deadline, async {
                         tokio::time::sleep(Duration::from_millis(250)).await;
@@ -1126,7 +1124,8 @@ impl DaemonCore {
                 brain_project_ready: is_brain_project_ready(&inner.config.brain.project_dir),
             }
         };
-        let _ = self.snapshot_tx.send(snap);
+        // Keep the latest pairing and inventory even with no panel or tray subscribed.
+        self.snapshot_tx.send_replace(snap);
     }
 
     async fn record_turn(&self, role: TurnRole, text: String) -> u64 {

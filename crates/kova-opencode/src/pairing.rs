@@ -5,6 +5,15 @@ use serde::Deserialize;
 use thiserror::Error;
 use url::Url;
 
+pub(crate) fn http_builder(base: &url::Url) -> reqwest::ClientBuilder {
+    let builder = reqwest::Client::builder().redirect(Policy::none());
+    if matches!(base.host_str(), Some("localhost" | "127.0.0.1" | "[::1]")) {
+        builder.no_proxy()
+    } else {
+        builder
+    }
+}
+
 #[derive(Debug, Error)]
 pub enum OpenCodeError {
     #[error("invalid URL or pairing input: {0}")]
@@ -133,16 +142,14 @@ fn canonical_base(url: &Url) -> Result<Url, OpenCodeError> {
 /// the V2 version, projects and session list before returning.
 pub async fn redeem_and_verify(pair_input: &str) -> Result<PairedServer, OpenCodeError> {
     let candidates = parse_pair_candidates(pair_input)?;
-    let http = reqwest::Client::builder()
-        .redirect(Policy::none())
-        .timeout(std::time::Duration::from_secs(10))
-        .build()?;
-
     let mut last_err: Option<OpenCodeError> = None;
 
     for (base, code) in candidates {
         let base_str = base.as_str().trim_end_matches('/').to_string();
         let token = if let Some(code) = code {
+            let http = http_builder(&base)
+                .timeout(std::time::Duration::from_secs(10))
+                .build()?;
             let redeem_url = format!("{base_str}/auth/connect/{code}");
             match http
                 .get(&redeem_url)

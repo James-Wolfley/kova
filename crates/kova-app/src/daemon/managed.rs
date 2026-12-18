@@ -275,6 +275,55 @@ impl DaemonCore {
         Ok(())
     }
 
+    async fn pair_local(&self, source: Option<String>) -> Result<()> {
+        let local = crate::local_opencode::discover(self.paths.data_dir.clone()).await;
+        let expected: crate::local_opencode::Local = serde_json::from_str(source.as_deref().context("Refresh status and confirm the CLI path.")?)?;
+        let cli = local.cli.context("OpenCode CLI no longer found. Refresh status.")?;
+        ensure!(expected.cli.as_deref() == Some(cli.as_path()) && expected.running == local.running && !local.incompatible,
+            "OpenCode location changed. Refresh status and confirm the new path.");
+        ensure!(!selected(&self.inner.read().await.config), "Return to paired mode first.");
+        let base = crate::local_opencode::start(&cli).await?;
+        if let Some(expected) = local.running {
+            ensure!(expected == base, "The service address changed. Refresh status and confirm again.");
+        }
+        let saved = self.inner.read().await.config.connections.iter()
+            .find(|c| crate::local_opencode::same_server(&c.base_url, &base)).cloned();
+        if let Some(conn) = saved {
+            let client = OpenCodeClient::new(&conn.base_url, load_token(&self.paths, &conn.id)?)?;
+            client.check_compatibility().await.context("Check your saved pairing in Connections.")?;
+            self.attach_connection(&conn).await;
+            self.publish_snapshot().await;
+            return Ok(());
+        }
+        let paired = crate::local_opencode::pair(&cli, &base).await?;
+        let conn = {
+            let mut inner = self.inner.write().await;
+            ensure!(!selected(&inner.config), "Return to paired mode first.");
+            ensure!(!inner.config.connections.iter().any(|c|
+                crate::local_opencode::same_server(&c.base_url, &paired.base_url)),
+                "This server is already paired. Refresh its connection in Connections.");
+            let mut next = inner.config.clone();
+            let mut name = "Local OpenCode".to_owned();
+            let mut number = 1;
+            while next.connection(&slugify(&name)).is_some() || self.paths.token_file(&slugify(&name)).try_exists()? {
+                number += 1;
+                name = format!("Local OpenCode {number}");
+            }
+            let conn = ServerConnection { id: slugify(&name), name, base_url: paired.base_url };
+            next.upsert_connection(conn.clone());
+            save_token(&self.paths, &conn.id, paired.token.as_deref().context("Missing pairing token")?)?;
+            if let Err(error) = next.save(&self.paths) {
+                let _ = delete_token(&self.paths, &conn.id);
+                return Err(error.into());
+            }
+            inner.config = next;
+            conn
+        };
+        self.attach_connection(&conn).await;
+        self.publish_snapshot().await;
+        Ok(())
+    }
+
     async fn manage(
         &self,
         state: &mut Supervisor,
@@ -283,6 +332,7 @@ impl DaemonCore {
     ) -> Result<()> {
         ensure!(!state.closing, "Kova is shutting down");
         match action {
+            "pair-local" => return self.pair_local(source).await,
             "status" => {
                 if state.installed.is_none() {
                     state.installed = Some(verified(self.runtime_dir()).await.is_ok());
@@ -328,7 +378,9 @@ impl DaemonCore {
                 message: format!("{err:#}"),
             };
         }
+        let local = crate::local_opencode::discover(self.paths.data_dir.clone()).await;
         let status = json!({
+            "local": local,
             "supported": true,
             "selected": selected(&self.inner.read().await.config),
             "project": project(&self.paths),

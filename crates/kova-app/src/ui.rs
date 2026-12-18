@@ -2581,12 +2581,13 @@ fn connections_page(state: &UiState, k: &Kit, _overlays: &mut Vec<El>, mut page:
                 .justify_between()
                 .center_y()
                 .child(
-                    text("Tokens are stored in owner-only 0600 files under ~/.local/state/kova/tokens/.")
+                    text("Kova saves the pairing token in your local user profile.")
                         .font(k.ty.caption())
                         .color(k.c.text_faint),
                 )
                 .child(
                     Button::new("Pair server")
+                        .disabled(state.pair_link.text.trim().is_empty())
                         .variant(ButtonVariant::Contrast)
                         .on_press(|s: &mut UiState| {
                             let name = s.pair_name.text.to_string();

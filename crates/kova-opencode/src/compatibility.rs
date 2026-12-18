@@ -7,7 +7,7 @@ pub const MINIMUM: Version = Version::new(2, 6, 0);
 pub const RECOMMENDED: &str = "2.6.0";
 pub const TESTED: &[&str] = &[RECOMMENDED];
 
-fn check_version(version: &str) -> Result<(), OpenCodeError> {
+pub fn check_version(version: &str) -> Result<(), OpenCodeError> {
     if Version::parse(version).is_ok_and(|v| v.major == 2 && v >= MINIMUM) {
         return Ok(());
     }

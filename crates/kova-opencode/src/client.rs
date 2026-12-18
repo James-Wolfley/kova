@@ -38,9 +38,7 @@ impl OpenCodeClient {
         let parsed = Url::parse(raw.trim())
             .map_err(|e| OpenCodeError::InvalidInput(format!("invalid base_url: {e}")))?;
         let base_url = parsed.as_str().trim_end_matches('/').to_string();
-        let http = reqwest::Client::builder()
-            .redirect(Policy::none())
-            .build()?;
+        let http = crate::pairing::http_builder(&parsed).build()?;
         Ok(Self {
             http,
             base_url,

@@ -2,6 +2,14 @@
 
 Design and implementation plan. The runtime section describes the implementation. The remaining sections include proposed work.
 
+## Connect an existing installation
+
+Setup checks saved connections, the managed installation, `PATH`, common CLI locations and OpenCode's XDG directories. A settings directory alone only means OpenCode has been configured. Kova checks whether the registered local port accepts connections. It ignores the service password and never runs the external CLI during discovery.
+
+Confirm the CLI path to start the service if needed. Kova reuses a matching saved connection or requests a one-time loopback link. It checks the OpenCode V2 API before saving a new pairing. The first server becomes the Brain. For additional servers, choose the Brain explicitly. Existing OpenCode accounts and settings stay on that server. Kova does not update it.
+
+If the CLI is unavailable, run `opencode pair` on the server and use **Pair a server**. Choose a provider and model, then use **Send test message** to check the current conversation.
+
 ## Managed runtime on Linux and Windows
 
 Kova pins [OpenCode 2.6.0](https://github.com/anomalyco/opencode/releases/tag/v2.6.0). Linux x86-64 with glibc uses `opencode-linux-x64.tar.gz`. Windows x64 uses `opencode-windows-x64-baseline.zip`, which requires SSE4.2 and POPCNT. The installer checks the archive and executable against compiled-in SHA-256 digests. For offline setup, select the original archive or the extracted executable. Kova verifies the private copy again before every start.
