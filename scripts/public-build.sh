@@ -32,11 +32,13 @@ git archive HEAD | tar -x -C "$src"
 # Do not expose host target objects, Cargo credentials/config, .git, or $HOME.
 # Copy writable caches so absolute paths used by native tools stay under /src.
 tools=$(realpath "${PUBLIC_TOOLCHAIN:-.toolchain}")
-for part in rustup cargo/bin cargo/git cargo/registry sherpa-onnx; do
+for part in rustup cargo/bin cargo/git cargo/registry; do
     if [[ -d $tools/$part ]]; then
         cp -a --reflink=auto "$(realpath "$tools/$part")" "$src/.toolchain/$part"
     fi
 done
+native="target/native/$platform"
+python3 scripts/native_inputs.py "$platform" "$native" "$src/.toolchain/reviewed"
 if [[ $platform == windows ]]; then
     notices="target/notices/windows-$backend/THIRD-PARTY-NOTICES.txt"
     if [[ -e $notices || -L $notices ]]; then
@@ -63,6 +65,7 @@ box=(bwrap --die-with-parent --unshare-user --unshare-pid --unshare-uts --hostna
     --ro-bind "$work/passwd" /etc/passwd --ro-bind "$work/group" /etc/group
     --bind "$src" /src --chdir /src --clearenv
     --setenv HOME /build --setenv USER builder --setenv LOGNAME builder
+    --setenv KOVA_REVIEWED_LIB_DIR /src/.toolchain/reviewed
     --setenv PATH /usr/local/bin:/usr/bin:/bin --setenv LANG C.UTF-8
     --setenv RUSTFLAGS --remap-path-prefix=/src=.
     --setenv CFLAGS -ffile-prefix-map=/src=.

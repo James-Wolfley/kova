@@ -1,6 +1,8 @@
 """Run with python3 scripts/public-test.py on a Linux build host."""
 
 from pathlib import Path
+import hashlib
+import native_inputs
 import os
 import shutil
 import subprocess
@@ -65,12 +67,14 @@ class Privacy(unittest.TestCase):
     def test_release_driver(self):
         scripts = self.root / "scripts"
         scripts.mkdir()
-        for name in ("public-scan.py", "public-build.sh"):
+        for name in ("public-scan.py", "public-build.sh", "native_inputs.py"):
             shutil.copy(SCRIPTS / name, scripts)
         (scripts / "cargo").write_text("""#!/bin/bash
 set -eu
 [[ $PWD == /src && $HOME == /build && $USER == builder && $(id -un) == builder ]]
 [[ -z ${UNRELATED_PRIVATE_VALUE:-} && ! -e .git && ! -e target ]]
+[[ $(cat "$KOVA_REVIEWED_LIB_DIR/libonnxruntime.a") == linux ]]
+[[ ! -e $KOVA_REVIEWED_LIB_DIR/private ]]
 [[ $* == 'build --release --locked -p kova-app' ]]
 mkdir -p target/release
 clang++ $CXXFLAGS /src/main.cpp -o target/release/kova
@@ -78,6 +82,8 @@ clang++ $CXXFLAGS /src/main.cpp -o target/release/kova
         (scripts / "cross-windows.sh").write_text("""#!/bin/bash
 set -eu
 [[ $CROSS_BACKEND == vulkan && $PWD == /src ]]
+[[ $(cat "$KOVA_REVIEWED_LIB_DIR/onnxruntime.dll") == windows ]]
+[[ ! -e $KOVA_REVIEWED_LIB_DIR/private ]]
 [[ $(cat target/notices/windows-vulkan/THIRD-PARTY-NOTICES.txt) == reviewed ]]
 [[ ! -e target/notices/windows-vulkan/private ]]
 mkdir -p target/packages
@@ -102,6 +108,19 @@ PY
                 error = self.run_command(build, platform, backend, success=False)
                 self.assertIn("Public builds require Vulkan", error)
                 self.assertFalse((out / f"{platform}-{backend}").exists())
+            inputs = self.root / "target/native" / platform
+            self.run_command(build, platform, success=False)
+            lib = inputs / "lib"
+            lib.mkdir(parents=True)
+            (lib / "private").write_text("unrelated")
+            names = native_inputs.LINUX if platform == "linux" else native_inputs.WINDOWS
+            digest = hashlib.sha256(platform.encode()).hexdigest()
+            for name in names:
+                (lib / name).write_text(platform)
+            (inputs / "SHA256SUMS").write_text("".join(f"{digest}  {name}\n" for name in sorted(names)))
+            (lib / name).write_text("tampered")
+            self.assertIn("Native checksum mismatch", self.run_command(build, platform, success=False))
+            (lib / name).write_text(platform)
         error = self.run_command(build, "linux", "--forbid", "main.cpp", success=False)
         self.assertIn("additional identifier", error)
         self.assertFalse((out / "linux-vulkan/kova").exists())

@@ -6,6 +6,18 @@ Set `PUBLIC_TOOLCHAIN` or `CROSS_TOOLS` to select alternate prepared caches.
 The wrapper copies them into fresh staging space for each build. Allow space
 for a full copy on filesystems without reflinks.
 
+For each platform, put the reviewed native speech libraries in
+`target/native/<platform>/lib` and their trusted `SHA256SUMS` beside
+the `lib` directory. Use `linux` or `windows` for `<platform>`. See the
+[Linux source build and staging instructions](../docs/linux-speech.md).
+The checksum list must cover exactly the names in `scripts/native_inputs.py`,
+one lowercase SHA-256, two spaces and a bare filename per line. Take these
+hashes from the verified native build records. Keep the records with
+the [source comparisons](../docs/mpl-sources.md). The wrapper copies only
+listed files, checks the copies and uses them for linking and packaging.
+Missing inputs stop the build. Local development builds still use the
+upstream archives by default.
+
 ```sh
 ./scripts/public-build.sh linux vulkan
 ./scripts/public-build.sh windows vulkan

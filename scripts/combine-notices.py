@@ -11,6 +11,7 @@ import tomllib
 import zipfile
 
 from notices import HERE, INDEX, PRIVACY, collect, render
+from native_inputs import inventory
 
 
 # SHA-256 of sorted native-notices.py output: name NUL contents NUL per file.
@@ -71,7 +72,8 @@ def combine(args):
     texts = native(build, args.native)
     dlls = []
     if build != "linux":
-        dlls = INDEX["runtime"](args.zip, build, DLLS)
+        pins = inventory("windows", args.native_checksums) if args.native_checksums else DLLS
+        dlls = INDEX["runtime"](args.zip, build, pins)
     packages = list(INDEX["dependencies"](INDEX["metadata"](build)))
     rows = sorted(INDEX["attribution"](p) for p in packages)
     index = INDEX["render"](build, rows, dlls).encode()
@@ -110,9 +112,12 @@ def main():
     parser.add_argument("--native", type=Path, required=True, help="native-notices.py output directory")
     parser.add_argument("--supplements", type=Path, default=Path("target/notice-inputs"))
     parser.add_argument("--zip", type=Path, help="matching Windows cross-build ZIP")
+    parser.add_argument("--native-checksums", type=Path, help="reviewed Windows Vulkan SHA256SUMS")
     parser.add_argument("--build-root", action="append", default=[])
     parser.add_argument("--forbid", action="append", default=[])
     args = parser.parse_args()
+    if args.native_checksums and args.build != "windows-vulkan":
+        parser.error("--native-checksums requires windows-vulkan")
     if args.build == "linux":
         if args.zip:
             parser.error("--zip requires Windows")

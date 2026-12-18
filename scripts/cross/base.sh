@@ -12,7 +12,7 @@ export RUSTUP_HOME="$CROSS_ROOT/.toolchain/rustup" CARGO_HOME="$CROSS_ROOT/.tool
 export PATH="$CARGO_HOME/bin:$CROSS_TOOLS/bin:$PATH"
 
 CROSS_SHERPA=sherpa-onnx-v2.0.3-win-x64-shared-MD-Release-lib
-export CROSS_DLL_DIR="$CROSS_TOOLS/$CROSS_SHERPA/lib"
+export CROSS_DLL_DIR="${KOVA_REVIEWED_LIB_DIR:-$CROSS_TOOLS/$CROSS_SHERPA/lib}"
 export SHERPA_ONNX_LIB_DIR="$CROSS_DLL_DIR" ORT_LIB_PATH="$CROSS_DLL_DIR" ORT_PREFER_DYNAMIC_LINK=1
 
 # clang-cl and lld-link use semicolon-separated Windows search paths on Linux.
@@ -56,6 +56,10 @@ cross_prepare() (
     fi
     if ! "$CARGO_HOME/bin/rustup" target list --installed | grep -Fxq "$CROSS_TARGET"; then
         "$CARGO_HOME/bin/rustup" target add "$CROSS_TARGET"
+    fi
+    if [[ -n ${KOVA_REVIEWED_LIB_DIR:-} ]]; then
+        [[ -d $CROSS_DLL_DIR ]] || exit 1
+        exit 0
     fi
     cross_fetch "https://github.com/k2-fsa/sherpa-onnx/releases/download/v2.0.3/$CROSS_SHERPA.tar.bz2" \
         4c5f21e6c72ae45cb66138bfe953f573413461a2d45553baf7843f3bec1db288

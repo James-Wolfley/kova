@@ -103,6 +103,7 @@ python3 scripts/combine-notices.py linux --native target/review/linux > target/r
 for backend in vulkan; do
   build="windows-$backend"
   python3 scripts/combine-notices.py "$build" --native "target/review/$build" \
+    --native-checksums target/native/windows/SHA256SUMS \
     --zip "target/public/$build/kova-windows-x64-$backend.zip" > "target/review/$build.txt"
 done
 ```
@@ -114,8 +115,9 @@ per-variant SHA-256. For builds with llama.cpp it verifies and includes
 the [Unicode notice](llama-unicode.txt). It appends native files in filename order, checks the
 16 MiB limit and scans the result with the same privacy options as `notices.py`.
 Recheck pins against upstream sources after dependency or collector changes.
-The ZIP name selects the expected variant. CPU and Vulkan use identical
-DLLs, so check the executable and build flags separately.
+The ZIP name selects the expected variant. For development ZIPs made
+with the upstream DLLs, omit `--native-checksums` to check their pinned
+hashes. Check the executable and build flags separately.
 
 Keep candidates out of `target/notices` until review is complete. Resolve
 the index flags, reconcile the native inventory, supply any additional

@@ -12,7 +12,7 @@ export CXX="${CXX:-clang++}"
 if [[ "${CARGO_BUILD_TARGET:-} $*" != *-pc-windows-* ]]; then
     export CMAKE_PROJECT_ggml_INCLUDE="${CMAKE_PROJECT_ggml_INCLUDE:-$ROOT/crates/kova-voice/native/snac.cmake}"
     export SHERPA_ONNX_ARCHIVE_DIR="$ROOT/.toolchain/sherpa-onnx"
-    export SHERPA_ONNX_LIB_DIR="$ROOT/.toolchain/sherpa-onnx/sherpa-onnx-v2.0.3-linux-x64-static-lib/lib"
+    export SHERPA_ONNX_LIB_DIR="${KOVA_REVIEWED_LIB_DIR:-$ROOT/.toolchain/sherpa-onnx/sherpa-onnx-v2.0.3-linux-x64-static-lib/lib}"
     export ORT_LIB_PATH="$SHERPA_ONNX_LIB_DIR"
 fi
 
