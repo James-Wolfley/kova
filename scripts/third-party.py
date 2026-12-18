@@ -74,7 +74,7 @@ def attribution(package):
     return f"| [{name} {version}]({url}) | {license_id} | {', '.join(links) or 'REVIEW'} |"
 
 
-def runtime(archive, build):
+def runtime(archive, build, pins=None):
     expected = {
         "onnxruntime.dll": "ONNX Runtime",
         "onnxruntime_providers_shared.dll": "ONNX Runtime",
@@ -97,10 +97,25 @@ def runtime(archive, build):
                 product = "NVIDIA CUDA"
             with bundle.open(entry) as stream:
                 digest = hashlib.file_digest(stream, "sha256").hexdigest()
+            if pins is not None and pins.get(name) != digest:
+                raise ValueError("Runtime DLL does not match notice inputs.")
             rows.append(f"| {name} | {product} | `{digest}` |")
     if expected or cuda:
         raise ValueError("Missing required runtime DLLs.")
     return sorted(rows)
+
+
+def render(build, rows, dlls):
+    lines = [f"# Third-party attribution index: {build}", "",
+             "Cargo dependencies including build tools. Verify notices before distribution.", "",
+             "| Component and source | Declared license | License and notice files |",
+             "|---|---|---|", *rows]
+    if dlls:
+        lines.extend(["", "## Packaged libraries", "", "| DLL | Supplier or project | SHA-256 |",
+                      "|---|---|---|", *dlls])
+    elif build != "linux":
+        lines.extend(["", "Windows DLLs not inspected."])
+    return "\n".join(lines) + "\n"
 
 
 def main():
@@ -118,18 +133,7 @@ def main():
     except (OSError, RuntimeError, zipfile.BadZipFile):
         parser.error("Unable to read the build cache or archive.")
 
-    print(f"# Third-party attribution index: {args.build}\n")
-    print("Cargo dependencies including build tools. Verify notices before distribution.\n")
-    print("| Component and source | Declared license | License and notice files |")
-    print("|---|---|---|")
-    print(*rows, sep="\n")
-    if dlls:
-        print("\n## Packaged libraries\n")
-        print("| DLL | Supplier or project | SHA-256 |")
-        print("|---|---|---|")
-        print(*dlls, sep="\n")
-    elif args.build != "linux":
-        print("\nWindows DLLs not inspected.")
+    print(render(args.build, rows, dlls), end="")
 
 
 if __name__ == "__main__":

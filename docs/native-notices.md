@@ -52,6 +52,7 @@ Neither archive contained a license or notice file.
   [Windows](https://github.com/k2-fsa/sherpa-onnx/blob/v2.0.3/cmake/onnxruntime-win-x64.cmake)
   and [Linux](https://github.com/k2-fsa/sherpa-onnx/blob/v2.0.3/cmake/onnxruntime-linux-x86_64-static.cmake)
   recipes pin [third-party runtime builds](https://github.com/csukuangfj/onnxruntime-libs/releases/tag/v1.28.2).
+  See the [binary comparisons](redistribution-evidence.md#onnx-runtime).
   Compare their patches and build options with Microsoft's notice list.
   `ort` 2.0.0-rc.15 is the Rust binding version.
 
@@ -80,9 +81,9 @@ shows Darts, fastcluster and JSON 3.12.0 in both the Linux executable and
 Windows `sherpa-onnx-c-api.dll`. The DLL also names the five Kaldi source
 trees and OpenFst. These checks cannot identify all linked revisions.
 
-**Source availability remains open.** Microsoft's [ORT 1.28.2 manifest](https://github.com/microsoft/onnxruntime/blob/v1.28.2/cmake/deps.txt)
-pins a separate Eigen revision, `1d8b82b0740839c0de7f1242a3585e3390ff5f33`.
-Confirm what the third-party ORT builds actually used. For each distributed
+**Source availability remains open.** Verify [both Eigen archives and the
+two ORT patches](redistribution-evidence.md#eigen-source) against the actual
+third-party builds. For each distributed
 MPL-covered component, make the corresponding covered source including
 changes available under the MPL and tell recipients how to get it under
 sections 3.1 and 3.2. Verify access and preserve notices. The collector
@@ -111,9 +112,9 @@ Linux release compiler dependency files (`*.o.d`) list these inputs:
   and SHA-256.
 
 Check final link maps and Windows build dependencies, including generated
-Vulkan shaders and CUDA kernels. Resolve the data version and notice for
-`src/unicode-data.cpp`. Its [generator](https://github.com/ggml-org/llama.cpp/blob/d81235049384534c167caea52b85a694f6103d14/scripts/gen-unicode-data.py)
-uses Python `unicodedata` and a moving `UCD/latest` URL. Review wrapper
+Vulkan shaders and CUDA kernels. Include the [Unicode notice](llama-unicode.txt)
+for `src/unicode-data.cpp` alongside the collector output. See the
+[table comparisons](redistribution-evidence.md#llamacpp-unicode-tables). Review wrapper
 licenses separately in the Cargo index.
 
 ## CUDA 13.5.0 for Windows
@@ -173,11 +174,9 @@ before reading archive members and writes only notice material after all
 checks pass. Recheck versions, hashes and source comment boundaries after
 dependency changes. The helper does not verify binaries.
 
-Before signing, reconcile the final DLL hashes with the pinned archives and
-merge reviewed texts into the notice bundle described in [third-party.md](third-party.md).
-The current Windows packagers omit it. `scripts/release.py` and
-`crates/kova-app/src/updates/portable.rs` enforce ZIP contents. Coordinate
-packaging, validation and updater compatibility before adding files. Ensure
-Linux single-binary downloads and updates also deliver the notices. Verify
-the installed result and hash the final artifacts. Review optional engines
-and model downloads separately.
+[Combine the candidates for review](third-party.md#combine-candidates-for-review).
+The Windows packagers include the matching notice file when present.
+Follow [updates.md](updates.md) for the package paths and Linux sidecars.
+Before signing, reconcile the final DLL hashes with the pinned archives,
+verify the installed result and hash the final artifacts. Review optional
+engines and model downloads separately.

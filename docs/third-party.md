@@ -48,7 +48,7 @@ revisions recorded in each crate's `.cargo_vcs_info.json`:
 * Linux only, `cookie-factory-0.3.3.txt`: [cookie-factory's MIT license](https://github.com/rust-bakery/cookie-factory/tree/d36b805dbd7dd65f2df947235c5bcc573afe2c76).
 
 ```sh
-python3 scripts/notices.py linux --supplements target/notice-inputs > target/THIRD-PARTY-NOTICES.txt
+python3 scripts/notices.py linux --supplements target/notice-inputs > target/linux-notices.txt
 ```
 
 Review all `REVIEW` entries in the index. The collector uses filenames and
@@ -79,12 +79,47 @@ Hold the download until these checks and the native review below are complete.
 * Keep the Microsoft Visual C++ runtime and GPU drivers as system prerequisites.
   SDK acceptance for building does not grant blanket redistribution rights.
 
-Append required native notices and run
-`python3 scripts/public-scan.py target/THIRD-PARTY-NOTICES.txt target/linux-attribution.md`
-with the matching index and any additional private identifiers.
-Manually include the reviewed index, notices and Kova license before hashing
-the final archive. Check the final contents. Packaging scripts do not add
-these files automatically.
+## Combine candidates for review
+
+Use the same checkout and cache as the build. Save the three supplements
+above as exact upstream bytes from `LICENSE`, `NOTICE` and `LICENSES/MIT.txt`,
+respectively. Gather the [native inputs](native-notices.md#gather-and-verify)
+once per variant into new directories. For example, in Bash:
+
+```bash
+set -e
+for build in linux windows-cpu windows-vulkan windows-cuda; do
+  python3 scripts/native-notices.py "$build" "target/review/$build"
+done
+```
+
+The following step runs offline. Use the actual initial cross-build ZIPs.
+Adjust the ZIP directory for builds under `target/packages`.
+
+```bash
+set -e
+python3 scripts/combine-notices.py linux --native target/review/linux > target/review/linux-vulkan.txt
+for backend in cpu vulkan cuda; do
+  build="windows-$backend"
+  python3 scripts/combine-notices.py "$build" --native "target/review/$build" \
+    --zip "target/public/$build/kova-windows-x64-$backend.zip" > "target/review/$build.txt"
+done
+```
+
+The combiner regenerates the index and Rust texts, checks supplement and
+Windows DLL hashes and verifies the complete native directory against a
+per-variant SHA-256. For builds with llama.cpp it verifies and includes
+the [Unicode notice](llama-unicode.txt). It appends native files in filename order, checks the
+16 MiB limit and scans the result with the same privacy options as `notices.py`.
+Recheck pins against upstream sources after dependency or collector changes.
+The ZIP name selects the expected variant. CPU and Vulkan use identical
+DLLs, so check the executable and build flags separately.
+
+Keep candidates out of `target/notices` until review is complete. Resolve
+the index flags, reconcile the native inventory, supply any additional
+notices and source links, then scan the edited texts again. Follow the
+[packaging steps](updates.md) for the reviewed files and Kova license.
+Recheck the final DLLs and installed texts before hashing.
 
 ## Separate downloads
 

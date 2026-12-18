@@ -8,6 +8,35 @@ use std::time::Duration;
 const INVALID: &str = "Unexpected provider response. Check the OpenCode version.";
 const UNAVAILABLE: &str = "Provider request failed. Refresh accounts before retrying.";
 
+// The built-in catalog can arrive before project integrations, even when
+// OpenCode already lists their saved credentials.
+fn catalog_ready(catalog: &Catalog) -> bool {
+    !catalog.integrations.is_empty()
+        && catalog
+            .accounts
+            .iter()
+            .flatten()
+            .filter(|a| a.active)
+            .all(|a| catalog.integrations.iter().any(|i| i.id == a.integration))
+}
+
+#[test]
+fn discovery_waits_for_active_custom_integration() {
+    let mut catalog: Catalog = serde_json::from_value(json!({
+        "integrations":[{"id":"builtin","name":"Built-in","methods":[]}],
+        "providers":[],
+        "accounts":[{"id":"test","integrationID":"custom","label":"Test","active":true}]
+    }))
+    .unwrap();
+    assert!(!catalog_ready(&catalog));
+    catalog.integrations[0].id = "custom".into();
+    assert!(catalog_ready(&catalog));
+    catalog.accounts = None;
+    assert!(catalog_ready(&catalog));
+    catalog.integrations.clear();
+    assert!(!catalog_ready(&catalog));
+}
+
 #[derive(Deserialize)]
 struct Start {
     #[serde(rename = "attemptID")]
@@ -135,7 +164,7 @@ impl OpenCodeClient {
                         accounts: accounts.ok(),
                     };
                     if !matches!(action, Action::Discover)
-                        || !catalog.integrations.is_empty()
+                        || catalog_ready(&catalog)
                         || tokio::time::Instant::now() >= deadline
                     {
                         return Ok(Reply::Catalog(catalog));

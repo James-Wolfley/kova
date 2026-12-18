@@ -838,7 +838,34 @@ impl DaemonCore {
                 None
             }
         };
-        let inv = client.fetch_inventory(&conn_id, dir.as_deref()).await;
+        let mut inv = client.fetch_inventory(&conn_id, dir.as_deref()).await;
+        // A cold managed server may initially return only built-in models.
+        // Retry the read without changing the user's selection or blocking
+        // attachment indefinitely if a provider really is unavailable.
+        if conn_id == managed::ID
+            && inv.connected
+            && let Some(directory) = dir.as_deref()
+        {
+            let model = self.inner.read().await.config.brain.model.clone();
+            if let Some(model) = model {
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+                while !inv
+                    .models
+                    .iter()
+                    .any(|m| m.provider_id == model.provider_id && m.model_id == model.model_id)
+                {
+                    let Ok(Ok(models)) = tokio::time::timeout_at(deadline, async {
+                        tokio::time::sleep(Duration::from_millis(250)).await;
+                        client.list_models(Some(directory)).await
+                    })
+                    .await
+                    else {
+                        break;
+                    };
+                    inv.models = models;
+                }
+            }
+        }
         let compatible = inv.connected;
         {
             let mut inner = self.inner.write().await;

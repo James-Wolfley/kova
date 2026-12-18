@@ -104,7 +104,7 @@ def collect(packages, lock):
         yield name, version, p["license"], url, files
 
 
-def render(build, records, supplements=None):
+def render(build, records, supplements=None, pins=None):
     records = list(records)
     if not records:
         raise ValueError("empty dependency set")
@@ -134,7 +134,10 @@ def render(build, records, supplements=None):
         if extra and extra.exists():
             if extra.is_symlink() or not extra.is_file():
                 raise ValueError("invalid supplement")
-            files[PurePosixPath("Supplement")] = extra.read_bytes()
+            data = extra.read_bytes()
+            if pins is not None and pins.get(slug) != hashlib.sha256(data).hexdigest():
+                raise ValueError("unexpected supplement")
+            files[PurePosixPath("Supplement")] = data
         elif not primary or (name == "thrift" and not any(
                 path.stem.upper() == "NOTICE" for path in files)):
             gaps.append(slug)

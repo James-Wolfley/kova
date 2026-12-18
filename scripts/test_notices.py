@@ -4,12 +4,16 @@ import argparse
 import hashlib
 import io
 from pathlib import Path, PurePosixPath
+import runpy
 import tarfile
 import tempfile
 import unittest
 from unittest.mock import patch
+import zipfile
 
 import notices
+
+COMBINE = runpy.run_path(str(notices.HERE / "combine-notices.py"))
 
 
 class NoticesTest(unittest.TestCase):
@@ -68,6 +72,55 @@ class NoticesTest(unittest.TestCase):
         output, missing = notices.render("linux", records, self.root)
         self.assertFalse(missing)
         self.assertIn(b"original terms", output)
+        with self.assertRaises(ValueError):
+            notices.render("linux", records, self.root, {"demo-1": "wrong"})
+
+    def test_native_inventory_and_combined_scan(self):
+        directory = self.root / "native"
+        directory.mkdir()
+        (directory / "z.txt").write_bytes(b"last\r\n")
+        (directory / "a.txt").write_bytes(b"first")
+        digest = hashlib.sha256(b"a.txt\0first\0z.txt\0last\r\n\0").hexdigest()
+        args = argparse.Namespace(build="linux", native=directory, supplements=self.root,
+                                  build_root=[], forbid=[])
+        records = [("demo", "1", "MIT", "url", {PurePosixPath("LICENSE"): b"x" * 500})]
+        with patch.dict(COMBINE["NATIVE"], linux=digest), \
+                patch.dict(notices.INDEX, metadata=lambda _: {}, dependencies=lambda _: [self.package]), \
+                patch.dict(COMBINE["combine"].__globals__, collect=lambda *_: records):
+            data = COMBINE["combine"](args)
+            self.assertIn(b"attribution index: linux", data)
+            self.assertIn((notices.HERE.parent / "docs/llama-unicode.txt").read_bytes(), data)
+            self.assertIn(b"x" * 500, data)
+            self.assertTrue(data.endswith(b"first\n\n===== z.txt =====\nlast\r\n\n"))
+            args.forbid = ["last"]
+            with self.assertRaises(ValueError):
+                COMBINE["combine"](args)
+            with self.assertRaises(ValueError):
+                COMBINE["native"]("windows-cpu", directory)
+            (directory / "a.txt").write_bytes(b"changed")
+            with self.assertRaises(ValueError):
+                COMBINE["native"]("linux", directory)
+            (directory / "a.txt").unlink()
+            with self.assertRaises(ValueError):
+                COMBINE["native"]("linux", directory)
+            (directory / "a.txt").symlink_to(directory / "z.txt")
+            with self.assertRaises(ValueError):
+                COMBINE["native"]("linux", directory)
+
+    def test_windows_runtime_pins(self):
+        archive = self.root / "test.zip"
+        pins = {}
+        with zipfile.ZipFile(archive, "w") as bundle:
+            for name in ("onnxruntime.dll", "onnxruntime_providers_shared.dll",
+                         "sherpa-onnx-c-api.dll", "sherpa-onnx-cxx-api.dll"):
+                bundle.writestr(name, b"dll")
+                pins[name] = hashlib.sha256(b"dll").hexdigest()
+        runtime = notices.INDEX["runtime"]
+        self.assertEqual(len(runtime(archive, "windows-cpu", pins)), 4)
+        with self.assertRaises(ValueError):
+            runtime(archive, "windows-cuda", pins)
+        with self.assertRaises(ValueError):
+            runtime(archive, "windows-cpu", COMBINE["DLLS"])
 
     def test_no_output_on_missing_or_private_text(self):
         args = argparse.Namespace(build="linux", draft=False, supplements=self.root,

@@ -66,8 +66,9 @@ Use Linux x86-64 with Python 3.11+, OpenSSL 3+ and `llvm-readobj`.
 Follow the [isolated build instructions](../scripts/public-build.md) for
 Linux Vulkan and Windows CPU, Vulkan and CUDA. Use the initial builds to
 prepare and review the [third-party index and notices](third-party.md) for
-each target. Combine the reviewed index and full required texts into a
-single `THIRD-PARTY-NOTICES.txt` per target. Keep these files outside Git:
+each target. Use [the combiner](third-party.md#combine-candidates-for-review)
+to prepare candidates. After review, place the index and full required texts
+in a single `THIRD-PARTY-NOTICES.txt` per target. Keep these files outside Git:
 
 ```text
 target/notices/linux-vulkan/THIRD-PARTY-NOTICES.txt

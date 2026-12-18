@@ -1,7 +1,11 @@
 use super::*;
 use kova_core::{KovaConfig, config::PanelPreferences};
 use serde_json::{Value, json};
-use std::{fs, process::Command};
+use std::{
+    fs,
+    io::Read,
+    process::{Command, Stdio},
+};
 
 #[derive(serde::Serialize, serde::Deserialize)]
 struct Backup {
@@ -355,6 +359,8 @@ pub(super) struct SystemState {
     pending: Option<Backup>,
     confirm: Option<&'static str>,
     pub hardware: Option<Hardware>,
+    checking_hardware: bool,
+    loading_logs: bool,
 }
 const KEYS: [(&str, &str); 5] = [
     ("mute", "Mute or unmute"),
@@ -393,17 +399,27 @@ impl UiState {
         let Some(handle) = self.ui_handle.clone() else {
             return;
         };
-        std::thread::spawn(move || {
-            let hw = Hardware::detect();
-            let output = logs.then(|| {
+        let sys = &mut self.panel.system;
+        if !sys.checking_hardware {
+            sys.checking_hardware = true;
+            let handle = handle.clone();
+            std::thread::spawn(move || {
+                let hw = Hardware::detect();
+                handle.update(move |s, _| {
+                    s.panel.system.hardware = Some(hw);
+                    s.panel.system.checking_hardware = false;
+                });
+            });
+        }
+        if logs && !sys.loading_logs {
+            sys.loading_logs = true;
+            std::thread::spawn(move || {
                 #[cfg(windows)]
-                {
-                    crate::service::recent_logs(150)
-                        .map(|lines| lines.into_iter().collect::<Vec<_>>().join("\n"))
-                        .unwrap_or_else(|e| format!("Cannot read daemon.log: {e}"))
-                }
+                let output = crate::service::recent_logs(150)
+                    .map(|lines| lines.into_iter().collect::<Vec<_>>().join("\n"))
+                    .unwrap_or_else(|e| format!("Cannot read daemon.log: {e}"));
                 #[cfg(unix)]
-                command(
+                let output = command(
                     "journalctl",
                     &[
                         "--user",
@@ -416,30 +432,92 @@ impl UiState {
                         "short-iso",
                     ],
                 )
-                .unwrap_or_else(|| "No logs available".into())
-            });
-            handle.update(move |s, _| {
-                s.panel.system.hardware = Some(hw);
-                if let Some(output) = output {
+                .unwrap_or_else(|| "No logs available".into());
+                handle.update(move |s, _| {
                     s.panel.system.logs = output;
-                }
+                    s.panel.system.loading_logs = false;
+                });
             });
-        });
+        }
     }
 }
 fn command(program: &str, args: &[&str]) -> Option<String> {
-    let mut cmd = Command::new(program);
+    command_with_timeout(Command::new(program).args(args), PROBE_TIMEOUT)
+}
+
+const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+const MAX_OUTPUT: u64 = 8 * 1024 * 1024;
+
+fn read_report(reader: impl Read) -> Option<Vec<u8>> {
+    let mut bytes = Vec::new();
+    reader.take(MAX_OUTPUT + 1).read_to_end(&mut bytes).ok()?;
+    (bytes.len() as u64 <= MAX_OUTPUT).then_some(bytes)
+}
+
+fn command_with_timeout(cmd: &mut Command, timeout: Duration) -> Option<String> {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
     }
-    let output = cmd.args(args).output().ok()?;
-    output
-        .status
-        .success()
-        .then(|| String::from_utf8_lossy(&output.stdout).trim().to_string())
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let deadline = Instant::now() + timeout;
+    // Vulkan reports can fill a pipe before the process exits. A descendant
+    // may also inherit the writer, so bound the wait for EOF by the same deadline.
+    let stdout = child.stdout.take().expect("piped stdout");
+    let (tx, rx) = std_mpsc::channel();
+    std::thread::spawn(move || {
+        if let Some(bytes) = read_report(stdout) {
+            let _ = tx.send(bytes);
+        }
+    });
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                if !status.success() {
+                    return None;
+                }
+                let bytes = rx.recv_timeout(remaining).ok()?;
+                return Some(String::from_utf8_lossy(&bytes).trim().to_owned());
+            }
+            Ok(None) if !remaining.is_zero() => {
+                std::thread::sleep(remaining.min(Duration::from_millis(20)));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
 }
+
+#[cfg(unix)]
+fn vulkan_report() -> Option<String> {
+    command("vulkaninfo", &["--text"])
+}
+
+#[cfg(windows)]
+fn vulkan_report() -> Option<String> {
+    vulkan_file_report(&mut Command::new("vulkaninfo"))
+}
+
+#[cfg(any(windows, test))]
+fn vulkan_file_report(cmd: &mut Command) -> Option<String> {
+    // Windows vulkaninfo waits for console dismissal unless writing to a file.
+    let dir = tempfile::tempdir().ok()?;
+    let path = dir.path().join("vulkan.txt");
+    command_with_timeout(cmd.args(["--text", "--output"]).arg(&path), PROBE_TIMEOUT)?;
+    let bytes = read_report(fs::File::open(path).ok()?)?;
+    Some(String::from_utf8_lossy(&bytes).into_owned())
+}
+
 pub(super) struct Hardware {
     pub(super) gpu: Option<(String, u64)>,
     disk: String,
@@ -451,8 +529,7 @@ impl Hardware {
         let gpu = if kova_voice::HAS_ORPHEUS {
             kova_voice::voice_gpu()
         } else {
-            command("vulkaninfo", &["--text"])
-                .and_then(|report| recommendations::vulkan_device_zero(&report))
+            vulkan_report().and_then(|report| recommendations::vulkan_device_zero(&report))
         };
         #[cfg(unix)]
         let disk = command(
@@ -1412,10 +1489,61 @@ fn dependency_in_use(snap: &RuntimeSnapshot, label: &str, id: &str) -> bool {
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
+    #[test]
+    fn vulkan_file_probe_reads_and_removes_private_report() {
+        let report = vulkan_file_report(Command::new("sh").args([
+            "-c",
+            r#"[ "$0" = --text ] && [ "$1" = --output ] || exit 1
+               echo ignored
+               printf '%s' "$2" > "$2""#,
+        ]))
+        .unwrap();
+        let path = std::path::Path::new(&report);
+        assert!(path.ends_with("vulkan.txt"));
+        assert!(!path.parent().unwrap().exists());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn stalled_probe_is_killed_and_reaped() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("pid");
+        let start = Instant::now();
+        let result = command_with_timeout(
+            Command::new("sh").args([
+                "-c",
+                r#"echo $$ > "$1"; echo partial; exec sleep 10"#,
+                "probe",
+                pid_file.to_str().unwrap(),
+            ]),
+            Duration::from_millis(300),
+        );
+        assert!(result.is_none());
+        assert!(start.elapsed() < Duration::from_secs(3));
+        let pid = fs::read_to_string(pid_file).unwrap();
+        assert!(!std::path::Path::new("/proc").join(pid.trim()).exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn probe_drains_large_stdout_before_exit() {
+        let output = command("sh", &["-c", "head -c 1048576 /dev/zero; echo end"]).unwrap();
+        assert_eq!(output.len(), 1048576 + 3);
+        assert!(output.ends_with("end"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn failed_probe_discards_partial_output() {
+        assert!(command("sh", &["-c", "echo partial; exit 1"]).is_none());
+        assert!(command("head", &["-c", "8388609", "/dev/zero"]).is_none());
+    }
+
     #[test]
     #[ignore = "manual hardware check with local Vulkan drivers"]
     fn recommendations_local_vulkan_probe() {
-        let report = command("vulkaninfo", &["--text"]).expect("vulkaninfo");
+        let report = vulkan_report().expect("vulkaninfo");
         let (name, bytes) = recommendations::vulkan_device_zero(&report).unwrap();
         eprintln!("Vulkan device 0: {name}, {bytes} bytes");
         if kova_voice::HAS_ORPHEUS {
