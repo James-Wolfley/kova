@@ -1,0 +1,244 @@
+"""Stage verified prod artifacts for manual GitHub upload. No network or tagging."""
+
+import argparse
+import base64
+import getpass
+import hashlib
+import json
+import mmap
+import platform
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+import tomllib
+import zipfile
+from pathlib import Path
+from urllib.parse import urlsplit
+
+sys.dont_write_bytecode = True
+from cross import package
+
+ROOT = Path(__file__).resolve().parents[1]
+PIN = "crates/kova-app/src/update-key.txt"
+DOWNLOAD = "https://github.com/James-Wolfley/kova/releases/download"
+LINUX = "linux-x86_64"
+INPUTS = {
+    LINUX: Path("target/public/linux-vulkan/kova"),
+    **{f"windows-x86_64-{backend}": Path(f"target/public/windows-{backend}/kova-windows-x64-{backend}.zip")
+       for backend in ("cpu", "vulkan", "cuda")},
+}
+STABLE = re.compile(r"(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2}")
+
+
+def b64(data):
+    return base64.b64encode(data).decode("ascii")
+
+
+def digest(path, limit_mib=512):
+    if not path.is_file() or not 0 < path.stat().st_size <= limit_mib * 1024**2:
+        raise ValueError(f"Unsupported artifact size: {path}")
+    with path.open("rb") as src:
+        return hashlib.file_digest(src, "sha256").hexdigest()
+
+
+def linux_version(binary):
+    machine = platform.machine()
+    arch = {"x86_64": 62, "aarch64": 183}.get(machine)
+    if platform.system() != "Linux" or not arch:
+        raise ValueError("Run on the target Linux host")
+    with binary.open("rb") as src:
+        header = src.read(20)
+    if header[:6] != b"\x7fELF\x02\x01" or int.from_bytes(header[18:20], "little") != arch:
+        raise ValueError("Expected a native Linux ELF binary")
+    name, _, version = subprocess.check_output([binary, "--version"], text=True).strip().partition(" ")
+    if name != "kova" or not STABLE.fullmatch(version):
+        raise ValueError("Expected a stable Kova version")
+    return f"linux-{machine}", version
+
+
+def public_key(key):
+    der = subprocess.check_output(["openssl", "pkey", "-in", key, "-pubout", "-outform", "DER"])
+    if len(der) != 44 or der[:-32] != bytes.fromhex("302a300506032b6570032100"):
+        raise ValueError("Expected an Ed25519 key")
+    return b64(der[-32:])
+
+
+def check_metadata(url, days):
+    parts = urlsplit(url)
+    if parts.scheme != "https" or not parts.hostname or parts.username is not None or parts.fragment:
+        raise ValueError("Expected HTTPS artifact URL without credentials or fragment")
+    if not 1 <= days <= 90:
+        raise ValueError("Validity must be 1 to 90 days")
+
+
+def sign(key, target, version, size, sha256, url, days):
+    check_metadata(url, days)
+    payload = json.dumps({
+        "schema": "kova-release-v1", "target": target, "version": version,
+        "expires": int(time.time()) + days * 86400, "size": size, "sha256": sha256, "url": url,
+    }, separators=(",", ":")).encode()
+    with tempfile.TemporaryDirectory() as tmp:
+        message = Path(tmp) / "manifest"
+        message.write_bytes(payload)
+        signature = subprocess.check_output([
+            "openssl", "pkeyutl", "-sign", "-inkey", key, "-rawin", "-in", message
+        ])
+    envelope = json.dumps({"payload": b64(payload), "signature": b64(signature)})
+    if len(envelope) >= 32768:
+        raise ValueError("Oversized metadata")
+    return envelope
+
+
+def git(*args):
+    return subprocess.check_output(["git", *args], cwd=ROOT, text=True).strip()
+
+
+def check_prod(commit, version, key):
+    if git("branch", "--show-current") != "prod" or git("rev-parse", "HEAD") != commit:
+        raise ValueError("Check out prod at the full verified commit SHA")
+    if git("status", "--porcelain", "--untracked-files=all"):
+        raise ValueError("Expected a clean prod checkout")
+    git("merge-base", "--is-ancestor", "HEAD", "refs/heads/main")
+    workspace = tomllib.loads(git("show", "HEAD:Cargo.toml"))["workspace"]["package"]
+    if not STABLE.fullmatch(version) or workspace["version"] != version:
+        raise ValueError("Expected the stable prod workspace version")
+    current = tuple(map(int, version.split(".")))
+    for tag in git("tag", "--list", "v*").splitlines():
+        if STABLE.fullmatch(tag[1:]) and tuple(map(int, tag[1:].split("."))) >= current:
+            raise ValueError(f"Version must exceed {tag}")
+    if key.is_relative_to(ROOT) or not key.is_file() or key.stat().st_mode & 0o077:
+        raise ValueError("Use an owner-only signing key outside the checkout")
+    pin = git("show", f"HEAD:{PIN}")
+    if pin != public_key(key):
+        raise ValueError("Signing key does not match the committed update pin")
+    return pin
+
+
+def private_markers(users):
+    home = str(Path.home())
+    names = {getpass.getuser(), Path.home().name, *users}
+    # Generic system accounts also occur in library symbols and error messages.
+    names -= {"", "root", "user", "build", "runner"}
+    names.update(users)
+    strings = {home, home.replace("/", "\\")}
+    for folder in ("home", "users", "Users", "USERS"):
+        strings.update((f"/{folder}/", f"\\{folder}\\"))
+    for name in names:
+        if not name:
+            raise ValueError("Empty private username")
+        strings.update((name, name.lower(), name.upper(), name.capitalize()))
+    return {s.encode(enc) for s in strings for enc in ("utf-8", "utf-16le")}
+
+
+def check_contents(path, markers, pin=None, version=None):
+    with path.open("rb") as src, mmap.mmap(src.fileno(), 0, access=mmap.ACCESS_READ) as data:
+        if any(data.find(marker) >= 0 for marker in markers):
+            raise ValueError(f"Private path or username in {path.name}")
+        if re.search(rb"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----\s+[A-Za-z0-9+/]{16}", data):
+            raise ValueError(f"Private key material in {path.name}")
+        if pin and data.find(pin.encode()) < 0:
+            raise ValueError(f"Missing update pin in {path.name}")
+        # The Windows UI embeds this label. Never run a Windows executable on the signer.
+        if version and not re.search(rb"Kova v" + re.escape(version.encode()) + rb"(?![0-9.+-])", data):
+            raise ValueError("Wrong Windows version")
+
+
+def check_windows(path, backend, version, pin, markers):
+    required = {"kova.exe", "windows.md", *package.RUNTIME}
+    with path.open("rb") as src:
+        header = src.read(4)
+        src.seek(-22, 2)
+        if header != b"PK\x03\x04" or src.read(4) != b"PK\x05\x06":
+            raise ValueError("Unexpected bytes outside ZIP")
+    with tempfile.TemporaryDirectory() as tmp, zipfile.ZipFile(path) as archive:
+        root = Path(tmp)
+        entries = archive.infolist()
+        names = {entry.filename for entry in entries}
+        if backend == "cuda":
+            for prefix in package.CUDA:
+                matches = [name for name in names if re.fullmatch(prefix + r"[0-9]+\.dll", name.lower())]
+                if len(matches) != 1:
+                    raise ValueError(f"Expected one {prefix} runtime")
+                required.update(matches)
+        if names != required or len(entries) != len(names) or archive.comment:
+            raise ValueError("Unexpected Windows ZIP contents")
+        if sum(entry.file_size for entry in entries) > 2 * 1024**3:
+            raise ValueError("Oversized Windows package")
+        for entry in entries:
+            if (entry.orig_filename != entry.filename or entry.comment or entry.extra
+                    or stat.S_ISLNK(entry.external_attr >> 16) or not entry.file_size):
+                raise ValueError("Unexpected ZIP member metadata")
+            file = root / entry.filename
+            with archive.open(entry) as src, file.open("xb") as dest:
+                shutil.copyfileobj(src, dest)
+            if file.name == "kova.exe":
+                check_contents(file, markers, pin, version)
+            else:
+                check_contents(file, markers)
+                if file.name == "windows.md" and file.read_bytes() != (ROOT / "docs/windows.md").read_bytes():
+                    raise ValueError("Wrong bundled documentation")
+        package.runtime_files(backend, root, root, root)
+
+
+def stage(args):
+    key = args.key.resolve(strict=True)
+    pin = check_prod(args.verified_commit, args.version, key)
+    markers = private_markers(args.private_user)
+    hashes = {}
+    for line in args.checksums.read_text().splitlines():
+        sha, _, name = line.partition("  ")
+        if not re.fullmatch("[0-9a-f]{64}", sha) or name in hashes:
+            raise ValueError("Expected unique sha256sum lines")
+        hashes[name] = sha
+    if set(hashes) != set(map(str, INPUTS.values())):
+        raise ValueError("Expected checksums for all four release paths")
+    tag = f"v{args.version}"
+    out = ROOT / "target" / "releases" / tag
+    if out.exists() or out.is_symlink():
+        raise ValueError(f"Stage already exists: {out}")
+    out.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=out.parent) as tmp:
+        staged = Path(tmp)
+        for target, source in INPUTS.items():
+            artifact = staged / (f"kova-{target}" if target == LINUX else source.name)
+            original = ROOT / source
+            if original.is_symlink() or not original.is_file() or original.samefile(key):
+                raise ValueError(f"Expected regular release artifact: {source}")
+            shutil.copy(original, artifact)
+            sha = digest(artifact, 512 if target == LINUX else 1024)
+            if hashes[str(source)] != sha:
+                raise ValueError(f"Verified checksum mismatch: {source}")
+            if target == LINUX:
+                check_contents(artifact, markers, pin)
+                if linux_version(artifact) != (target, args.version):
+                    raise ValueError("Wrong Linux target or version")
+            else:
+                check_contents(artifact, markers)
+                check_windows(artifact, target.rsplit("-", 1)[1], args.version, pin, markers)
+            url = f"{DOWNLOAD}/{tag}/{artifact.name}"
+            envelope = sign(key, target, args.version, artifact.stat().st_size, sha, url, args.days)
+            (staged / f"kova-{target}.json").write_text(envelope + "\n")
+        staged.rename(out)
+    print(f"Upload the eight files in {out.relative_to(ROOT)} manually to GitHub release {tag}")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--verified-commit", required=True, help="Full SHA tested on main")
+    parser.add_argument("--version", required=True, help="Stable workspace version without v")
+    parser.add_argument("--checksums", type=Path, required=True, help="sha256sum output for tested artifacts")
+    parser.add_argument("--key", type=Path, required=True, help="External Ed25519 private key PEM")
+    parser.add_argument("--days", type=int, default=30)
+    parser.add_argument("--private-user", action="append", default=[], help="Additional build username to reject, repeatable")
+    try:
+        stage(parser.parse_args())
+    except (ValueError, OSError, subprocess.CalledProcessError, zipfile.BadZipFile) as error:
+        parser.error(str(error))
+
+
+if __name__ == "__main__":
+    main()

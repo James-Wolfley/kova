@@ -1,0 +1,26 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+export RUSTUP_HOME="$ROOT/.toolchain/rustup"
+export CARGO_HOME="$ROOT/.toolchain/cargo"
+export PATH="$CARGO_HOME/bin:$PATH"
+export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-12}"
+export CMAKE_BUILD_PARALLEL_LEVEL="${CMAKE_BUILD_PARALLEL_LEVEL:-12}"
+export CC="${CC:-clang}"
+export CXX="${CXX:-clang++}"
+if [[ "${CARGO_BUILD_TARGET:-} $*" != *-pc-windows-* ]]; then
+    export CMAKE_PROJECT_ggml_INCLUDE="${CMAKE_PROJECT_ggml_INCLUDE:-$ROOT/crates/kova-voice/native/snac.cmake}"
+    export SHERPA_ONNX_ARCHIVE_DIR="$ROOT/.toolchain/sherpa-onnx"
+    export SHERPA_ONNX_LIB_DIR="$ROOT/.toolchain/sherpa-onnx/sherpa-onnx-v2.0.3-linux-x64-static-lib/lib"
+    export ORT_LIB_PATH="$SHERPA_ONNX_LIB_DIR"
+fi
+
+# llama-cpp-sys tracks GGML_* environment changes even when Cargo skips CMake.
+native="$ROOT/crates/kova-voice/native"
+cmake_hash=$(sha256sum < "$native/snac.cmake")
+projection_hash=$(sha256sum < "$native/snac-projection.inc")
+routing_hash=$(sha256sum < "$native/cuda-routing.cu")
+export GGML_KOVA_SNAC_HASH="${cmake_hash%% *}${projection_hash%% *}${routing_hash%% *}"
+
+exec "$CARGO_HOME/bin/cargo" "$@"

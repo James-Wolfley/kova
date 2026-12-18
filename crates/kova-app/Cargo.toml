@@ -1,0 +1,68 @@
+[package]
+name = "kova-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "kova"
+path = "src/main.rs"
+
+[features]
+default = ["native-voice", "ui"]
+# Keep Labs out of default builds until automatic updates ship.
+labs = ["ui"]
+native-voice = ["kova-voice/native"]
+windows-voice = ["kova-voice/onnx"]
+ui = ["dep:rune", "dep:rune-kit", "dep:rune-theme-opencode", "dep:ksni"]
+
+[target.'cfg(target_os = "linux")'.dependencies]
+ring = "0.17"
+semver = "1"
+
+[dependencies]
+tempfile = "3"
+rusqlite = { version = "0.37", features = ["bundled"] }
+csv = "1"
+zip = { version = "9", default-features = false, features = ["deflate"] }
+resvg = { version = "0.50", default-features = false }
+anyhow.workspace = true
+arboard.workspace = true
+arrow-array.workspace = true
+arrow-schema.workspace = true
+async-trait.workspace = true
+axum.workspace = true
+base64.workspace = true
+bzip2.workspace = true
+clap.workspace = true
+dirs.workspace = true
+flate2.workspace = true
+futures-util.workspace = true
+image.workspace = true
+kova-core.workspace = true
+kova-opencode.workspace = true
+kova-voice.workspace = true
+parquet.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tar.workspace = true
+time.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+rune = { workspace = true, optional = true }
+rune-kit = { workspace = true, optional = true }
+rune-theme-opencode = { workspace = true, optional = true }
+
+[target.'cfg(unix)'.dependencies]
+ksni = { workspace = true, optional = true }
+
+[target.'cfg(windows)'.dependencies]
+windows-registry = "0.6"
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation", "Win32_Security_Authorization", "Win32_Storage_FileSystem",
+    "Win32_Graphics_Gdi", "Win32_Storage_Xps", "Win32_UI_WindowsAndMessaging",
+    "Win32_UI_HiDpi", "Win32_System_Pipes", "Win32_UI_Shell",
+] }

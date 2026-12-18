@@ -1,0 +1,452 @@
+use super::*;
+
+pub(super) const MANAGED: &str = "@managed";
+
+#[derive(serde::Deserialize)]
+struct Status {
+    installed: bool,
+    running: bool,
+    selected: bool,
+    project: String,
+    error: Option<String>,
+    download: bool,
+}
+
+pub(super) enum Choice {
+    Install(Option<String>),
+    Start,
+    Stop,
+    Server(String),
+}
+
+#[derive(Default)]
+pub(super) struct Setup {
+    status: Option<Status>,
+    pending: Option<&'static str>,
+    error: Option<String>,
+    pub(super) confirm: Option<Choice>,
+    pub(super) pair: bool,
+    local: bool,
+    path: TextEdit,
+}
+
+impl Setup {
+    pub(super) fn switching(&self) -> bool {
+        self.pending.is_some_and(|action| action != "status")
+    }
+}
+
+impl UiState {
+    pub(super) fn managed_selected(&self) -> bool {
+        self.snapshot.config.brain.connection_id.as_deref() == Some(MANAGED)
+    }
+
+    pub(super) fn refresh_managed(&mut self) {
+        self.request_managed("status", None);
+    }
+
+    fn request_managed(&mut self, action: &'static str, source: Option<String>) {
+        if self.setup.pending.is_some() || self.cmd_tx.is_none() {
+            return;
+        }
+        self.setup.pending = Some(action);
+        self.setup.error = None;
+        self.send(ControlRequest::ManagedBrain {
+            action: action.into(),
+            source,
+        });
+    }
+
+    fn confirm_switch(&mut self) {
+        match self.setup.confirm.take() {
+            Some(Choice::Install(source)) => self.request_managed("install", source),
+            Some(Choice::Start) => self.request_managed("start", None),
+            Some(Choice::Stop) => self.request_managed("stop", None),
+            Some(Choice::Server(id)) if !self.managed_selected() => {
+                let mut config = self.snapshot.config.clone();
+                config.brain.connection_id = Some(id);
+                config.brain.session_id = None;
+                config.brain.model = None;
+                self.send(ControlRequest::UpdateConfig { config });
+            }
+            _ => {}
+        }
+    }
+}
+
+pub(super) async fn dispatch(
+    paths: KovaPaths,
+    handle: rune::AppHandle<UiState>,
+    req: ControlRequest,
+) {
+    let response = tokio::time::timeout(
+        Duration::from_secs(match &req {
+            ControlRequest::ManagedBrain { action, .. } if action == "status" => 15,
+            _ => 600,
+        }),
+        crate::ipc::send_request(&paths, &req),
+    )
+    .await;
+    let result = match response {
+        Ok(Ok(ControlResponse::Ok {
+            message: Some(json),
+            ..
+        })) => {
+            serde_json::from_str::<Status>(&json).map_err(|e| format!("Invalid Brain status: {e}"))
+        }
+        Ok(Ok(ControlResponse::Error { message })) => Err(message),
+        Ok(Ok(_)) => Err("Missing Brain status.".into()),
+        Ok(Err(e)) => Err(e.to_string()),
+        Err(_) => Err("No reply from Kova. Refresh status before retrying.".into()),
+    };
+    handle.update(move |s, _| {
+        let switching = s.setup.switching();
+        s.setup.pending = None;
+        match result {
+            Ok(status) => {
+                if switching {
+                    s.setup.local = false;
+                    s.setup.pair = !status.selected;
+                    if status.selected && status.running {
+                        s.refresh_connection_debounced(Some(MANAGED.into()));
+                    }
+                }
+                s.setup.status = Some(status);
+            }
+            Err(message) => {
+                s.setup.status = None;
+                if switching {
+                    // Installation may have succeeded even if startup failed.
+                    s.refresh_managed();
+                }
+                s.setup.error = Some(message);
+            }
+        }
+    });
+}
+
+fn confirmation(state: &UiState, choice: &Choice, k: &Kit) -> El {
+    let project = &state.snapshot.config.brain.project_dir;
+    let destination = match choice {
+        Choice::Server(id) => format!(
+            "Start a new conversation on {} in {}? Choose a model after switching.",
+            state.server_name(id),
+            project.display()
+        ),
+        Choice::Stop => "Stop managed OpenCode and return to your saved paired Brain and conversation? If you have no paired Brain, connect a server next.".into(),
+        other => {
+            let verb = match other {
+                Choice::Install(Some(path)) => format!("Verify and install OpenCode from {path}"),
+                Choice::Install(None) => "Download, verify and install OpenCode".into(),
+                _ => "Start managed OpenCode".into(),
+            };
+            let folder = state.setup.status.as_ref().map_or("", |s| &s.project);
+            format!("{verb} and use the managed conversation in {folder}?")
+        }
+    };
+    col().w_full().gap(8.)
+        .child(text(destination).font(k.ty.ui_medium).color(k.c.text_base).wrap())
+        .child(hint("Each conversation and its accounts stay on the original server. Managed OpenCode has a separate local working notebook. Kova's local Chat log stays shared.", k))
+        .child(row().gap(8.)
+            .child(Button::new("Confirm switch").variant(ButtonVariant::Contrast)
+                .on_press(UiState::confirm_switch).build(k).key("brain-confirm"))
+            .child(Button::new("Cancel").on_press(|s: &mut UiState| s.setup.confirm = None)
+                .build(k).key("brain-cancel")))
+}
+
+fn install(state: &UiState, status: &Status, k: &Kit) -> El {
+    let mut controls = row().w_full().gap(8.).center_y();
+    if status.download && !state.setup.local {
+        return controls
+            .child(
+                Button::new("Download and install")
+                    .variant(ButtonVariant::Contrast)
+                    .on_press(|s: &mut UiState| s.setup.confirm = Some(Choice::Install(None)))
+                    .build(k)
+                    .key("brain-download"),
+            )
+            .child(
+                Button::new("Use local executable")
+                    .on_press(|s: &mut UiState| s.setup.local = true)
+                    .build(k)
+                    .key("brain-local"),
+            );
+    }
+    controls = controls
+        .child(
+            TextInput::new(&state.setup.path)
+                .placeholder("Absolute path to the OpenCode executable")
+                .on_edit(|s: &mut UiState| &mut s.setup.path)
+                .build(k)
+                .grow(1.)
+                .min_w(0.),
+        )
+        .child(
+            Button::new("Verify and install")
+                .disabled(!Path::new(state.setup.path.text.trim()).is_absolute())
+                .on_press(|s: &mut UiState| {
+                    s.setup.confirm = Some(Choice::Install(Some(s.setup.path.text.trim().into())));
+                })
+                .build(k)
+                .key("brain-install"),
+        );
+    if status.download {
+        controls = controls.child(
+            Button::new("Back")
+                .on_press(|s: &mut UiState| s.setup.local = false)
+                .build(k),
+        );
+    }
+    controls
+}
+
+fn open_folder(state: &mut UiState) {
+    let folder = state.snapshot.config.brain.project_dir.clone();
+    let Some(handle) = state.ui_handle.clone() else {
+        return;
+    };
+    std::thread::spawn(move || {
+        if !folder.is_absolute()
+            || !folder.is_dir()
+            || !std::process::Command::new(if cfg!(windows) { "explorer.exe" } else { "xdg-open" })
+                .arg(&folder)
+                .status()
+                .is_ok_and(|s| s.success())
+        {
+            handle.update(move |s, _| {
+                s.notice = Some((
+                    format!("Could not open {} locally.", folder.display()),
+                    true,
+                ));
+            });
+        }
+    });
+}
+
+pub(super) fn card(state: &UiState, k: &Kit) -> El {
+    let setup = &state.setup;
+    if let Some(choice) = &setup.confirm {
+        return section_card("Switch Brain", vec![confirmation(state, choice, k)], k);
+    }
+    let brain = &state.snapshot.config.brain;
+    let managed = state.managed_selected();
+    let mut rows = vec![];
+    if let Some(id) = &brain.connection_id {
+        rows.push(setting_row(
+            &format!("Current Brain: {}", state.server_name(id)),
+            &brain.project_dir.display().to_string(),
+            Button::new("Open assistant folder")
+                .disabled(!state.snapshot.brain_project_ready)
+                .on_press(open_folder)
+                .build(k)
+                .key("brain-folder"),
+            k,
+        ));
+    }
+    let description = match setup.pending {
+        Some("install") => "Installing and verifying OpenCode…",
+        Some("start") => "Starting managed OpenCode…",
+        Some("stop") => "Returning to paired OpenCode…",
+        Some(_) => "Checking managed OpenCode…",
+        None => match &setup.status {
+            Some(s) if s.selected != managed => "Waiting for the current Brain to update…",
+            Some(s) if s.running => "Running locally with separate accounts and history.",
+            Some(s) if s.installed => "Installed and stopped. Resume without reinstalling.",
+            Some(s) if !s.download => {
+                "Provide a compatible OpenCode executable for Kova to verify."
+            }
+            Some(_) => "Kova runs a private copy of OpenCode on this computer.",
+            None => "Managed status unavailable.",
+        },
+    };
+    let title = if brain.connection_id.is_none() {
+        "Managed by Kova (recommended)"
+    } else {
+        "Managed by Kova"
+    };
+    let mut runtime = col().w_full().gap(8.).child(setting_row(
+        title,
+        description,
+        Button::new(if managed {
+            "Refresh status and models"
+        } else {
+            "Refresh status"
+        })
+        .disabled(setup.pending.is_some())
+        .on_press(|s: &mut UiState| {
+            s.refresh_managed();
+            if s.managed_selected() {
+                s.refresh_connection_debounced(Some(MANAGED.into()));
+            }
+        })
+        .build(k)
+        .key("brain-status"),
+        k,
+    ));
+    if let Some(error) = setup
+        .error
+        .as_ref()
+        .or_else(|| setup.status.as_ref()?.error.as_ref())
+    {
+        runtime = runtime.child(hint(error, k));
+    }
+    if setup.pending.is_none() {
+        if let Some(status) = setup.status.as_ref().filter(|s| s.selected == managed) {
+            if !status.installed {
+                runtime = runtime.child(install(state, status, k));
+            } else if !managed || !status.running {
+                runtime = runtime.child(
+                    Button::new("Resume managed Brain")
+                        .on_press(|s: &mut UiState| s.setup.confirm = Some(Choice::Start))
+                        .build(k)
+                        .key("brain-resume"),
+                );
+            }
+            if managed {
+                runtime = runtime.child(
+                    Button::new("Return to paired OpenCode")
+                        .on_press(|s: &mut UiState| s.setup.confirm = Some(Choice::Stop))
+                        .build(k)
+                        .key("brain-stop"),
+                );
+            }
+        }
+    }
+    if cfg!(target_os = "linux") {
+        rows.push(runtime);
+    }
+    if !managed && !setup.switching() {
+        let wizard = state.panel.wizard == Some(1);
+        rows.push(setting_row(
+            "Connect existing OpenCode",
+            "Keep your server's accounts and settings.",
+            Button::new(if wizard && setup.pair {
+                "Hide pairing"
+            } else {
+                "Pair a server"
+            })
+            .on_press(move |s: &mut UiState, tx: &mut Tx| {
+                if wizard {
+                    s.setup.pair = !s.setup.pair;
+                } else if s.panel.wizard.is_some() {
+                    s.panel.wizard = Some(1);
+                    s.setup.pair = true;
+                    tx.scroll_to_instant("setup", 0., 0.);
+                } else {
+                    navigate(s, tx, NavPage::Connections);
+                }
+            })
+            .build(k)
+            .key("brain-pair"),
+            k,
+        ));
+    }
+    section_card("OpenCode setup", rows, k)
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+
+    fn click(rt: &mut rune::Runtime<UiState>, key: &str) {
+        let (x, y) = rt.find(key).unwrap_or_else(|| panic!("missing {key}"));
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.1);
+    }
+
+    fn status(installed: bool, selected: bool) -> Status {
+        Status {
+            installed,
+            selected,
+            running: selected,
+            project: "/private/assistant".into(),
+            error: None,
+            download: true,
+        }
+    }
+
+    #[test]
+    fn first_run_offers_pairing_and_requires_install_confirmation() {
+        for dark in [true, false] {
+            for download in [true, false] {
+                let mut state = UiState::default();
+                state.panel.wizard = Some(1);
+                state.connected_to_daemon = true;
+                let (tx, rx) = std_mpsc::channel();
+                state.cmd_tx = Some(tx);
+                state.setup.status = Some(Status {
+                    download,
+                    ..status(false, false)
+                });
+                state.setup.path = TextEdit::new("/opt/opencode");
+                let mut rt =
+                    rune::Runtime::new(state, view, (890., 530.), rune::Env::new(dark, 1.));
+                rt.frame(0.);
+                click(&mut rt, "brain-pair");
+                assert!(rt.find("setting-Pair OpenCode server").is_some());
+                let key = if download {
+                    "brain-download"
+                } else {
+                    "brain-install"
+                };
+                click(&mut rt, key);
+                click(&mut rt, "brain-cancel");
+                click(&mut rt, key);
+                assert!(rx.try_recv().is_err());
+                click(&mut rt, "brain-confirm");
+                assert!(
+                    matches!(rx.try_recv(), Ok((ControlRequest::ManagedBrain { action, source }, _))
+                    if action == "install" && source.as_deref() == (!download).then_some("/opt/opencode"))
+                );
+                assert!(rt.find(key).is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn paired_and_managed_brains_switch_only_on_confirmation() {
+        for dark in [true, false] {
+            for managed in [true, false] {
+                let mut state = preview_state(NavPage::Brain);
+                if managed {
+                    state.snapshot.config.brain.connection_id = Some(MANAGED.into());
+                    state.snapshot.inventories[0].connection_id = MANAGED.into();
+                    state.snapshot.inventories[0].models.clear();
+                }
+                let (tx, rx) = std_mpsc::channel();
+                state.cmd_tx = Some(tx);
+                state.setup.status = Some(status(true, managed));
+                let mut rt =
+                    rune::Runtime::new(state, view, (980., 760.), rune::Env::new(dark, 1.));
+                rt.frame(0.);
+                assert_eq!(rt.find("setting-Brain server").is_none(), managed);
+                assert!(rt.find("brain-folder").is_some());
+                assert!(rt.find("brain-download").is_none());
+                if managed {
+                    click(&mut rt, "brain-model-value-trigger");
+                    assert!(
+                        matches!(rx.try_recv(), Ok((ControlRequest::RefreshInventory { connection_id }, _))
+                        if connection_id == MANAGED)
+                    );
+                    rt.update(|s, _| s.brain_model_dd = Default::default());
+                    rt.frame(0.1);
+                }
+                click(
+                    &mut rt,
+                    if managed {
+                        "brain-stop"
+                    } else {
+                        "brain-resume"
+                    },
+                );
+                assert!(rx.try_recv().is_err());
+                click(&mut rt, "brain-confirm");
+                assert!(
+                    matches!(rx.try_recv(), Ok((ControlRequest::ManagedBrain { action, source: None }, _))
+                    if action == if managed {"stop"} else {"start"})
+                );
+            }
+        }
+    }
+}

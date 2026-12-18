@@ -1,0 +1,587 @@
+use std::path::PathBuf;
+
+use serde::{Deserialize, Serialize};
+
+use crate::config::{
+    ActiveTarget, KovaConfig, ListeningMode, ModelRef, OutputMode, TtsBackendKind,
+};
+use crate::models::ModelCategory;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum VoicePhase {
+    #[default]
+    Idle,
+    Listening,
+    Capturing,
+    Thinking,
+    Speaking,
+    Muted,
+    Paused,
+    Error,
+}
+
+impl VoicePhase {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Idle => "Idle",
+            Self::Listening => "Listening",
+            Self::Capturing => "Hearing you",
+            Self::Thinking => "Thinking",
+            Self::Speaking => "Speaking",
+            Self::Muted => "Muted",
+            Self::Paused => "Paused",
+            Self::Error => "Error",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct SubsystemHealth {
+    pub ok: bool,
+    pub detail: String,
+}
+
+impl SubsystemHealth {
+    pub fn ready(detail: impl Into<String>) -> Self {
+        Self {
+            ok: true,
+            detail: detail.into(),
+        }
+    }
+
+    pub fn issue(detail: impl Into<String>) -> Self {
+        Self {
+            ok: false,
+            detail: detail.into(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct HealthMap {
+    pub voice: SubsystemHealth,
+    pub tts: SubsystemHealth,
+    pub brain: SubsystemHealth,
+    pub mcp: SubsystemHealth,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkerStatus {
+    Running,
+    WaitingOnChildren,
+    Succeeded,
+    Failed,
+    Interrupted,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActiveWorker {
+    pub connection_id: String,
+    pub session_id: String,
+    pub project_dir: String,
+    pub title: String,
+    pub status: WorkerStatus,
+    pub active_children: usize,
+    #[serde(default)]
+    pub model: String,
+    #[serde(default)]
+    pub elapsed_secs: u64,
+    #[serde(default)]
+    pub progress: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalKind {
+    Permission,
+    Form,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingApproval {
+    pub id: String,
+    pub connection_id: String,
+    pub session_id: String,
+    pub kind: ApprovalKind,
+    pub title: String,
+    pub detail: String,
+    pub destructive_reason: Option<String>,
+    pub field_keys: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalAction {
+    Approve,
+    ApproveAlways,
+    Deny,
+    Answer,
+    Abort,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TurnRole {
+    User,
+    Assistant,
+    System,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecentTurn {
+    pub timestamp_ms: u64,
+    pub role: TurnRole,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatAttachment {
+    /// Local cached image path, remote URL, or `data:` URI.
+    pub source: String,
+    #[serde(default)]
+    pub alt: String,
+    #[serde(default)]
+    pub mime: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatEntry {
+    pub id: String,
+    pub timestamp_ms: u64,
+    pub role: TurnRole,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    pub markdown: String,
+    #[serde(default)]
+    pub attachments: Vec<ChatAttachment>,
+    #[serde(default)]
+    pub tools_used: Vec<String>,
+    #[serde(default)]
+    pub spoken: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelAssetStatus {
+    pub id: String,
+    pub label: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default = "default_model_cat")]
+    pub category: ModelCategory,
+    pub path: PathBuf,
+    pub installed: bool,
+    pub size_bytes: Option<u64>,
+    #[serde(default)]
+    pub expected_bytes: u64,
+}
+
+fn default_model_cat() -> ModelCategory {
+    ModelCategory::CoreVoice
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DownloadState {
+    Downloading,
+    Extracting,
+    Completed,
+    Failed,
+    Cancelled,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelDownloadProgress {
+    pub model_id: String,
+    pub label: String,
+    pub downloaded_bytes: u64,
+    pub total_bytes: u64,
+    pub state: DownloadState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ClonedVoiceProfile {
+    pub id: String,
+    pub name: String,
+    pub wav_path: PathBuf,
+    pub transcript: String,
+    pub duration_secs: f32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct NativeEngineStatus {
+    pub s2_installed: bool,
+    pub s2_path: Option<PathBuf>,
+    pub qwen_tts_installed: bool,
+    pub qwen_tts_path: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct InventoryProject {
+    pub id: String,
+    pub path: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct InventorySession {
+    pub id: String,
+    pub title: String,
+    pub parent_id: Option<String>,
+    pub outcome: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct InventoryAgent {
+    pub name: String,
+    pub description: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct InventoryModel {
+    pub provider_id: String,
+    pub model_id: String,
+    pub name: String,
+    #[serde(default)]
+    pub variants: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_limit: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_limit: Option<u64>,
+}
+
+impl InventoryModel {
+    pub fn key(&self) -> String {
+        format!("{}/{}", self.provider_id, self.model_id)
+    }
+
+    pub fn as_ref(&self, variant: Option<String>) -> ModelRef {
+        ModelRef {
+            provider_id: self.provider_id.clone(),
+            model_id: self.model_id.clone(),
+            variant,
+        }
+    }
+
+    /// Matches OpenCode V2's effective input window (`min(input, context)` when both are set).
+    pub fn effective_input_limit(&self) -> Option<u64> {
+        match (
+            self.input_limit.filter(|&v| v > 0),
+            self.context_limit.filter(|&v| v > 0),
+        ) {
+            (Some(i), Some(c)) => Some(i.min(c)),
+            (Some(i), None) => Some(i),
+            (None, Some(c)) => Some(c),
+            (None, None) => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct ConnectionInventory {
+    pub connection_id: String,
+    pub connected: bool,
+    pub last_error: Option<String>,
+    pub projects: Vec<InventoryProject>,
+    pub sessions: Vec<InventorySession>,
+    pub agents: Vec<InventoryAgent>,
+    pub models: Vec<InventoryModel>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AmbientDecisionKind {
+    Respond,
+    Dismiss,
+    Wait,
+    Ignore,
+    Filtered,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AmbientEvent {
+    pub timestamp_ms: u64,
+    pub transcript: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extracted_request: Option<String>,
+    #[serde(default)]
+    pub transcript_mode: crate::TranscriptMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cleaned_request: Option<String>,
+    pub decision: AmbientDecisionKind,
+    pub confidence: f32,
+    pub latency_ms: u64,
+    pub reason: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speaker_score: Option<f32>,
+    #[serde(default)]
+    pub forwarded: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct DatasetStats {
+    pub files: usize,
+    pub total_rows: u64,
+    pub buffered_rows: usize,
+    pub total_bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Timings {
+    pub transcription: Option<u64>,
+    pub brain: Option<u64>,
+    pub speech: Option<u64>,
+}
+
+/// Complete immutable snapshot shared between the daemon, UI, tray, and `kova ctl`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct RuntimeSnapshot {
+    #[serde(default)]
+    pub memory_version: u64,
+    #[serde(default)]
+    pub timings: Timings,
+    pub config: KovaConfig,
+    pub phase: VoicePhase,
+    pub listening: bool,
+    pub muted: bool,
+    pub models_loaded: bool,
+    pub health: HealthMap,
+    pub workers: Vec<ActiveWorker>,
+    pub approvals: Vec<PendingApproval>,
+    pub recent_turns: Vec<RecentTurn>,
+    #[serde(default)]
+    pub chat: Vec<ChatEntry>,
+    #[serde(default)]
+    pub active_turn_tools: Vec<String>,
+    #[serde(default)]
+    pub ambient_events: Vec<AmbientEvent>,
+    #[serde(default)]
+    pub gatekeeper_unavailable_at_ms: Option<u64>,
+    #[serde(default)]
+    pub ambient_buffer_count: usize,
+    #[serde(default)]
+    pub gatekeeper_models: Vec<String>,
+    #[serde(default)]
+    pub gatekeeper_has_api_key: bool,
+    #[serde(default)]
+    pub speaker_enrolled: bool,
+    #[serde(default)]
+    pub speaker_samples: usize,
+    #[serde(default)]
+    pub speaker_enrolling: bool,
+    pub models: Vec<ModelAssetStatus>,
+    #[serde(default)]
+    pub model_downloads: Vec<ModelDownloadProgress>,
+    #[serde(default)]
+    pub cloned_voices: Vec<ClonedVoiceProfile>,
+    #[serde(default)]
+    pub voice_sample_recording: bool,
+    #[serde(default)]
+    pub remote_tts_has_api_key: bool,
+    #[serde(default)]
+    pub native_engines: NativeEngineStatus,
+    pub inventories: Vec<ConnectionInventory>,
+    pub audio_inputs: Vec<String>,
+    pub audio_outputs: Vec<String>,
+    #[serde(default)]
+    pub monitors: Vec<String>,
+    #[serde(default)]
+    pub overlay_pinned: bool,
+    #[serde(default)]
+    pub overlay_dismissed: bool,
+    #[serde(default)]
+    pub preview_overlay: bool,
+    #[serde(default)]
+    pub overlay_hotkey_error: Option<String>,
+    /// Epoch milliseconds until which Kova is actively accepting follow-up replies without
+    /// repeating its wake word / name (`None` when the respond window is closed).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub follow_up_until_ms: Option<u64>,
+    #[serde(default)]
+    pub turn_allow_screen: bool,
+    #[serde(default)]
+    pub turn_allow_clipboard: bool,
+    #[serde(default)]
+    pub dataset_stats: DatasetStats,
+    /// Latest measured context window occupancy (input + cache read + cache write) of Kova's Brain session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub brain_context_tokens: Option<u64>,
+    pub brain_project_ready: bool,
+}
+
+impl RuntimeSnapshot {
+    /// Compact 1-line context header injected before every voice transcript sent to OpenCode.
+    pub fn context_header(&self) -> String {
+        let t = &self.config.target;
+        let conn = t
+            .connection_id
+            .as_deref()
+            .and_then(|id| self.config.connection(id))
+            .map(|c| c.name.as_str())
+            .or(t.connection_id.as_deref())
+            .unwrap_or("none");
+        let project = t.project_dir.as_deref().unwrap_or("none");
+        let policy = t.session_policy.label();
+        let agent = t.agent.as_deref().unwrap_or("default");
+        let model = t
+            .model
+            .as_ref()
+            .map(ModelRef::display)
+            .unwrap_or_else(|| "default".to_string());
+        let expressive = if self.config.tts.expressive { "on" } else { "off" };
+        let tts_engine = self.config.tts.backend.as_str();
+        let tts_skill = self.config.tts.active_skill_name();
+        let persona = self
+            .config
+            .tts
+            .persona
+            .header_summary(&self.config.tts.custom_persona);
+        let output_mode = self.config.output_mode.as_str();
+        let screen_ok = if !self.config.ambient.allow_screen_capture {
+            "off"
+        } else if self.turn_allow_screen {
+            "allowed"
+        } else {
+            "denied_this_turn"
+        };
+        let clip_ok = if !self.config.ambient.allow_clipboard_context {
+            "off"
+        } else if self.turn_allow_clipboard {
+            "allowed"
+        } else {
+            "denied_this_turn"
+        };
+        let session = t.session_id.as_deref().unwrap_or("none");
+        let mut header = format!(
+            "[OutputMode: {output_mode}] [Target: {conn} | {project} | {agent} | {model}] [SessionPolicy: {policy}] [DefaultSession: {session}] [ScreenCapture: {screen_ok}] [Clipboard: {clip_ok}]"
+        );
+        if self.config.output_mode != OutputMode::ChatOnly {
+            header.push_str(&format!(
+                " [TtsEngine: {tts_engine} | skill: {tts_skill}] [Expressive: {expressive}] [Persona: {persona}]"
+            ));
+        }
+        header
+    }
+}
+
+/// Commands sent from UI / `kova ctl` / tray to the running Kova daemon over `control.sock`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum ControlRequest {
+    ManagedBrain { action: String, source: Option<String> },
+    Provider {
+        request_id: u64,
+        target: crate::providers::Target,
+        action: crate::providers::Action,
+    },
+    WorkerSession { action: String, args: serde_json::Value },
+    Memory { action: crate::memory::MemoryAction },
+    GetSnapshot,
+    Subscribe,
+    SetListening {
+        enabled: bool,
+    },
+    SetMuted {
+        muted: bool,
+    },
+    ToggleMute,
+    ListenNow,
+    SetExpressive { enabled: bool },
+    SetTarget { target: ActiveTarget },
+    UpdateConfig { config: KovaConfig },
+    PairServer { name: String, pair_input: String },
+    RemoveConnection { connection_id: String },
+    InitBrainProject { dir: PathBuf, adopt: bool },
+    SetBrainModel { model: Option<ModelRef> },
+    NewBrainSession,
+    Handoff {
+        summary: String,
+    },
+    PreviewOverlay,
+    DeleteDataset,
+    CompactBrain,
+    RefreshInventory { connection_id: String },
+    ReplyApproval {
+        approval_id: String,
+        action: ApprovalAction,
+        answer: Option<String>,
+        confirmed_by_ui: bool,
+    },
+    AbortWorker {
+        connection_id: String,
+        session_id: String,
+    },
+    UnloadModels,
+    ReloadModels,
+    SetAutostart { enabled: bool },
+    SpeakTest { text: String },
+    StopSpeaking,
+    SendTextTurn {
+        text: String,
+        #[serde(default)]
+        attach_screen: bool,
+        #[serde(default)]
+        attach_clipboard: bool,
+        #[serde(default)]
+        attach_files: Vec<String>,
+    },
+    SetOutputMode { mode: OutputMode },
+    ToggleOverlay,
+    SetOverlayPinned {
+        pinned: bool,
+    },
+    SetOverlayHotkeyStatus {
+        #[serde(default)]
+        action: String,
+        error: Option<String>,
+    },
+    RefreshMonitors,
+    ClearChat,
+    SetListeningMode { mode: ListeningMode },
+    SetGatekeeperApiKey { api_key: String },
+    FetchGatekeeperModels,
+    TestGatekeeper,
+    EnrollSpeaker,
+    CancelSpeakerEnroll,
+    ClearSpeaker,
+    ClearAmbientLog,
+    FlushDataset,
+    DownloadModel { model_id: String },
+    CancelModelDownload { model_id: String },
+    DeleteModel { model_id: String },
+    DownloadTtsTierModels { backend: TtsBackendKind },
+    SetRemoteTtsApiKey { api_key: String },
+    ImportClonedVoice {
+        name: String,
+        wav_path: PathBuf,
+        transcript: Option<String>,
+    },
+    RecordClonedVoice { name: String },
+    CancelClonedVoiceRecord,
+    DeleteClonedVoice { voice_id: String },
+    Quit,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ControlResponse {
+    Provider {
+        reply: crate::providers::Reply,
+        models: Option<Vec<InventoryModel>>,
+    },
+    Memory { view: crate::memory::MemoryView },
+    Ok {
+        message: Option<String>,
+        snapshot: Option<Box<RuntimeSnapshot>>,
+    },
+    Snapshot {
+        snapshot: Box<RuntimeSnapshot>,
+    },
+    Error {
+        message: String,
+    },
+}

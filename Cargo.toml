@@ -1,0 +1,74 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/kova-core",
+    "crates/kova-opencode",
+    "crates/kova-voice",
+    "crates/kova-app",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
+[profile.dev.package.llama-cpp-sys-2]
+opt-level = 2
+
+[profile.release]
+strip = true
+
+[workspace.dependencies]
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net", "signal", "io-util", "fs", "process"] }
+futures-util = "0.3"
+async-trait = "0.1"
+clap = { version = "4", features = ["derive"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.8"
+thiserror = "2"
+anyhow = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+dirs = "6"
+regex = "1"
+url = "2"
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "multipart", "blocking", "rustls-tls"] }
+axum = "0.8"
+pipewire = "0.9"
+ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "api-28"] }
+sherpa-onnx = { version = "=2.0.3", default-features = false }
+llama-cpp-2 = { version = "0.1", default-features = false, features = ["vulkan"] }
+ksni = { version = "0.3", default-features = false, features = ["tokio"] }
+arboard = { version = "3.7", default-features = false, features = ["wayland-data-control", "image-data"] }
+arrow-array = { version = "54", default-features = false }
+arrow-schema = { version = "54", default-features = false }
+base64 = "0.22"
+bzip2 = "0.5"
+flate2 = "1"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
+parquet = { version = "54", default-features = false, features = ["arrow", "zstd"] }
+tar = "0.4"
+time = { version = "0.3", features = ["formatting", "local-offset"] }
+
+rune = { git = "https://github.com/anomalyco/rune.git", rev = "21b8b993dd96148fcda3d74081eb30c9cf01a5e6", default-features = false, features = ["accessibility", "dbus", "native-file-dialog", "png", "svg", "wayland-csd-frame", "wayland-csd-title", "x11"] }
+rune-kit = { git = "https://github.com/anomalyco/rune.git", rev = "21b8b993dd96148fcda3d74081eb30c9cf01a5e6", default-features = false, features = ["markdown", "syntax", "mermaid"] }
+rune-theme-opencode = { git = "https://github.com/anomalyco/rune.git", rev = "21b8b993dd96148fcda3d74081eb30c9cf01a5e6", default-features = false }
+
+kova-core = { path = "crates/kova-core" }
+kova-opencode = { path = "crates/kova-opencode" }
+kova-voice = { path = "crates/kova-voice" }
+
+# Rune's vendored patches (Cargo does not inherit [patch] from dependencies).
+[patch.crates-io]
+winit = { git = "https://github.com/anomalyco/rune.git", rev = "21b8b993dd96148fcda3d74081eb30c9cf01a5e6" }
+sctk-adwaita = { git = "https://github.com/anomalyco/rune.git", rev = "21b8b993dd96148fcda3d74081eb30c9cf01a5e6" }
+parley_engine = { git = "https://github.com/anomalyco/rune.git", rev = "21b8b993dd96148fcda3d74081eb30c9cf01a5e6" }
+wgpu-hal = { git = "https://github.com/anomalyco/rune.git", rev = "21b8b993dd96148fcda3d74081eb30c9cf01a5e6" }
+naga = { git = "https://github.com/anomalyco/rune.git", rev = "21b8b993dd96148fcda3d74081eb30c9cf01a5e6" }

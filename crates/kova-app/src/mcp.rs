@@ -1,0 +1,952 @@
+use std::net::SocketAddr;
+use std::sync::Arc;
+
+use axum::{
+    Json, Router,
+    extract::State,
+    http::StatusCode,
+    response::IntoResponse,
+    routing::{get, post},
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use tokio::net::TcpListener;
+use tracing::{info, warn};
+
+/// Rich MCP tool response block supporting both text and base64 image payloads.
+#[derive(Debug, Clone)]
+pub enum McpContentBlock {
+    Text(String),
+    Image { data: String, mime_type: String },
+}
+
+impl McpContentBlock {
+    pub fn to_json(&self) -> Value {
+        match self {
+            Self::Text(text) => json!({ "type": "text", "text": text }),
+            Self::Image { data, mime_type } => json!({
+                "type": "image",
+                "data": data,
+                "mimeType": mime_type,
+            }),
+        }
+    }
+}
+
+/// Structured image attachment passed to `kova_reply`.
+#[derive(Debug, Clone, Deserialize)]
+pub struct ReplyImageArg {
+    pub source: String,
+    #[serde(default)]
+    pub alt: String,
+}
+
+/// Backend interface implemented by the Kova daemon so the embedded MCP server stays
+/// cleanly decoupled from daemon internals.
+#[async_trait::async_trait]
+pub trait McpBackend: Send + Sync + 'static {
+    async fn memory(&self, action: kova_core::memory::MemoryAction) -> Result<Value, String>;
+    async fn speak(&self, text: String) -> Result<String, String>;
+    async fn reply(
+        &self,
+        title: Option<String>,
+        markdown: String,
+        images: Vec<ReplyImageArg>,
+    ) -> Result<String, String>;
+    async fn ask_question(
+        &self,
+        title: Option<String>,
+        question: String,
+        spoken: Option<String>,
+        options: Vec<String>,
+    ) -> Result<String, String>;
+    async fn capture_screen(&self, target: String) -> Result<Vec<McpContentBlock>, String>;
+    async fn read_clipboard(&self) -> Result<Vec<McpContentBlock>, String>;
+    async fn get_settings(&self) -> Result<Value, String>;
+    async fn update_settings(&self, args: Value) -> Result<Value, String>;
+    async fn list_inventory(
+        &self,
+        connection: Option<String>,
+        project: Option<String>,
+        kind: String,
+    ) -> Result<Value, String>;
+    async fn dispatch_task(&self, args: Value) -> Result<Value, String>;
+    async fn worker_session(&self, action: &str, args: Value) -> Result<Value, String>;
+    async fn worker_status(&self) -> Result<Value, String>;
+    async fn reply_or_control(&self, args: Value) -> Result<Value, String>;
+    async fn new_conversation(
+        &self,
+        handoff: Option<String>,
+        title: Option<String>,
+    ) -> Result<Value, String>;
+    async fn report_from_worker(
+        &self,
+        session_id: Option<String>,
+        summary: String,
+        status: String,
+        details: Option<String>,
+    ) -> Result<Value, String>;
+    async fn worker_context(&self, session_id: Option<String>) -> Result<Value, String>;
+}
+
+#[derive(Clone)]
+struct McpState {
+    backend: Arc<dyn McpBackend>,
+}
+
+pub async fn serve_mcp(bind: &str, backend: Arc<dyn McpBackend>) -> anyhow::Result<SocketAddr> {
+    let listener = TcpListener::bind(bind).await?;
+    let addr = listener.local_addr()?;
+    let router = build_router(backend);
+    info!(%addr, "Kova embedded MCP server listening");
+    tokio::spawn(async move {
+        if let Err(err) = axum::serve(listener, router).await {
+            warn!(error = %err, "Kova MCP server exited");
+        }
+    });
+    Ok(addr)
+}
+
+pub fn build_router(backend: Arc<dyn McpBackend>) -> Router {
+    let state = McpState { backend };
+    Router::new()
+        .route("/health", get(|| async { Json(json!({ "ok": true })) }))
+        .route("/mcp", post(handle_brain_rpc).get(handle_get_mcp))
+        .route("/mcp/worker", post(handle_worker_rpc).get(handle_get_mcp))
+        .with_state(state)
+}
+
+async fn handle_get_mcp() -> impl IntoResponse {
+    (
+        StatusCode::METHOD_NOT_ALLOWED,
+        "Kova MCP uses HTTP POST JSON-RPC (Streamable HTTP)",
+    )
+}
+
+#[derive(Deserialize)]
+struct RpcRequest {
+    #[allow(dead_code)]
+    jsonrpc: Option<String>,
+    id: Option<Value>,
+    method: String,
+    #[serde(default)]
+    params: Value,
+}
+
+#[derive(Serialize)]
+struct RpcResponse {
+    jsonrpc: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    id: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    result: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<RpcError>,
+}
+
+#[derive(Serialize)]
+struct RpcError {
+    code: i32,
+    message: String,
+}
+
+#[derive(Clone, Copy)]
+enum McpSurface {
+    Brain,
+    Worker,
+}
+
+async fn handle_brain_rpc(
+    State(state): State<McpState>,
+    Json(req): Json<RpcRequest>,
+) -> impl IntoResponse {
+    handle_rpc(state, req, McpSurface::Brain).await
+}
+
+async fn handle_worker_rpc(
+    State(state): State<McpState>,
+    Json(req): Json<RpcRequest>,
+) -> impl IntoResponse {
+    handle_rpc(state, req, McpSurface::Worker).await
+}
+
+async fn handle_rpc(
+    state: McpState,
+    req: RpcRequest,
+    surface: McpSurface,
+) -> axum::response::Response {
+    let id = req.id.clone();
+
+    // JSON-RPC notifications have no `id` and expect 202 Accepted.
+    if id.is_none() && req.method.starts_with("notifications/") {
+        return StatusCode::ACCEPTED.into_response();
+    }
+
+    let server_name = match surface {
+        McpSurface::Brain => "kova",
+        McpSurface::Worker => "kova_worker",
+    };
+
+    let response = match req.method.as_str() {
+        "initialize" => RpcResponse {
+            jsonrpc: "2.0",
+            id,
+            result: Some(json!({
+                "protocolVersion": "2025-03-26",
+                "capabilities": {
+                    "tools": { "listChanged": false }
+                },
+                "serverInfo": {
+                    "name": server_name,
+                    "version": env!("CARGO_PKG_VERSION")
+                }
+            })),
+            error: None,
+        },
+        "ping" => RpcResponse {
+            jsonrpc: "2.0",
+            id,
+            result: Some(json!({})),
+            error: None,
+        },
+        "tools/list" => RpcResponse {
+            jsonrpc: "2.0",
+            id,
+            result: Some(json!({
+                "tools": match surface {
+                    McpSurface::Brain => brain_tool_schemas(),
+                    McpSurface::Worker => worker_tool_schemas(),
+                }
+            })),
+            error: None,
+        },
+        "tools/call" => {
+            let name = req
+                .params
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let args = req
+                .params
+                .get("arguments")
+                .cloned()
+                .unwrap_or_else(|| json!({}));
+            let meta_session_id = req
+                .params
+                .pointer("/_meta/ai.opencode~1sessionID")
+                .and_then(Value::as_str)
+                .map(ToString::to_string);
+            let outcome = match surface {
+                McpSurface::Brain => dispatch_brain_tool(state.backend.as_ref(), name, args).await,
+                McpSurface::Worker => {
+                    dispatch_worker_tool(state.backend.as_ref(), name, args, meta_session_id).await
+                }
+            };
+            let result = match outcome {
+                Ok(blocks) => {
+                    let content: Vec<Value> = blocks.iter().map(McpContentBlock::to_json).collect();
+                    json!({
+                        "content": content,
+                        "isError": false
+                    })
+                }
+                Err(err) => json!({
+                    "content": [{ "type": "text", "text": err }],
+                    "isError": true
+                }),
+            };
+            RpcResponse {
+                jsonrpc: "2.0",
+                id,
+                result: Some(result),
+                error: None,
+            }
+        }
+        other => RpcResponse {
+            jsonrpc: "2.0",
+            id,
+            result: None,
+            error: Some(RpcError {
+                code: -32601,
+                message: format!("unknown method: {other}"),
+            }),
+        },
+    };
+
+    (StatusCode::OK, Json(response)).into_response()
+}
+
+fn json_to_blocks(val: Value) -> Vec<McpContentBlock> {
+    let text = if let Some(s) = val.as_str() {
+        s.to_string()
+    } else {
+        serde_json::to_string(&val).unwrap_or_else(|_| "{}".into())
+    };
+    vec![McpContentBlock::Text(text)]
+}
+
+async fn dispatch_brain_tool(
+    backend: &dyn McpBackend,
+    name: &str,
+    args: Value,
+) -> Result<Vec<McpContentBlock>, String> {
+    match name {
+        "memory_set" | "memory_remove" | "memory_history" | "memory_restore" => {
+            let mut args = args;
+            let object = args.as_object_mut().ok_or("Expected memory arguments")?;
+            object.insert("action".into(), json!(&name["memory_".len()..]));
+            let action = serde_json::from_value(args).map_err(|e| e.to_string())?;
+            backend.memory(action).await.map(json_to_blocks)
+        }
+        "speak" => {
+            let text = args
+                .get("text")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "missing non-empty 'text' argument".to_string())?
+                .to_string();
+            let msg = backend.speak(text).await?;
+            Ok(vec![McpContentBlock::Text(msg)])
+        }
+        "reply" => {
+            let markdown = args
+                .get("markdown")
+                .or_else(|| args.get("text"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "missing non-empty 'markdown' argument".to_string())?
+                .to_string();
+            let title = args
+                .get("title")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+            let images: Vec<ReplyImageArg> = args
+                .get("images")
+                .cloned()
+                .and_then(|v| serde_json::from_value(v).ok())
+                .unwrap_or_default();
+            let msg = backend.reply(title, markdown, images).await?;
+            Ok(vec![McpContentBlock::Text(msg)])
+        }
+        "ask_question" => {
+            let question = args
+                .get("question")
+                .or_else(|| args.get("text"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "missing non-empty 'question' argument".to_string())?
+                .to_string();
+            let spoken = args
+                .get("spoken")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+            let title = args
+                .get("title")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+            let options: Vec<String> = args
+                .get("options")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToString::to_string)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let msg = backend.ask_question(title, question, spoken, options).await?;
+            Ok(vec![McpContentBlock::Text(msg)])
+        }
+        "capture_screen" => {
+            let target = args
+                .get("target")
+                .and_then(Value::as_str)
+                .unwrap_or("cursor_monitor")
+                .to_string();
+            backend.capture_screen(target).await
+        }
+        "read_clipboard" => backend.read_clipboard().await,
+        "get_settings" => backend.get_settings().await.map(json_to_blocks),
+        "update_settings" => backend.update_settings(args).await.map(json_to_blocks),
+        "list_inventory" => {
+            let connection = args
+                .get("connection")
+                .and_then(Value::as_str)
+                .map(ToString::to_string);
+            let project = args
+                .get("project")
+                .and_then(Value::as_str)
+                .map(ToString::to_string);
+            let kind = args
+                .get("kind")
+                .and_then(Value::as_str)
+                .unwrap_or("projects")
+                .to_string();
+            backend
+                .list_inventory(connection, project, kind)
+                .await
+                .map(json_to_blocks)
+        }
+        "search_sessions" | "inspect_session" | "attach_session" | "detach_session"
+        | "focus_session" | "pin_session" | "send_to_session" => {
+            backend.worker_session(name, args).await.map(json_to_blocks)
+        }
+        "dispatch_task" => backend.dispatch_task(args).await.map(json_to_blocks),
+        "worker_status" => backend.worker_status().await.map(json_to_blocks),
+        "reply_or_control" => backend.reply_or_control(args).await.map(json_to_blocks),
+        "new_conversation" => {
+            let handoff = args
+                .get("handoff")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+            let title = args
+                .get("title")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+            backend
+                .new_conversation(handoff, title)
+                .await
+                .map(json_to_blocks)
+        }
+        _ => Err(format!("unknown tool: {name}")),
+    }
+}
+
+async fn dispatch_worker_tool(
+    backend: &dyn McpBackend,
+    name: &str,
+    args: Value,
+    meta_session_id: Option<String>,
+) -> Result<Vec<McpContentBlock>, String> {
+    match name {
+        "report_to_kova" => {
+            let summary = args
+                .get("summary")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "missing non-empty 'summary' argument".to_string())?
+                .to_string();
+            let status = args
+                .get("status")
+                .and_then(Value::as_str)
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "done".to_string());
+            let details = args
+                .get("details")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+            let session_id = meta_session_id.or_else(|| {
+                args.get("session_id")
+                    .and_then(Value::as_str)
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+            });
+            backend
+                .report_from_worker(session_id, summary, status, details)
+                .await
+                .map(json_to_blocks)
+        }
+        "kova_context" => {
+            let session_id = meta_session_id.or_else(|| {
+                args.get("session_id")
+                    .and_then(Value::as_str)
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+            });
+            backend.worker_context(session_id).await.map(json_to_blocks)
+        }
+        _ => Err(format!("unknown worker tool: {name}")),
+    }
+}
+
+fn brain_tool_schemas() -> Value {
+    let mut tools = vec![
+        json!({
+            "name":"memory_set",
+            "description":"Create or replace a concise working note. See kova.memory.limits in context. Never duplicate live Kova state. Give a short reason.",
+            "inputSchema":{"type":"object","properties":{"key":{"type":"string"},"value":{"type":"string"},"reason":{"type":"string","maxLength":300}},"required":["key","value","reason"]}
+        }),
+        json!({
+            "name":"memory_remove",
+            "description":"Remove an obsolete working note by exact key. Give a short reason.",
+            "inputSchema":{"type":"object","properties":{"key":{"type":"string"},"reason":{"type":"string","maxLength":300}},"required":["key","reason"]}
+        }),
+        json!({
+            "name":"memory_history",
+            "description":"Search the rolling revision log for past edits and reasons, newest first. Current notes are already in context. Use before for older pages.",
+            "inputSchema":{"type":"object","properties":{"query":{"type":"string"},"key":{"type":"string"},"before":{"type":"integer"},"limit":{"type":"integer","minimum":1,"maximum":50}}}
+        }),
+        json!({
+            "name":"memory_restore",
+            "description":"Restore the value saved by a revision, or the removed value for a deletion. Records a new revision.",
+            "inputSchema":{"type":"object","properties":{"revision":{"type":"integer"},"reason":{"type":"string","maxLength":300}},"required":["revision","reason"]}
+        }),
+        json!({
+            "name": "speak",
+            "description": "Speak aloud to the user via Kova's voice engine (when OutputMode is voice_only or both). Can be called mid-turn for quick status updates and again with the final answer.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "text": { "type": "string", "description": "Natural spoken text to say aloud." }
+                },
+                "required": ["text"]
+            }
+        }),
+        json!({
+            "name": "reply",
+            "description": "Post a clean, rich formatted message directly to the Kova Chat panel (without tool-call clutter). Natively renders GFM Markdown: headings, tables, task lists, syntax-highlighted fenced code blocks (```rust, ```py, etc.), unified ```diff patches, native ```mermaid diagrams (flowchart, sequenceDiagram, stateDiagram, classDiagram, erDiagram, gantt, pie, xychart-beta, etc.), clickable links, and inline/attached images. Required in chat_only OutputMode, and great alongside a brief kova_speak summary in both mode whenever sharing code, tables, diagrams, or images.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "title": { "type": "string", "description": "Optional short card title/heading." },
+                    "markdown": { "type": "string", "description": "Rich GFM Markdown content (supports syntax-highlighted code blocks, ```diff, ```mermaid diagrams, tables, links, and ![alt](path) images)." },
+                    "images": {
+                        "type": "array",
+                        "description": "Optional image attachments to render below the markdown (local file path or data:image/... URI).",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "source": { "type": "string", "description": "Absolute local file path or base64 data URI." },
+                                "alt": { "type": "string", "description": "Optional caption / alt text." }
+                            },
+                            "required": ["source"]
+                        }
+                    }
+                },
+                "required": ["markdown"]
+            }
+        }),
+        json!({
+            "name": "ask_question",
+            "description": "Ask the user a hands-off, conversational clarifying question and immediately end your turn. Replaces OpenCode's built-in blocking `question` tool. Speaks naturally (when voice is enabled), renders cleanly in Kova Chat & Overlay (including numbered options if provided), and automatically widens Kova's Gatekeeper follow-up window so short spoken answers ('yes', 'the second one', etc.) flow straight back to you.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "question": { "type": "string", "description": "Clear, concise clarifying question for the user (Markdown supported)." },
+                    "spoken": { "type": "string", "description": "Optional natural conversational phrasing to speak aloud if different from `question` (never read markdown or bullet numbers aloud)." },
+                    "options": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Optional short list of choices to show cleanly in Kova Chat & Overlay (e.g. ['Brave', 'Firefox'])."
+                    },
+                    "title": { "type": "string", "description": "Optional short heading for Kova Chat / Overlay." }
+                },
+                "required": ["question"]
+            }
+        }),
+        json!({
+            "name": "capture_screen",
+            "description": "Capture a screenshot of the monitor under the user's cursor (or the active window). STRICTLY TURN-GATED: only permitted when `[ScreenCapture: allowed]` is in the turn header (denied otherwise).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "target": {
+                        "type": "string",
+                        "enum": ["cursor_monitor", "active_window"],
+                        "description": "Which screen region to capture (default: 'cursor_monitor')."
+                    }
+                }
+            }
+        }),
+        json!({
+            "name": "read_clipboard",
+            "description": "Read the user's current system clipboard (text or image). STRICTLY TURN-GATED: only permitted when `[Clipboard: allowed]` is in the turn header (denied otherwise).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {}
+            }
+        }),
+        json!({
+            "name": "get_settings",
+            "description": "Read Kova's current settings, active default target (connection, project, session, agent, model), voice options, and vocabulary.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {}
+            }
+        }),
+        {
+            let mut props = serde_json::Map::new();
+            let entries: &[(&str, Value)] = &[
+                ("connection", json!({ "type": "string", "description": "Target OpenCode server connection name or ID." })),
+                ("project", json!({ "type": "string", "description": "Default target project path or fuzzy name." })),
+                ("session_policy", json!({ "type": "string", "enum": ["always_new", "new_per_task", "always_reuse_project"], "description": "Default worker session policy. Changing away from reuse clears the pin." })),
+                ("session_id", json!({ "type": "string", "description": "Pin an existing session for the current target project and enable reuse. Empty string clears the pin. Select project/server in a separate call first." })),
+                ("agent", json!({ "type": "string", "description": "Default target OpenCode agent name." })),
+                ("model", json!({ "type": "string", "description": "Default target model ('provider/model' or fuzzy match across all OpenCode models)." })),
+                ("effort", json!({ "type": "string", "description": "Default target reasoning effort / model variant (e.g. 'low', 'medium', 'high', 'max', or 'default')." })),
+                ("brain_model", json!({ "type": "string", "description": "Switch Kova's own Brain model ('provider/model' or fuzzy match)." })),
+                ("brain_effort", json!({ "type": "string", "description": "Switch Kova's own Brain reasoning effort / variant." })),
+                ("expressive", json!({ "type": "boolean", "description": "Enable or disable native expressive TTS tags (e.g. Fish S2 [tags], Maya1/Orpheus <tags>)." })),
+                ("persona", json!({ "type": "string", "enum": ["default", "concise", "warm", "jarvis", "tired", "overworked", "super_happy", "dramatic", "sarcastic", "conspiratorial", "custom"], "description": "Assistant personality/persona (useful or funny) that guides spoken tone and expressive TTS tags." })),
+                ("custom_persona", json!({ "type": "string", "description": "Custom free-text persona description (automatically sets persona='custom')." })),
+                ("output_mode", json!({ "type": "string", "enum": ["voice_only", "chat_only", "both"], "description": "Output mode: 'voice_only' (speak aloud only), 'chat_only' (silent formatted Kova Chat replies), or 'both' (voice + rich Kova Chat)." })),
+                ("chat_width", json!({ "type": "string", "enum": ["compact", "normal", "wide", "full"], "description": "Centered max column width for Kova Chat: 'compact' (760px), 'normal' (960px), 'wide' (1280px), or 'full'." })),
+                ("show_tool_summary", json!({ "type": "boolean", "description": "Show a compact text-only summary of tools used (e.g. 'Used 3 · Web Search, Shell') in Kova Chat reply headers." })),
+                ("overlay_enabled", json!({ "type": "boolean", "description": "Enable or disable the transparent click-through HUD overlay." })),
+                ("overlay_always_on", json!({ "type": "boolean", "description": "Keep the transparent chat overlay visible continuously instead of auto-hiding." })),
+                ("overlay_auto_fade", json!({ "type": "boolean", "description": "Fade the overlay completely away after fade_secs of inactivity." })),
+                ("overlay_fade_secs", json!({ "type": "integer", "description": "Seconds before the overlay fades completely away (3-120)." })),
+                ("overlay_opacity", json!({ "type": "number", "description": "Overlay background opacity from 0.25 to 1.0." })),
+                ("overlay_corner", json!({ "type": "string", "enum": ["top_right", "bottom_right", "top_left", "bottom_left"], "description": "Corner anchor for the transparent overlay." })),
+                ("overlay_monitor", json!({ "type": "string", "description": "Monitor output name (e.g. 'DP-1') or 'cursor' to follow the cursor monitor." })),
+                ("voice", json!({ "type": "string", "description": "Orpheus voice name (tara, leah, jess, leo, dan, mia, zac, zoe)." })),
+                ("tts_backend", json!({ "type": "string", "enum": ["kokoro", "orpheus", "maya1", "qwen3_tts", "fish_s2", "remote_openai"], "description": "Switch TTS engine tier: 'kokoro' (CPU only), 'orpheus' (mid GPU), 'maya1' (high GPU voice design), 'qwen3_tts' (high GPU cloning), 'fish_s2' (flagship GPU cloning), or 'remote_openai' (remote server)." })),
+                ("fish_quant", json!({ "type": "string", "enum": ["q8_0", "q6_k", "q5_k_m", "q4_k_m"], "description": "Fish Audio S2 Pro GGUF quantization." })),
+                ("qwen3_mode", json!({ "type": "string", "enum": ["base", "customvoice", "voicedesign"], "description": "Qwen3-TTS 1.7B mode." })),
+                ("kokoro_voice", json!({ "type": "string", "description": "Kokoro CPU voice ID (e.g. 'af_heart', 'af_bella', 'am_michael', 'bm_george')." })),
+                ("maya1_voice_description", json!({ "type": "string", "description": "Natural-language voice description for Maya1 3B." })),
+                ("cloned_voice_id", json!({ "type": "string", "description": "Saved cloned voice profile ID for Fish S2 Pro / Qwen3-TTS Base (or 'none' for default)." })),
+                ("wake_engine", json!({ "type": "string", "enum": ["sherpa_kws", "open_wake_word"], "description": "Wake word engine ('sherpa_kws' for custom text phrases or 'open_wake_word' for .onnx classifier)." })),
+                ("wake_phrases", json!({ "type": "string", "description": "Comma-separated custom wake phrases for Sherpa KWS (e.g. 'Hey Kova, Hey Cova' or 'Kova, Cova')." })),
+                ("stop_phrases", json!({ "type": "string", "description": "Comma-separated spoken phrases that immediately stop Kova speaking (e.g. 'Stop Kova, Kova stop, Stop talking, Quiet, Cancel')." })),
+                ("wake_threshold", json!({ "type": "number", "description": "Wake word trigger threshold (lower = more sensitive, higher = stricter)." })),
+                ("listening_mode", json!({ "type": "string", "enum": ["wake_word", "wake_word_follow_up", "ambient_shadow", "ambient_live"], "description": "Listening mode: wake_word, wake_word_follow_up, or ambient_live (Assistant Mode)." })),
+                ("address_phrases", json!({ "type": "string", "description": "Comma-separated names/phrases that pull Kova into conversation anywhere in a sentence in Assistant Mode (e.g. 'Kova, Hey Kova, Hey Assistant')." })),
+                ("allow_follow_ups", json!({ "type": "boolean", "description": "Allow nameless follow-up turns briefly after Kova finishes replying in Assistant Mode." })),
+                ("transcript_mode", json!({ "type": "string", "enum": ["verbatim", "cleaned"], "description": "Ambient transcript processing. Verbatim preserves selected words. Cleaned removes speech disfluencies without summarizing." })),
+                ("capture_speaker_context", json!({ "type": "boolean", "description": "Passively transcribe desktop speaker audio (Discord/media) as read-only [Speaker] context in Assistant Mode." })),
+                ("allow_screen_capture", json!({ "type": "boolean", "description": "Allow Kova to capture screenshots of the monitor under your cursor when visually relevant or requested." })),
+                ("allow_clipboard_context", json!({ "type": "boolean", "description": "Allow Kova to read your clipboard (text or image) when you reference it." })),
+                ("dataset_logging_enabled", json!({ "type": "boolean", "description": "Enable or disable permanent Parquet logging of Gatekeeper decisions for future local model training." })),
+                ("dataset_dir", json!({ "type": "string", "description": "Directory path where Gatekeeper Parquet dataset files are stored." })),
+                ("cue_enabled", json!({ "type": "boolean", "description": "Enable or disable capture start/end listening cue." })),
+                ("add_vocab", json!({
+                    "type": "object",
+                    "properties": {
+                        "term": { "type": "string" },
+                        "sounds_like": { "type": "array", "items": { "type": "string" } }
+                    },
+                    "required": ["term"]
+                })),
+                ("remove_vocab", json!({ "type": "string", "description": "Remove a vocabulary term." })),
+            ];
+            for (k, v) in entries {
+                props.insert((*k).to_string(), v.clone());
+            }
+            json!({
+                "name": "update_settings",
+                "description": "Update Kova's active default target, voice preferences, overlay HUD settings, or vocabulary entries. Changes persist and immediately update the Kova Control Panel UI.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": Value::Object(props)
+                }
+            })
+        },
+        json!({
+            "name": "list_inventory",
+            "description": "List connected OpenCode servers, or projects (across all servers if connection omitted), sessions for a project, agents, or all available models and their effort variants.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "connection": { "type": "string", "description": "Optional connection name or ID (defaults to active target connection, or all connections for kind='projects')." },
+                    "project": { "type": "string", "description": "Optional project path or fuzzy name when listing sessions/agents/models for a specific project." },
+                    "kind": {
+                        "type": "string",
+                        "enum": ["connections", "projects", "sessions", "agents", "models"],
+                        "description": "Inventory category to list."
+                    }
+                },
+                "required": ["kind"]
+            }
+        }),
+        json!({
+            "name": "dispatch_task",
+            "description": "Continue an existing worker by session_id or the pinned default. For 'tell it' or 'send that message', use relay_turn to send the complete original message. Never start a fresh chat for a follow-up. Only this dispatched turn reports back.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "prompt": { "type": "string", "description": "Instructions for a new assignment. For relaying a user's message use relay_turn instead." },
+                    "relay_turn": { "type": "string", "description": "Copy the numeric ID from [User turn: ...] of the message to forward. Sends its exact user text instead of prompt, without headers or attachments." },
+                    "description": { "type": "string", "description": "Short 3-5 word title for a newly created session." },
+                    "connection": { "type": "string", "description": "Optional server connection name or ID override." },
+                    "project": { "type": "string", "description": "Optional project path or fuzzy name override." },
+                    "session_id": { "type": "string", "description": "Exact existing session to continue. Omit only for a pinned default or an explicitly new task." },
+                    "new_session": { "type": "boolean", "description": "Set true only to create a new chat. Never for a follow-up, correction or relay to an existing agent." },
+                    "agent": { "type": "string", "description": "OpenCode agent name to run (e.g. 'build', 'plan', or custom project agent)." },
+                    "model": { "type": "string", "description": "Model to use ('provider/model' or fuzzy match across all available models)." },
+                    "effort": { "type": "string", "description": "Reasoning effort / model variant (e.g. 'low', 'medium', 'high', 'max')." }
+                }
+            }
+        }),
+        json!({
+            "name": "worker_status",
+            "description": "Inspect running or recently finished worker sessions and any pending permission/question approvals.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {}
+            }
+        }),
+        json!({
+            "name": "reply_or_control",
+            "description": "Approve/deny a pending permission, answer a single-field form question, or abort a running worker session.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "target_id": { "type": "string", "description": "Approval ID (for approve/deny/answer) or session ID (for abort)." },
+                    "action": {
+                        "type": "string",
+                        "enum": ["approve", "approve_always", "deny", "answer", "abort"]
+                    },
+                    "answer": { "type": "string", "description": "Answer text when action is 'answer'." },
+                    "confirm_phrase": { "type": "string", "description": "Exact spoken confirmation phrase when approving a safety-flagged destructive action." }
+                },
+                "required": ["target_id", "action"]
+            }
+        }),
+        json!({
+            "name": "new_conversation",
+            "description": "Start a brand-new persistent OpenCode conversation for Kova's Brain (resetting conversation history and context window), optionally carrying over a concise handoff summary into the new session's first turn.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "handoff": {
+                        "type": "string",
+                        "description": "Optional concise handoff summary (active task, decisions, open items, or facts to carry into the new conversation). Omit for a completely clean slate."
+                    },
+                    "title": {
+                        "type": "string",
+                        "description": "Optional title for the new OpenCode conversation (default: 'Kova Assistant')."
+                    }
+                }
+            }
+        }),
+    ];
+    let text = json!({"type":"string","minLength":1});
+    let flag = json!({"type":"boolean"});
+    for (name, description, properties, required) in [
+        ("search_sessions", "Find root chats by title and exact project directory across paired servers. Page with the returned connection ID and cursor. Activity does not indicate Desktop focus.",
+         json!({"search":text,"connection":text,"directory":text,"cursor":text}), vec![]),
+        ("inspect_session", "Check a chat by exact connection ID and session_id without posting. Only set excerpt=true when the user needs recent text shared with the Brain.",
+         json!({"connection":text,"session_id":text,"excerpt":flag}), vec!["connection","session_id"]),
+        ("attach_session", "Save a verified chat as a worker without posting or changing its settings. Use exact IDs from search.",
+         json!({"connection":text,"session_id":text}), vec!["connection","session_id"]),
+        ("detach_session", "Forget an attachment without cancelling or deleting the chat.",
+         json!({"handle":text}), vec!["handle"]),
+        ("focus_session", "Set the conversational destination for follow-ups. Omit handle to clear focus.",
+         json!({"handle":text}), vec![]),
+        ("pin_session", "Mark an attached worker for retention. Leaves focus and project defaults unchanged.",
+         json!({"handle":text,"pinned":flag}), vec!["handle","pinned"]),
+        ("send_to_session", "Send to exactly one attached idle chat. Supply relay_turn for the complete original user message or prompt for your own assignment. Never retry an uncertain send.",
+         json!({"handle":text,"relay_turn":text,"prompt":text}), vec!["handle"]),
+    ] {
+        tools.push(json!({"name":name,"description":description,
+            "inputSchema":{"type":"object","properties":properties,"required":required,"additionalProperties":false}}));
+    }
+    Value::Array(tools)
+}
+
+fn worker_tool_schemas() -> Value {
+    json!([
+        {
+            "name": "report_to_kova",
+            "description": "Send a concise, plain-English summary back to Kova (the user's voice assistant) when your Kova-requested task finishes, hits a blocker, needs user input, or reaches an important milestone. Avoid raw code blocks or long logs so Kova can relay it naturally by voice.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "summary": {
+                        "type": "string",
+                        "description": "Concise 1-3 sentence plain-English summary of what you found, changed, or need from the user."
+                    },
+                    "status": {
+                        "type": "string",
+                        "enum": ["done", "progress", "needs_input", "blocked"],
+                        "description": "Report kind (default: 'done'). Use 'progress', 'needs_input', or 'blocked' to alert Kova immediately mid-task."
+                    },
+                    "details": {
+                        "type": "string",
+                        "description": "Optional brief extra context for Kova's Brain (e.g. key file names or test counts) without dumping huge output."
+                    },
+                    "session_id": {
+                        "type": "string",
+                        "description": "Optional explicit session ID (normally inferred automatically from OpenCode metadata)."
+                    }
+                },
+                "required": ["summary"]
+            }
+        },
+        {
+            "name": "kova_context",
+            "description": "Check whether this session is being orchestrated by Kova and retrieve Kova response guidelines.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {}
+            }
+        }
+    ])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct DummyBackend;
+
+    #[async_trait::async_trait]
+    impl McpBackend for DummyBackend {
+        async fn memory(&self, action: kova_core::memory::MemoryAction) -> Result<Value,String> {
+            Ok(json!(action))
+        }
+        async fn speak(&self, text: String) -> Result<String, String> {
+            Ok(format!("spoke:{text}"))
+        }
+        async fn reply(
+            &self,
+            _title: Option<String>,
+            markdown: String,
+            _images: Vec<ReplyImageArg>,
+        ) -> Result<String, String> {
+            Ok(format!("replied:{markdown}"))
+        }
+        async fn ask_question(
+            &self,
+            _title: Option<String>,
+            question: String,
+            _spoken: Option<String>,
+            _options: Vec<String>,
+        ) -> Result<String, String> {
+            Ok(format!("asked:{question}"))
+        }
+        async fn capture_screen(&self, target: String) -> Result<Vec<McpContentBlock>, String> {
+            Ok(vec![McpContentBlock::Text(format!("captured:{target}"))])
+        }
+        async fn read_clipboard(&self) -> Result<Vec<McpContentBlock>, String> {
+            Ok(vec![McpContentBlock::Text("clipboard:ok".into())])
+        }
+        async fn get_settings(&self) -> Result<Value, String> {
+            Ok(json!({ "ok": true }))
+        }
+        async fn update_settings(&self, args: Value) -> Result<Value, String> {
+            Ok(args)
+        }
+        async fn list_inventory(
+            &self,
+            _connection: Option<String>,
+            _project: Option<String>,
+            kind: String,
+        ) -> Result<Value, String> {
+            Ok(json!({ "kind": kind }))
+        }
+        async fn dispatch_task(&self, _args: Value) -> Result<Value, String> {
+            Ok(json!({ "dispatched": true }))
+        }
+        async fn worker_session(&self, action: &str, args: Value) -> Result<Value, String> {
+            Ok(json!({"action":action,"args":args}))
+        }
+        async fn worker_status(&self) -> Result<Value, String> {
+            Ok(json!({ "workers": [] }))
+        }
+        async fn reply_or_control(&self, _args: Value) -> Result<Value, String> {
+            Ok(json!({ "ok": true }))
+        }
+        async fn new_conversation(
+            &self,
+            handoff: Option<String>,
+            title: Option<String>,
+        ) -> Result<Value, String> {
+            Ok(json!({
+                "session_id": "ses_new",
+                "has_handoff": handoff.is_some(),
+                "title": title.unwrap_or_else(|| "Kova Assistant".into())
+            }))
+        }
+        async fn report_from_worker(
+            &self,
+            session_id: Option<String>,
+            summary: String,
+            status: String,
+            _details: Option<String>,
+        ) -> Result<Value, String> {
+            Ok(json!({ "reported": true, "session_id": session_id, "status": status, "summary": summary }))
+        }
+        async fn worker_context(&self, session_id: Option<String>) -> Result<Value, String> {
+            Ok(json!({ "managed_by_kova": session_id.is_some() }))
+        }
+    }
+
+    #[tokio::test]
+    async fn new_conversation_accepts_optional_handoff_only_on_brain() {
+        let backend = DummyBackend;
+        for (args, expected, title) in [
+            (json!({"handoff": "  "}), false, "Kova Assistant"),
+            (
+                json!({"handoff": "resume tests", "title": " Tests "}),
+                true,
+                "Tests",
+            ),
+        ] {
+            let out = dispatch_brain_tool(&backend, "new_conversation", args)
+                .await
+                .unwrap();
+            let result: Value =
+                serde_json::from_str(out[0].to_json()["text"].as_str().unwrap()).unwrap();
+            assert_eq!(result["has_handoff"], expected);
+            assert_eq!(result["title"], title);
+        }
+        assert!(
+            dispatch_worker_tool(&backend, "new_conversation", json!({}), None)
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn session_tools_are_brain_only() {
+        let args = json!({"handle":"w9","prompt":"Run the tests"});
+        for name in ["search_sessions", "inspect_session", "attach_session", "send_to_session",
+                     "pin_session", "focus_session", "detach_session"] {
+            let blocks = dispatch_brain_tool(&DummyBackend, name, args.clone()).await.unwrap();
+            let result: Value = serde_json::from_str(blocks[0].to_json()["text"].as_str().unwrap()).unwrap();
+            assert_eq!(result, json!({"action":name,"args":args}));
+            assert!(dispatch_worker_tool(&DummyBackend, name, args.clone(), None).await.is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn mcp_lists_brain_and_worker_tools() {
+        assert_eq!(brain_tool_schemas().as_array().unwrap().len(), 23);
+        assert_eq!(worker_tool_schemas().as_array().unwrap().len(), 2);
+        let backend = DummyBackend;
+        let out = dispatch_brain_tool(&backend, "speak", json!({ "text": "Hello Kova" }))
+            .await
+            .unwrap();
+        assert_eq!(out[0].to_json()["text"], "spoke:Hello Kova");
+        let q = dispatch_brain_tool(
+            &backend,
+            "ask_question",
+            json!({ "question": "Brave or Firefox?", "options": ["Brave", "Firefox"] }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(q[0].to_json()["text"], "asked:Brave or Firefox?");
+        let rep = dispatch_worker_tool(
+            &backend,
+            "report_to_kova",
+            json!({ "summary": "All tests pass.", "status": "done" }),
+            Some("ses_123".into()),
+        )
+        .await
+        .unwrap();
+        let rep_val: Value =
+            serde_json::from_str(rep[0].to_json()["text"].as_str().unwrap()).unwrap();
+        assert_eq!(rep_val["session_id"], "ses_123");
+    }
+}
