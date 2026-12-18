@@ -676,6 +676,38 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires KOVA_TEST_KWS_DIR, KOVA_TEST_STOP_WAV and KOVA_TEST_NEGATIVE_WAV"]
+    fn spoken_stop_from_wav() -> Result<(), String> {
+        let dir = std::env::var_os("KOVA_TEST_KWS_DIR").ok_or("Missing KWS directory")?;
+        let cfg = kova_core::config::VoiceConfig::default();
+        let mut detector = SherpaKwsDetector::load(
+            Path::new(&dir),
+            &cfg.stop_phrases,
+            (cfg.kws_score * 0.95).clamp(0.5, 4.0),
+            cfg.kws_threshold.max(0.28),
+        )
+        .map_err(|e| e.to_string())?;
+        for (key, expected) in [
+            ("KOVA_TEST_STOP_WAV", true),
+            ("KOVA_TEST_NEGATIVE_WAV", false),
+        ] {
+            let wav = std::env::var_os(key).ok_or(key)?;
+            let (rate, samples) = crate::read_wav_mono_f32(Path::new(&wav))?;
+            for lead in [0, 16_000, 41_600] {
+                detector.reset();
+                let mut stream = vec![0.0; lead];
+                stream.extend(crate::resample_linear(&samples, rate, 16000));
+                stream.extend([0.0; 16000]);
+                let hit = stream
+                    .chunks_exact(WakeWordDetector::CHUNK_SAMPLES)
+                    .find_map(|chunk| detector.process_samples(chunk));
+                assert_eq!(hit.is_some(), expected, "{key}, lead={lead}, hit={hit:?}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     #[ignore = "requires KOVA_TEST_KWS_DIR and KOVA_TEST_WAKE_WAV with a single Hey Kova"]
     fn wake_phrase_from_wav() -> Result<(), String> {
         let wav = std::env::var_os("KOVA_TEST_WAKE_WAV").ok_or("Missing wake clip")?;
