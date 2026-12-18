@@ -8,14 +8,14 @@ for a full copy on filesystems without reflinks.
 
 ```sh
 ./scripts/public-build.sh linux vulkan
-./scripts/public-build.sh linux cuda
-./scripts/public-build.sh windows cpu
 ./scripts/public-build.sh windows vulkan
-./scripts/public-build.sh windows cuda
 ```
 
-The wrapper forwards `KOVA_UPDATE_URL`, `KOVA_UPDATE_PUBLIC_KEY`,
-`CMAKE_CUDA_ARCHITECTURES` and `XWIN_ACCEPT_LICENSE` when set.
+Public builds use Vulkan and the committed update feed and key. The wrapper
+forwards `XWIN_ACCEPT_LICENSE` when set. For local CPU or CUDA builds use the
+[Windows build instructions](../docs/windows.md) or, for Linux CUDA,
+`./scripts/cargo build --release --locked -p kova-app --features kova-voice/orpheus-cuda`.
+Keep local binaries out of Git and public releases.
 See `docs/windows.md` for SDK licensing. The sandbox retains networking
 for dependency downloads. It builds a Git archive in `/src` with a fresh
 home and hostname. Native compilers that ignore prefix maps can retain

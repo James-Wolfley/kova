@@ -12,6 +12,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import tarfile
 import tempfile
 import time
 import tomllib
@@ -25,12 +26,13 @@ from cross import package
 ROOT = Path(__file__).resolve().parents[1]
 PIN = "crates/kova-app/src/update-key.txt"
 DOWNLOAD = "https://github.com/James-Wolfley/kova/releases/download"
+FEED = "https://github.com/James-Wolfley/kova/releases/latest/download"
 LINUX = "linux-x86_64"
+WINDOWS = "windows-x86_64-vulkan"
 LINUX_TEXTS = (Path("LICENSE"), Path("target/notices/linux-vulkan") / package.NOTICES)
 INPUTS = {
     LINUX: Path("target/public/linux-vulkan/kova"),
-    **{f"windows-x86_64-{backend}": Path(f"target/public/windows-{backend}/kova-windows-x64-{backend}.zip")
-       for backend in ("cpu", "vulkan", "cuda")},
+    WINDOWS: Path("target/public/windows-vulkan/kova-windows-x64-vulkan.zip"),
 }
 STABLE = re.compile(r"(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2}")
 
@@ -135,7 +137,7 @@ def private_markers(users):
     return {s.encode(enc) for s in strings for enc in ("utf-8", "utf-16le")}
 
 
-def check_contents(path, markers, pin=None, version=None):
+def check_contents(path, markers, pin=None, version=None, target=None):
     with path.open("rb") as src, mmap.mmap(src.fileno(), 0, access=mmap.ACCESS_READ) as data:
         for marker in markers:
             at = data.find(marker)
@@ -152,9 +154,11 @@ def check_contents(path, markers, pin=None, version=None):
         # The Windows UI embeds this label. Never run a Windows executable on the signer.
         if version and not re.search(rb"Kova v" + re.escape(version.encode()) + rb"(?![0-9.+-])", data):
             raise ValueError("Wrong Windows version")
+        if target and data.find(f"{FEED}/kova-{target}.json".encode()) < 0:
+            raise ValueError(f"Missing public Vulkan feed in {path.name}")
 
 
-def check_windows(path, backend, version, pin, markers):
+def check_windows(path, version, pin, markers):
     required = {"kova.exe", "windows.md", "install-tts-engines.py", *package.RUNTIME, *package.TEXT_LIMITS}
     with path.open("rb") as src:
         header = src.read(4)
@@ -165,12 +169,6 @@ def check_windows(path, backend, version, pin, markers):
         root = Path(tmp)
         entries = archive.infolist()
         names = {entry.filename for entry in entries}
-        if backend == "cuda":
-            for prefix in package.CUDA:
-                matches = [name for name in names if re.fullmatch(prefix + r"[0-9]+\.dll", name.lower())]
-                if len(matches) != 1:
-                    raise ValueError(f"Expected one {prefix} runtime")
-                required.update(matches)
         if names != required or len(entries) != len(names) or archive.comment:
             raise ValueError("Unexpected Windows ZIP contents")
         if sum(entry.file_size for entry in entries) > 2 * 1024**3:
@@ -185,7 +183,7 @@ def check_windows(path, backend, version, pin, markers):
             with archive.open(entry) as src, file.open("xb") as dest:
                 shutil.copyfileobj(src, dest)
             if file.name == "kova.exe":
-                check_contents(file, markers, pin, version)
+                check_contents(file, markers, pin, version, WINDOWS)
             else:
                 check_contents(file, markers)
                 if file.name in package.TEXT_LIMITS:
@@ -196,7 +194,71 @@ def check_windows(path, backend, version, pin, markers):
                     raise ValueError("Wrong bundled documentation")
                 if file.name == "install-tts-engines.py" and file.read_bytes() != (ROOT / "scripts" / file.name).read_bytes():
                     raise ValueError("Wrong bundled speech installer")
-        package.runtime_files(backend, root, root, root)
+        package.runtime_files("vulkan", root, root, None)
+
+
+def mpl_files(tag):
+    folder = Path("target/mpl-sources") / tag
+    return tuple(folder / name for name in (
+        f"kova-mpl-sources-{tag}.tar.gz", "MPL-SOURCES.txt", "MPL-SHA256SUMS"
+    ))
+
+
+# SHA-256 of the ordered source checksum lines produced by mpl-sources.py.
+# Only MPL-SOURCES.txt varies with Kova's version. Verify it separately.
+MPL_TREE = "ec2f14225add5424da8c9a9292ed7f107c03e8dd9416c9b3051bac7680eead90"
+
+
+def check_source_archive(path, notice):
+    prefix = path.name.removesuffix(".tar.gz") + "/"
+    lines = bytearray()
+    total = 0
+    complete = False
+    with tarfile.open(path, "r|gz") as tar:
+        for member in tar:
+            total += member.size
+            if (complete or not member.isfile() or not member.name.startswith(prefix)
+                    or not 0 <= member.size <= 2**20 or total > 64 * 2**20
+                    or len(lines) > 2**20):
+                raise ValueError("Invalid MPL source member")
+            name = member.name[len(prefix):]
+            data = tar.extractfile(member).read()
+            if name == "SHA256SUMS":
+                first = f"{hashlib.sha256(notice).hexdigest()}  MPL-SOURCES.txt\n".encode()
+                if data != first + lines or hashlib.sha256(lines).hexdigest() != MPL_TREE:
+                    raise ValueError("Unexpected MPL source tree")
+                complete = True
+            elif member.offset == 0:
+                if name != "MPL-SOURCES.txt" or data != notice:
+                    raise ValueError("Wrong embedded MPL source notice")
+            else:
+                lines.extend(f"{hashlib.sha256(data).hexdigest()}  {name}\n".encode())
+    if not complete:
+        raise ValueError("Missing MPL source inventory")
+
+
+def stage_sources(staged, tag, hashes, key, markers):
+    archive, notice, sums = mpl_files(tag)
+    for path in (archive, notice, sums):
+        src = ROOT / path
+        if src.is_symlink() or not src.is_file() or src.samefile(key):
+            raise ValueError("Expected regular MPL source files")
+        dest = staged / path.name
+        shutil.copyfile(src, dest)
+        if digest(dest, 64) != hashes[str(path)]:
+            raise ValueError("MPL checksum mismatch")
+        check_contents(dest, markers)
+    expected = "".join(f"{hashes[str(p)]}  {p.name}\n" for p in (archive, notice))
+    if (staged / sums.name).read_text() != expected:
+        raise ValueError("Wrong MPL checksum list")
+    text = (staged / notice.name).read_bytes()
+    if f"{DOWNLOAD}/{tag}/{archive.name}\n".encode() not in text:
+        raise ValueError("Wrong MPL source URL")
+    check_source_archive(staged / archive.name, text)
+    with zipfile.ZipFile(staged / INPUTS[WINDOWS].name) as windows:
+        if (text not in windows.read(package.NOTICES)
+                or text not in (staged / package.NOTICES).read_bytes()):
+            raise ValueError("Missing MPL source notice")
 
 
 def stage(args):
@@ -209,9 +271,9 @@ def stage(args):
         if not re.fullmatch("[0-9a-f]{64}", sha) or name in hashes:
             raise ValueError("Expected unique sha256sum lines")
         hashes[name] = sha
-    if set(hashes) != set(map(str, (*INPUTS.values(), *LINUX_TEXTS))):
-        raise ValueError("Expected checksums for all four builds and both Linux license files")
     tag = f"v{args.version}"
+    if set(hashes) != set(map(str, (*INPUTS.values(), *LINUX_TEXTS, *mpl_files(tag)))):
+        raise ValueError("Expected checksums for both Vulkan builds, Linux license files and MPL sources")
     out = ROOT / "target" / "releases" / tag
     if out.exists() or out.is_symlink():
         raise ValueError(f"Stage already exists: {out}")
@@ -240,20 +302,21 @@ def stage(args):
             if hashes[str(source)] != sha:
                 raise ValueError(f"Verified checksum mismatch: {source}")
             if target == LINUX:
-                check_contents(artifact, markers, pin)
+                check_contents(artifact, markers, pin, target=LINUX)
                 if linux_version(artifact) != (target, args.version):
                     raise ValueError("Wrong Linux target or version")
             else:
                 check_contents(artifact, markers)
-                check_windows(artifact, target.rsplit("-", 1)[1], args.version, pin, markers)
+                check_windows(artifact, args.version, pin, markers)
             verified[target] = artifact, sha
+        stage_sources(staged, tag, hashes, key, markers)
         # Never use the signing key until every package has passed review checks.
         for target, (artifact, sha) in verified.items():
             url = f"{DOWNLOAD}/{tag}/{artifact.name}"
             envelope = sign(key, target, args.version, artifact.stat().st_size, sha, url, args.days)
             (staged / f"kova-{target}.json").write_text(envelope + "\n")
         staged.rename(out)
-    print(f"Upload the ten files in {out.relative_to(ROOT)} manually to GitHub release {tag}")
+    print(f"Upload the nine files in {out.relative_to(ROOT)} manually to GitHub release {tag}")
 
 
 def main():

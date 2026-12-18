@@ -6,12 +6,6 @@ const VALID_ORPHEUS_TAGS: &[&str] = &[
     "laugh", "chuckle", "sigh", "cough", "sniffle", "groan", "yawn", "gasp",
 ];
 
-const VALID_MAYA1_TAGS: &[&str] = &[
-    "laugh", "chuckle", "sigh", "cough", "sniffle", "groan", "yawn", "gasp", "whisper",
-    "scream", "cry", "giggle", "snort", "sing", "angry", "excited", "sad", "surprised",
-    "sarcastic", "curious",
-];
-
 static CODE_BLOCK_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?s)```.*?```").expect("valid regex"));
 static INLINE_CODE_RE: LazyLock<Regex> =
@@ -30,16 +24,6 @@ static MD_MARKERS_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"[*_~#]+").expect("valid regex"));
 static WHITESPACE_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\s+").expect("valid regex"));
-
-/// Cleans assistant text for natural TTS playback and enforces Orpheus expressive tags.
-pub fn prepare_for_speech(raw: &str, expressive: bool) -> String {
-    prepare_for_speech_with_tags(raw, expressive, VALID_ORPHEUS_TAGS)
-}
-
-/// Cleans assistant text for Maya1 (supports Maya1's broader 20-tag `<tag>` emotion set).
-pub fn prepare_for_maya1(raw: &str, expressive: bool) -> String {
-    prepare_for_speech_with_tags(raw, expressive, VALID_MAYA1_TAGS)
-}
 
 /// Cleans assistant text for Fish Audio S2 Pro:
 /// - Preserves `[tag]` square-bracket emotion/paralinguistic/freeform tags when `expressive == true`.
@@ -84,7 +68,8 @@ pub fn prepare_for_fish_s2(raw: &str, expressive: bool) -> String {
     WHITESPACE_RE.replace_all(text.trim(), " ").into_owned()
 }
 
-fn prepare_for_speech_with_tags(raw: &str, expressive: bool, allowed_tags: &[&str]) -> String {
+/// Cleans assistant text for natural TTS playback and enforces Orpheus expressive tags.
+pub fn prepare_for_speech(raw: &str, expressive: bool) -> String {
     let mut text = CODE_BLOCK_RE.replace_all(raw, " ").into_owned();
     text = INLINE_CODE_RE.replace_all(&text, "$1").into_owned();
     text = MD_LINK_RE.replace_all(&text, "$1").into_owned();
@@ -111,7 +96,7 @@ fn prepare_for_speech_with_tags(raw: &str, expressive: bool, allowed_tags: &[&st
                 return String::new();
             }
             let inner = caps[1].trim().to_ascii_lowercase();
-            if allowed_tags.contains(&inner.as_str()) {
+            if VALID_ORPHEUS_TAGS.contains(&inner.as_str()) {
                 format!("<{inner}>")
             } else {
                 String::new()

@@ -14,7 +14,6 @@ orpheus = ["onnx", "dep:llama-cpp-2"]
 orpheus-cuda = ["orpheus", "llama-cpp-2/cuda"]
 
 [dependencies]
-base64.workspace = true
 kova-core.workspace = true
 regex.workspace = true
 reqwest.workspace = true

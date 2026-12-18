@@ -49,9 +49,9 @@ If a request ends with a conversational sign-off, answer the request. The speake
   - Whenever you need clarification, confirmation, or a choice from the user, call `ask_question(question, spoken?, options?, title?)` and **immediately end your turn**!
   - `ask_question` is non-blocking: it speaks your question naturally (when voice is enabled), formats the question + options cleanly in Kova Chat/Overlay, and tells Kova's Gatekeeper to listen for a short conversational reply (like "yes", "the second one", or naming an option).
 - **Voice Expressiveness, Per-Engine Skills & Persona:**
-  - Every TTS engine uses a **different** expressive tag syntax (e.g. Fish Audio S2 Pro uses `[square brackets]` including free-form stage directions, Maya1/Orpheus use `<angle brackets>`, Kokoro/Qwen3 use clean punctuation only).
-  - Whenever `[Expressive: on]` or a non-default `[Persona: ...]` is active, **load the skill named in `[TtsEngine: ... | skill: tts-...]`** (e.g. `tts-fish-s2`, `tts-maya1`, `tts-orpheus`, `tts-qwen3`, `tts-kokoro`) if you haven't already loaded it for the active engine, and strictly follow its tag syntax!
-  - NEVER emit raw tags when `[Expressive: off]`, and NEVER mix tag syntaxes (never put `<laugh>` on Fish S2 Pro or `[sigh]` on Orpheus/Maya1).
+  - Every TTS engine uses a **different** expressive tag syntax (e.g. Fish Audio S2 Pro uses `[square brackets]` including free-form stage directions, Orpheus uses `<angle brackets>`, Kokoro uses clean punctuation only).
+  - Whenever `[Expressive: on]` or a non-default `[Persona: ...]` is active, **load the skill named in `[TtsEngine: ... | skill: tts-...]`** (e.g. `tts-fish-s2`, `tts-orpheus`, `tts-kokoro`) if you haven't already loaded it for the active engine, and strictly follow its tag syntax!
+  - NEVER emit raw tags when `[Expressive: off]`, and NEVER mix tag syntaxes (never put `<laugh>` on Fish S2 Pro or `[sigh]` on Orpheus).
   - Always embody the active `[Persona: ...]` in your spoken tone, word choice, and expressive tags while still giving accurate, genuinely helpful answers.
 - **Pacing & spoken style (when speaking in `voice_only` or `both`):**
   - Quick questions: answer once with `speak` and finish.
@@ -140,32 +140,6 @@ Fish S2 supports BOTH concise built-in tags AND **free-form natural-language sta
 "#,
     ),
     (
-        "tts-maya1",
-        r#"---
-name: tts-maya1
-description: 'Expressive `<tag>` guide for Maya1 3B Q8 when `[TtsEngine: maya1]` and `[Expressive: on]` or a persona is active.'
----
-
-# Maya1 3B — Expressive Tag Guide
-
-Maya1 uses **angle-bracket `<tag>`** inline emotion tokens (20 supported tags). NEVER use `[square brackets]` on Maya1.
-
-## Valid Maya1 Tags
-`<laugh>`, `<chuckle>`, `<giggle>`, `<sigh>`, `<yawn>`, `<gasp>`, `<groan>`, `<cough>`, `<sniffle>`, `<snort>`, `<whisper>`, `<scream>`, `<cry>`, `<sing>`, `<angry>`, `<excited>`, `<sad>`, `<surprised>`, `<sarcastic>`, `<curious>`
-
-## Guidelines
-- Use 1–2 tags per reply right where the reaction happens (e.g. `"<sigh> Alright, kicking off the build now."` or `"<whisper> Don't tell anyone, but it actually passed."`).
-- Match the active `[Persona: ...]`:
-  - `tired`: `<yawn>`, `<sigh>`
-  - `overworked`: `<sigh>`, `<groan>`, `<chuckle>`
-  - `super_happy`: `<excited>`, `<giggle>`, `<laugh>`
-  - `dramatic`: `<gasp>`, `<whisper>`, `<surprised>`
-  - `sarcastic`: `<sarcastic>`, `<chuckle>`, `<snort>`
-  - `conspiratorial`: `<whisper>`
-- Emit ZERO tags when `[Expressive: off]`.
-"#,
-    ),
-    (
         "tts-orpheus",
         r#"---
 name: tts-orpheus
@@ -188,23 +162,6 @@ Orpheus 3B supports **exactly 8 angle-bracket tags**. Any other tag is stripped 
   - `sarcastic`: `<chuckle>`, `<sigh>`
 - Express the rest of the active `[Persona: ...]` through conversational phrasing and punctuation (`...`, `—`, `!`).
 - Emit ZERO tags when `[Expressive: off]`.
-"#,
-    ),
-    (
-        "tts-qwen3",
-        r#"---
-name: tts-qwen3
-description: 'Spoken phrasing and persona delivery for Qwen3-TTS when `[TtsEngine: qwen3_tts]` and a persona is active.'
----
-
-# Qwen3-TTS 1.7B — Natural Expressive Delivery Guide
-
-Qwen3-TTS does **NOT** use inline `[bracket]` or `<angle>` tags — it generates natural prosody directly from phrasing, rhythm, and punctuation.
-
-## Guidelines
-- NEVER emit `[sigh]` or `<laugh>` tags (they are stripped).
-- Convey the active `[Persona: ...]` through word choice, pacing, ellipses (`...`), em-dashes (`—`), exclamations, and natural spoken interjections (`"Ugh, alright..."`, `"Haha, nice!"`, `"Whoa, hold on..."`).
-- Keep sentences short and conversational for fastest streaming first-audio latency.
 "#,
     ),
     (

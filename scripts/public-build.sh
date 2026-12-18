@@ -5,16 +5,16 @@ set -euo pipefail
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
 root=$(pwd -P)
 platform=${1:-}
-backend=${2:-vulkan}
-case "$platform-$backend" in
-    linux-vulkan|linux-cuda|windows-cpu|windows-vulkan|windows-cuda) ;;
-    *) echo "Usage: $0 linux|windows [vulkan|cuda|cpu (Windows only)] [--forbid STRING ...]" >&2; exit 2 ;;
+backend=vulkan
+case "$platform" in
+    linux|windows) ;;
+    *) echo "Usage: $0 linux|windows [vulkan] [--forbid STRING ...]" >&2; exit 2 ;;
 esac
 shift
-if (($#)); then shift; fi
+if [[ ${1:-} == vulkan ]]; then shift; fi
 scan=()
 while (($#)); do
-    [[ $1 == --forbid && $# -ge 2 ]] || exit 2
+    [[ $1 == --forbid && $# -ge 2 ]] || { echo "Public builds require Vulkan" >&2; exit 2; }
     scan+=("--forbid=$2")
     shift 2
 done
@@ -54,7 +54,6 @@ if [[ $platform == windows ]]; then
 else
     artifact=target/release/kova
     build=(./scripts/cargo build --release --locked -p kova-app)
-    if [[ $backend == cuda ]]; then build+=(--features kova-voice/orpheus-cuda); fi
 fi
 
 printf 'builder:x:%s:%s::/build:/bin/bash\n' "$(id -u)" "$(id -g)" > "$work/passwd"
@@ -64,19 +63,19 @@ box=(bwrap --die-with-parent --unshare-user --unshare-pid --unshare-uts --hostna
     --ro-bind "$work/passwd" /etc/passwd --ro-bind "$work/group" /etc/group
     --bind "$src" /src --chdir /src --clearenv
     --setenv HOME /build --setenv USER builder --setenv LOGNAME builder
-    --setenv PATH /usr/local/bin:/usr/bin:/bin:/opt/cuda/bin --setenv LANG C.UTF-8
+    --setenv PATH /usr/local/bin:/usr/bin:/bin --setenv LANG C.UTF-8
     --setenv RUSTFLAGS --remap-path-prefix=/src=.
     --setenv CFLAGS -ffile-prefix-map=/src=.
     --setenv CXXFLAGS -ffile-prefix-map=/src=.
     --setenv CFLAGS_x86_64_pc_windows_msvc /clang:-ffile-prefix-map=/src=.
     --setenv CXXFLAGS_x86_64_pc_windows_msvc /clang:-ffile-prefix-map=/src=.
     --setenv CROSS_BACKEND "$backend")
-for path in /bin /sbin /lib /lib64 /opt/cuda /etc/{ld.so.cache,resolv.conf,nsswitch.conf,ssl,ca-certificates,pki}; do
+for path in /bin /sbin /lib /lib64 /etc/{ld.so.cache,resolv.conf,nsswitch.conf,ssl,ca-certificates,pki}; do
     if [[ -e $path ]]; then box+=(--ro-bind "$path" "$path"); fi
 done
-for name in KOVA_UPDATE_URL KOVA_UPDATE_PUBLIC_KEY XWIN_ACCEPT_LICENSE CMAKE_CUDA_ARCHITECTURES; do
-    if [[ -n ${!name:-} ]]; then box+=(--setenv "$name" "${!name}"); fi
-done
+if [[ -n ${XWIN_ACCEPT_LICENSE:-} ]]; then
+    box+=(--setenv XWIN_ACCEPT_LICENSE "$XWIN_ACCEPT_LICENSE")
+fi
 "${box[@]}" -- "${build[@]}" >&2
 
 python3 scripts/public-scan.py --build-root "$work" --build-root "$tools" \

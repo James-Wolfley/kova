@@ -1,4 +1,4 @@
-use kova_core::{MAYA1_PRESETS, Qwen3TtsMode, RuntimeSnapshot, TtsBackendKind, find_voice_preset};
+use kova_core::{RuntimeSnapshot, TtsBackendKind, find_voice_preset};
 
 pub(super) fn text(snap: &RuntimeSnapshot, typed: &str) -> String {
     if typed.trim().is_empty() {
@@ -70,40 +70,13 @@ pub(super) fn line(snap: &RuntimeSnapshot) -> String {
             "zoe" => "Hi, I'm Zoe. I'm here to help you out.",
             _ => return introduction(&t.voice),
         },
-        TtsBackendKind::Maya1 => match MAYA1_PRESETS
-            .iter()
-            .find(|(_, desc)| *desc == t.maya1_voice_description.trim())
-            .map(|(label, _)| *label)
-        {
-            Some("Warm US Female") => "Hi there. I'm happy to help you today.",
-            Some("Calm US Male") => "Hi. I'm here whenever you need help.",
-            Some("Crisp UK Female") => "Hello. How may I help you today?",
-            Some("Energetic Young Male") => "Hey there! What can I help you with?",
-            _ => "Hi there. I'd be happy to help.",
-        },
-        TtsBackendKind::Qwen3Tts if t.qwen3_mode == Qwen3TtsMode::CustomVoice => {
-            match t.qwen3_speaker.trim().to_ascii_lowercase().as_str() {
-                "vivian" => "Hi, I'm Vivian, and I'm happy to help.",
-                "serena" => "Hello, I'm Serena. What can I help you with?",
-                "ryan" => "Hey, I'm Ryan. I'm glad to help out.",
-                "aiden" => "Hi, I'm Aiden. How can I help?",
-                "uncle_fu" => "Hello, I'm Uncle Fu. I'm happy to help you.",
-                "ono_anna" => "Hi, I'm Ono Anna. How can I help you today?",
-                "sohee" => "Hi there, I'm Sohee. I'm here to help.",
-                "eric" => "Hi, I'm Eric. What do you need help with?",
-                "dylan" => "Hey, I'm Dylan. I'm ready to help.",
-                _ => return introduction(&t.qwen3_speaker),
-            }
-        }
-        TtsBackendKind::Qwen3Tts if t.qwen3_mode == Qwen3TtsMode::VoiceDesign => {
-            "Hello there. What would you like help with today?"
-        }
-        TtsBackendKind::FishS2 | TtsBackendKind::Qwen3Tts => {
-            let id = match t.cloned_voice_id.as_deref().map(str::trim) {
-                None | Some("") if t.backend == TtsBackendKind::FishS2 => "preset:elena",
-                None | Some("") => return "Hi. How can I help you today?".into(),
-                Some(id) => id,
-            };
+        TtsBackendKind::FishS2 => {
+            let id = t
+                .cloned_voice_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+                .unwrap_or("random");
             if id == "random" {
                 return "Hey there. How can I help?".into();
             }
@@ -146,61 +119,36 @@ fn introduction(name: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use kova_core::{
-        CLONE_VOICE_PRESETS, ClonedVoiceProfile, KOKORO_VOICES, ORPHEUS_VOICES, QWEN3_SPEAKERS,
-    };
+    use kova_core::{CLONE_VOICE_PRESETS, ClonedVoiceProfile, KOKORO_VOICES, ORPHEUS_VOICES};
     use std::collections::HashSet;
 
     #[test]
     fn every_builtin_has_a_distinct_script() {
         let mut snap = RuntimeSnapshot::default();
         let mut lines = HashSet::new();
-        let mut check = |snap: &RuntimeSnapshot, name: Option<&str>| {
+        let mut check = |snap: &RuntimeSnapshot, name: &str| {
             let sample = line(snap);
             assert!(sample.contains("help"), "{sample}");
             assert!(sample.split_whitespace().count() <= 13, "{sample}");
-            if let Some(name) = name {
-                let expected = format!("i'm {}", name.replace('_', " ").to_lowercase());
-                assert!(sample.to_lowercase().contains(&expected), "{sample}");
-            } else {
-                assert!(!sample.contains("I'm Maya"));
-            }
+            let expected = format!("i'm {}", name.to_lowercase());
+            assert!(sample.to_lowercase().contains(&expected), "{sample}");
             assert_ne!(sample, introduction(""));
             assert!(lines.insert(sample.clone()), "Repeated script: {sample}");
         };
         snap.config.tts.backend = TtsBackendKind::Kokoro;
         for &(_, id, label) in KOKORO_VOICES {
             snap.config.tts.kokoro_voice = id.into();
-            check(&snap, label.split(" (").next());
+            check(&snap, label.split(" (").next().unwrap());
         }
         snap.config.tts.backend = TtsBackendKind::Orpheus;
         for &id in ORPHEUS_VOICES {
             snap.config.tts.voice = id.into();
-            check(&snap, Some(id));
+            check(&snap, id);
         }
-        snap.config.tts.backend = TtsBackendKind::Maya1;
-        snap.config.tts.maya1_voice_description.clear();
-        check(&snap, None);
-        for &(_, desc) in MAYA1_PRESETS {
-            snap.config.tts.maya1_voice_description = desc.into();
-            check(&snap, None);
-        }
-        snap.config.tts.backend = TtsBackendKind::Qwen3Tts;
-        snap.config.tts.qwen3_mode = Qwen3TtsMode::VoiceDesign;
-        check(&snap, None);
-        snap.config.tts.qwen3_mode = Qwen3TtsMode::CustomVoice;
-        for &id in QWEN3_SPEAKERS {
-            snap.config.tts.qwen3_speaker = id.into();
-            check(&snap, Some(id));
-        }
-        snap.config.tts.qwen3_mode = Qwen3TtsMode::Base;
+        snap.config.tts.backend = TtsBackendKind::FishS2;
         for p in CLONE_VOICE_PRESETS {
             snap.config.tts.cloned_voice_id = Some(p.id.into());
-            snap.config.tts.backend = TtsBackendKind::FishS2;
-            check(&snap, p.label.split(" · ").next());
-            let fish = line(&snap);
-            snap.config.tts.backend = TtsBackendKind::Qwen3Tts;
-            assert_eq!(line(&snap), fish);
+            check(&snap, p.label.split(" · ").next().unwrap());
         }
     }
 
@@ -213,19 +161,12 @@ mod tests {
         snap.config.tts.backend = TtsBackendKind::Orpheus;
         snap.config.tts.voice.clear();
         assert!(line(&snap).contains("Tara"));
-        snap.config.tts.qwen3_mode = Qwen3TtsMode::Base;
-        for backend in [TtsBackendKind::FishS2, TtsBackendKind::Qwen3Tts] {
-            snap.config.tts.backend = backend;
-            for id in [None, Some(" "), Some("random"), Some("missing")] {
-                snap.config.tts.cloned_voice_id = id.map(str::to_owned);
-                let sample = line(&snap);
-                assert!(sample.contains("help"));
-                if backend == TtsBackendKind::FishS2 && id.unwrap_or("").trim().is_empty() {
-                    assert!(sample.contains("Elena"));
-                } else {
-                    assert!(!sample.contains("I'm"), "{sample}");
-                }
-            }
+        snap.config.tts.backend = TtsBackendKind::FishS2;
+        for id in [None, Some(" "), Some("random"), Some("missing")] {
+            snap.config.tts.cloned_voice_id = id.map(str::to_owned);
+            let sample = line(&snap);
+            assert!(sample.contains("help"));
+            assert!(!sample.contains("I'm"), "{sample}");
         }
     }
 
@@ -243,8 +184,8 @@ mod tests {
             .remote_voices
             .insert("voice-2".into(), "Rose".into());
         assert!(text(&snap, " ").contains("Rose"));
-        snap.config.tts.remote_voice = "uncle_fu".into();
-        assert!(line(&snap).contains("uncle fu"));
+        snap.config.tts.remote_voice = "rose_marie".into();
+        assert!(line(&snap).contains("rose marie"));
         snap.config.tts.remote_voice = "https://example.com".into();
         assert!(!line(&snap).contains("example"));
         snap.config.tts.backend = TtsBackendKind::FishS2;

@@ -1,6 +1,6 @@
 //! Windows portable installs. Never overwrite a mapped image: move it to a
 //! private sibling on the same volume, then give the new image its public name.
-use super::{copy_hash, digest, feed::Release, now, write_atomic};
+use super::{backend, copy_hash, digest, feed::Release, now, write_atomic};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -25,16 +25,6 @@ const LICENSE: &str = "LICENSE";
 const NOTICES: &str = "THIRD-PARTY-NOTICES.txt";
 const DATA: [&str; 4] = [DOC, INSTALLER, LICENSE, NOTICES];
 type Files = BTreeMap<String, String>;
-
-pub(super) fn backend() -> &'static str {
-    if kova_voice::HAS_ORPHEUS_CUDA {
-        "cuda"
-    } else if kova_voice::HAS_ORPHEUS {
-        "vulkan"
-    } else {
-        "cpu"
-    }
-}
 
 #[cfg(windows)]
 mod running {

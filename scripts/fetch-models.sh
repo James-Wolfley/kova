@@ -1,6 +1,31 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+usage() {
+    cat <<'EOF'
+Usage: scripts/fetch-models.sh [--with-openwakeword] [--with-orpheus]
+
+Downloads Sherpa KWS, Silero VAD, WeSpeaker, Parakeet and SNAC.
+  --with-openwakeword  Add Hey Jarvis and its inputs (CC BY-NC-SA 4.0,
+                       noncommercial use only).
+  --with-orpheus       Add Unsloth's Orpheus GGUF (Llama 3.2 base).
+  -h, --help           Show this help without downloading models.
+
+Review docs/model-licenses.md before downloading or using these models.
+EOF
+}
+
+openwakeword=false
+orpheus=false
+for arg in "$@"; do
+    case "$arg" in
+        --with-openwakeword) openwakeword=true ;;
+        --with-orpheus) orpheus=true ;;
+        -h|--help) usage; exit 0 ;;
+        *) echo "Unknown option: $arg" >&2; usage >&2; exit 2 ;;
+    esac
+done
+
 DEST="${KOVA_MODELS_DIR:-$HOME/.local/share/kova/models}"
 mkdir -p "$DEST"
 
@@ -70,16 +95,19 @@ fetch_kws() {
     echo "[ok] installed kws"
 }
 
-WAKE_API="https://api.github.com/repos/dscripka/openWakeWord/releases/assets"
-
 fetch_kws
-fetch_file "melspectrogram.onnx" "$WAKE_API/129656233"
-fetch_file "embedding_model.onnx" "$WAKE_API/129656245"
-fetch_file "hey_jarvis_v0.1.onnx" "$WAKE_API/129656242"
+if [[ "$openwakeword" == true ]]; then
+    WAKE_API="https://api.github.com/repos/dscripka/openWakeWord/releases/assets"
+    fetch_file "melspectrogram.onnx" "$WAKE_API/129656233"
+    fetch_file "embedding_model.onnx" "$WAKE_API/129656245"
+    fetch_file "hey_jarvis_v0.1.onnx" "$WAKE_API/129656242"
+fi
 fetch_file "silero_vad.onnx" "https://raw.githubusercontent.com/snakers4/silero-vad/57053ec6ef95ab4704d380e3ff5b98c2f093586c/src/silero_vad/data/silero_vad.onnx"
 fetch_file "wespeaker_en_voxceleb_resnet34_LM.onnx" "https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/wespeaker_en_voxceleb_resnet34_LM.onnx"
 fetch_parakeet
 fetch_file "snac.onnx" "https://huggingface.co/onnx-community/snac_24khz-ONNX/resolve/f317cdff7efb7b2a63148c9e68bbb0320fe629a1/onnx/decoder_model.onnx"
-fetch_file "orpheus-3b-q4_k_m.gguf" "https://huggingface.co/unsloth/orpheus-3b-0.1-ft-GGUF/resolve/e2b00302c46af8205f521f60016600aa25a068e6/orpheus-3b-0.1-ft-Q4_K_M.gguf"
+if [[ "$orpheus" == true ]]; then
+    fetch_file "orpheus-3b-q4_k_m.gguf" "https://huggingface.co/unsloth/orpheus-3b-0.1-ft-GGUF/resolve/e2b00302c46af8205f521f60016600aa25a068e6/orpheus-3b-0.1-ft-Q4_K_M.gguf"
+fi
 
-echo "All Kova models ready in $DEST"
+echo "Selected Kova models ready in $DEST"

@@ -586,19 +586,12 @@ fn voice_name(snap: &RuntimeSnapshot) -> String {
         TtsBackendKind::Orpheus => capitalize(&t.voice),
         TtsBackendKind::Kokoro => t.kokoro_voice.clone(),
         TtsBackendKind::RemoteOpenAi => t.remote_voices.get(&t.remote_voice).unwrap_or(&t.remote_voice).clone(),
-        TtsBackendKind::Qwen3Tts if t.qwen3_mode == Qwen3TtsMode::CustomVoice => {
-            t.qwen3_speaker.clone()
-        }
-        TtsBackendKind::FishS2 | TtsBackendKind::Qwen3Tts
-            if t.backend == TtsBackendKind::FishS2 || t.qwen3_mode == Qwen3TtsMode::Base =>
-        {
-            snap.cloned_voices
-                .iter()
-                .find(|v| Some(&v.id) == t.cloned_voice_id.as_ref())
-                .map(|v| v.name.clone())
-                .unwrap_or_default()
-        }
-        _ => String::new(),
+        TtsBackendKind::FishS2 => snap
+            .cloned_voices
+            .iter()
+            .find(|v| Some(&v.id) == t.cloned_voice_id.as_ref())
+            .map(|v| v.name.clone())
+            .unwrap_or_default(),
     };
     let engine = t.backend.short_label().trim_end_matches(" 3B");
     if name.is_empty() {

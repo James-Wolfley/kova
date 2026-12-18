@@ -1,3 +1,4 @@
+use super::target as target_name;
 use anyhow::{Context, Result, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use reqwest::{Url, blocking::Client, redirect::Policy};
@@ -10,11 +11,26 @@ pub(super) const MAX_SIZE: u64 = if cfg!(windows) { 1024 } else { 512 } * 1024 *
 const MAX_METADATA: u64 = 32 * 1024;
 const REPOSITORY: &str = "/James-Wolfley/kova/releases/";
 
-fn target_name() -> String {
-    #[cfg(windows)]
-    return super::target();
-    #[cfg(not(windows))]
-    format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH)
+// Release staging checks for the complete URL in each production executable.
+const PUBLIC_FEED: Option<&str> = public_feed(
+    cfg!(target_arch = "x86_64"),
+    cfg!(windows),
+    kova_voice::HAS_ORPHEUS,
+    kova_voice::HAS_ORPHEUS_CUDA,
+);
+
+const fn public_feed(x64: bool, windows: bool, orpheus: bool, cuda: bool) -> Option<&'static str> {
+    if !x64 || !orpheus || cuda {
+        None
+    } else if windows {
+        Some(
+            "https://github.com/James-Wolfley/kova/releases/latest/download/kova-windows-x86_64-vulkan.json",
+        )
+    } else {
+        Some(
+            "https://github.com/James-Wolfley/kova/releases/latest/download/kova-linux-x86_64.json",
+        )
+    }
 }
 
 fn github_asset(url: &Url) -> bool {
@@ -80,23 +96,24 @@ fn https(value: &str) -> Result<Url> {
 
 impl Feed {
     pub fn configured() -> Result<Self> {
-        let default_url = format!(
-            "https://github.com{REPOSITORY}latest/download/kova-{}.json",
-            target_name()
-        );
         let (url, key) = match (
             option_env!("KOVA_UPDATE_URL"),
             option_env!("KOVA_UPDATE_PUBLIC_KEY"),
         ) {
             (None, None) => (
-                default_url.as_str(),
+                PUBLIC_FEED.context("Public updates require an x86-64 Vulkan build")?,
                 include_str!("../update-key.txt").trim(),
             ),
             (Some(url), Some(key)) => (url, key),
             _ => anyhow::bail!("Custom feeds require both a URL and public key"),
         };
+        let url = https(url)?;
+        ensure!(
+            PUBLIC_FEED.is_some() || !github_asset(&url),
+            "Local editions require a separate update feed"
+        );
         Ok(Self {
-            url: https(url)?,
+            url,
             key: STANDARD
                 .decode(key)?
                 .try_into()
@@ -190,12 +207,13 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    #[ignore = "runs the trusted CPU package at KOVA_TEST_WINDOWS_CPU_ZIP"]
+    #[ignore = "runs the trusted Vulkan package at KOVA_TEST_WINDOWS_VULKAN_ZIP"]
     fn signed_portable_update_and_live_rollback() -> Result<()> {
         use super::super::{digest, now, portable};
         use std::{fs, path::PathBuf, process::Command};
 
-        let zip = PathBuf::from(std::env::var_os("KOVA_TEST_WINDOWS_CPU_ZIP").unwrap());
+        assert_eq!(target_name(), "windows-x86_64-vulkan");
+        let zip = PathBuf::from(std::env::var_os("KOVA_TEST_WINDOWS_VULKAN_ZIP").unwrap());
         let temp = tempfile::tempdir()?;
         let root = temp.path().join("app");
         let state = temp.path().join("state");
@@ -237,6 +255,19 @@ mod tests {
         portable::remember_executable();
         portable::apply(&dir, &root, &release, fs::File::open(zip)?, false)?;
         assert_ne!(digest(&exe)?, old);
+        let status = Command::new(&exe)
+            .current_dir(&root)
+            .env("KOVA_STATE_DIR", &state)
+            .env("KOVA_CONFIG_DIR", temp.path().join("config"))
+            .env("KOVA_RUNTIME_DIR", temp.path().join("runtime"))
+            .env("KOVA_DATA_DIR", temp.path().join("data"))
+            .args(["update", "status"])
+            .output()?;
+        assert!(status.status.success());
+        assert!(
+            String::from_utf8(status.stdout)?
+                .contains("windows-x86_64-vulkan | feed configured: true")
+        );
         assert!(
             Command::new(&exe)
                 .current_dir(&root)
@@ -279,7 +310,30 @@ mod tests {
                 &Url::parse(bad).unwrap()
             ));
         }
-        assert!(Feed::configured().is_ok());
+    }
+
+    #[test]
+    fn only_vulkan_editions_use_public_updates() {
+        for (windows, target) in [(false, "linux-x86_64"), (true, "windows-x86_64-vulkan")] {
+            assert!(public_feed(true, windows, false, false).is_none());
+            assert!(public_feed(true, windows, true, true).is_none());
+            assert!(public_feed(false, windows, true, false).is_none());
+            assert_eq!(
+                public_feed(true, windows, true, false).unwrap(),
+                format!("https://github.com{REPOSITORY}latest/download/kova-{target}.json")
+            );
+        }
+        if option_env!("KOVA_UPDATE_URL").is_none()
+            && option_env!("KOVA_UPDATE_PUBLIC_KEY").is_none()
+        {
+            assert_eq!(
+                Feed::configured().is_ok(),
+                matches!(
+                    target_name().as_str(),
+                    "linux-x86_64" | "windows-x86_64-vulkan"
+                )
+            );
+        }
     }
 
     #[cfg(target_os = "linux")]
@@ -332,7 +386,12 @@ mod tests {
             .arg(key)
             .arg("--binary")
             .arg(&binary)
-            .args(["--url", feed.url.as_str()])
+            .args([
+                "--url",
+                feed.url.as_str(),
+                "--backend",
+                super::super::backend(),
+            ])
             .output()?;
         ensure!(
             signed.status.success(),

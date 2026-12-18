@@ -24,36 +24,36 @@ class Engines(unittest.TestCase):
         install = runpy.run_path(str(INSTALLER))["install"]
         with tempfile.TemporaryDirectory() as tmp:
             dest = Path(tmp)
-            old = dest / "qwen-tts-server.exe"
+            old = dest / "s2.exe"
             old.write_bytes(b"existing")
 
             def command(args, **kwargs):
                 if args[:2] == ["cmake", "--build"]:
                     build = args[2]
                     build.mkdir()
-                    (build / "tts-server.exe").write_bytes(
+                    (build / "s2.exe").write_bytes(
                         b"MZ" + bytes(58) + (64).to_bytes(4, "little") + b"PE\0\0\x64\x86"
                     )
                 elif args[-1] == "--help":
                     self.assertEqual(args[0].parent.parent, dest)
                     self.assertEqual(kwargs["env"]["PATH"], str(dest / "System32"))
-                    return subprocess.CompletedProcess(args, 1, help_text, b"")
+                    return subprocess.CompletedProcess(args, 0, help_text, b"")
 
             with patch.dict(install.__globals__, checkout=lambda *_: None), \
                     patch.dict("os.environ", SystemRoot=tmp), patch("subprocess.run", command):
                 help_text = b"--model"
                 with self.assertRaises(RuntimeError):
-                    install("qwen", dest)
+                    install("s2", dest)
                 self.assertEqual(old.read_bytes(), b"existing")
-                help_text = b"--model --host --port --codec --device"
-                install("qwen", dest)
+                help_text = b"--model --host --port --server --vulkan"
+                install("s2", dest)
                 self.assertEqual(old.read_bytes()[:2], b"MZ")
 
     def test_cross_zip_has_script_only(self):
         main = runpy.run_path(str(SCRIPTS / "cross/package.py"))["main"]
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            for name in ["kova.exe", "s2.exe", "qwen-tts-server.exe", "voice.wav"]:
+            for name in ["kova.exe", "s2.exe", "voice.wav"]:
                 (root / name).write_bytes(b"fixture")
             argv = ["package.py", "--backend", "cpu", "--bin", tmp, "--dll-dir", tmp, "--out", tmp]
             (root / "scripts").mkdir()
@@ -82,7 +82,7 @@ class Engines(unittest.TestCase):
         run = runpy.run_path(str(SCRIPTS / "bench-voice.py"))["run"]
         with patch("subprocess.run") as cmd:
             cmd.return_value = subprocess.CompletedProcess([], 1, "", "fixture")
-            for model in ["fish_s2_q4_k_m", "qwen3_base_q8"]:
+            for model in ["fish_s2_q4_k_m", "fish_s2_q5_k_m"]:
                 with self.assertRaisesRegex(RuntimeError, "fixture"):
                     run("kova", model, 1, Path("."), ["one", "two"])
                 jobs = json.loads(cmd.call_args.kwargs["input"])

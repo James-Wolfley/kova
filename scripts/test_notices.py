@@ -50,9 +50,35 @@ class NoticesTest(unittest.TestCase):
         self.assertIn(b"MPL covered source", output)
         self.assertIn(b"vendor/NOTICE.md", output)
         self.assertIn(b"fonts/OFL.txt", output)
-        self.assertEqual(output.count(b"credit"), 1)
+        self.assertEqual(output.splitlines().count(b"credit"), 1)
         self.assertNotIn(b"ignored", output)
         self.assertNotIn(str(self.root).encode(), output)
+
+    def test_credits_by_build(self):
+        for build in notices.INDEX["FEATURES"]:
+            with self.subTest(build=build):
+                output = "\n".join(notices.credits(build))
+                for marker in ("Copyright 2018 The Chromium Authors",
+                               "Copyright 2021 The Chromium Authors", "AccessKit LICENSE.chromium",
+                               "SQLite 3.50.2", "SPIRV-Headers", "KHRONOS STANDARDS",
+                               "Rust standard library 1.100.1", "library/core/src/unicode",
+                               "LLVM Exceptions", "1991-2024 Unicode, Inc."):
+                    self.assertIn(marker, output)
+                for marker in ("Cantarell-Regular.ttf", "Understanding Limited", "Jakub Steiner",
+                               "Copyright 2017 The Chromium Authors", "Copyright 2024 Zeeshan Ali Khan."):
+                    self.assertEqual(marker in output, build == "linux")
+                self.assertEqual("Vulkan-Headers" in output, build != "windows-cpu")
+                self.assertEqual("spirv.hpp" in output, build != "windows-cpu")
+
+    def test_credit_pins(self):
+        with patch.dict(notices.CREDITS, common="bad"), self.assertRaises(ValueError):
+            list(notices.credits("windows-cpu"))
+        with patch.object(notices, "HERE", self.root / "scripts"):
+            (self.root / "rust-toolchain.toml").write_text('[toolchain]\nchannel = "future"')
+            with self.assertRaisesRegex(ValueError, "Rust standard library"):
+                list(notices.credits("linux"))
+        with self.assertRaisesRegex(ValueError, "embedded credits"):
+            list(notices.collect([dict(self.package, name="spirv")], {"package": []}))
 
     def test_archive_and_source_rejections(self):
         digest = self.archive_files({"../LICENSE": b"escape"})
@@ -86,12 +112,21 @@ class NoticesTest(unittest.TestCase):
         records = [("demo", "1", "MIT", "url", {PurePosixPath("LICENSE"): b"x" * 500})]
         with patch.dict(COMBINE["NATIVE"], linux=digest), \
                 patch.dict(notices.INDEX, metadata=lambda _: {}, dependencies=lambda _: [self.package]), \
-                patch.dict(COMBINE["combine"].__globals__, collect=lambda *_: records):
+                patch.dict(COMBINE["combine"].__globals__, collect=lambda *_: records,
+                           source_notice=lambda _: b"MPL source fixture"):
             data = COMBINE["combine"](args)
             self.assertIn(b"attribution index: linux", data)
+            self.assertIn(b"Cantarell-Regular.ttf", data)
+            self.assertIn(b"Rust standard library 1.100.1", data)
             self.assertIn((notices.HERE.parent / "docs/llama-unicode.txt").read_bytes(), data)
             self.assertIn(b"x" * 500, data)
-            self.assertTrue(data.endswith(b"first\n\n===== z.txt =====\nlast\r\n\n"))
+            self.assertIn(b"first\n\n===== z.txt =====\nlast\r\n\n", data)
+            self.assertIn(b"Built with Fish Audio", data)
+            self.assertIn(b"Built with Llama", data)
+            self.assertTrue(data.endswith(b"MPL source fixture"))
+            args.forbid = ["Cantarell-Regular.ttf"]
+            with self.assertRaises(ValueError):
+                COMBINE["combine"](args)
             args.forbid = ["last"]
             with self.assertRaises(ValueError):
                 COMBINE["combine"](args)

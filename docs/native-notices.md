@@ -40,6 +40,10 @@ provides both archives. Their SHA-256 values matched the pins in
 [`cross/base.sh`](../scripts/cross/base.sh) for `win-x64-shared-MD-Release-lib`
 and [`bootstrap-linux.sh`](../scripts/bootstrap-linux.sh) for `linux-x64-static-lib`.
 Neither archive contained a license or notice file.
+The [embedded revisions](redistribution-evidence.md#sherpa-revisions) differ.
+Use the [Linux recipes](https://github.com/k2-fsa/sherpa-onnx/tree/38016c6e0622e90bf417c35e8b47e0eb805af417/cmake)
+for the static archive and the [Windows recipes](https://github.com/k2-fsa/sherpa-onnx/tree/52a0e1e979f752ffdcb383851a8c70614cb48486/cmake)
+for all three Windows ZIPs.
 
 * `sherpa-onnx-c-api.dll` and `sherpa-onnx-cxx-api.dll`: include the
   [Apache 2.0 license](https://github.com/k2-fsa/sherpa-onnx/blob/v2.0.3/LICENSE).
@@ -49,8 +53,8 @@ Neither archive contained a license or notice file.
   [MIT copyright and permission notice](https://github.com/microsoft/onnxruntime/blob/v1.28.2/LICENSE)
   and review the [third-party notices](https://github.com/microsoft/onnxruntime/blob/v1.28.2/ThirdPartyNotices.txt).
   Both DLLs and Linux `libonnxruntime.a` contain version `1.28.2`. The
-  [Windows](https://github.com/k2-fsa/sherpa-onnx/blob/v2.0.3/cmake/onnxruntime-win-x64.cmake)
-  and [Linux](https://github.com/k2-fsa/sherpa-onnx/blob/v2.0.3/cmake/onnxruntime-linux-x86_64-static.cmake)
+  [Windows](https://github.com/k2-fsa/sherpa-onnx/blob/52a0e1e979f752ffdcb383851a8c70614cb48486/cmake/onnxruntime-win-x64.cmake)
+  and [Linux](https://github.com/k2-fsa/sherpa-onnx/blob/38016c6e0622e90bf417c35e8b47e0eb805af417/cmake/onnxruntime-linux-x86_64-static.cmake)
   recipes pin [third-party runtime builds](https://github.com/csukuangfj/onnxruntime-libs/releases/tag/v1.28.2).
   See the [binary comparisons](redistribution-evidence.md#onnx-runtime).
   Compare their patches and build options with Microsoft's notice list.
@@ -58,21 +62,29 @@ Neither archive contained a license or notice file.
 
 ### Embedded speech dependencies
 
-I checked the following source downloads against the SHA-256 pins in the
-[v2.0.3 CMake recipes](https://github.com/k2-fsa/sherpa-onnx/tree/v2.0.3/cmake).
-The [collector](../scripts/native-notices.py) records the URLs and hashes.
-These are candidate notices for both platforms. Obtain the build options,
+The [collector](../scripts/native-notices.py) verifies source downloads
+against SHA-256 pins from the platform recipes and their dependencies.
+
+| Recipe input | Linux `38016c6e` | Windows `52a0e1e9` |
+| --- | --- | --- |
+| kaldi-decoder | 0.4.0 | 0.5.0 |
+| kaldi-hmm-gmm | 1.2.1 | 1.3.5 |
+| kaldi-native-fbank | 1.23.1 | 1.23.3 |
+| kaldifst | 1.9.0 | 1.9.2 |
+| csukuangfj/openfst | 1.8.5-2026-07-09 | 1.8.5-2026-11-21 |
+
+These are candidate notices. Obtain the build options,
 patches, header dependencies and link maps for the prebuilt libraries and
 final executables before deciding which apply.
 
 | Recipe inputs | Material to retain or check |
 | --- | --- |
-| kaldi-decoder 0.4.0, kaldi-hmm-gmm 1.2.1, kaldi-native-fbank 1.23.1, kaldi_native_io 1.23.2, kaldifst 1.9.0 | Apache 2.0 texts including project-specific legal preambles. The last two also carry identical libc++ credits and dual MIT/University of Illinois terms at the end of `basic-filebuf.h`. |
-| csukuangfj/openfst 1.8.5-2026-07-09 | FST and FSTFar. Keep `AUTHORS`, `COPYING` and the full Apache 2.0 text. |
+| Four Kaldi projects above and kaldi_native_io 1.23.2 | Apache 2.0 texts including project-specific legal preambles. The kaldifst and kaldi_native_io headers also carry identical libc++ credits and dual MIT/University of Illinois terms at the end of `basic-filebuf.h`. |
+| csukuangfj/openfst | FST and FSTFar. Windows also enables lookahead and ngram in the recipe. Keep `AUTHORS`, `COPYING` and the full Apache 2.0 text. |
 | simple-sentencepiece 0.7, hclust-cpp 2026-02-25 | Apache 2.0 for ssentencepiece. Preserve both BSD-2-Clause notices for its embedded Darts-clone and the separate fastcluster code used for diarization. |
 | KissFFT `febd4caeed32e33ad8b2e0bb5ea77542c40f18ec` | Pair Mark Borgerding's `COPYING` with `LICENSES/BSD-3-Clause`. The latter has placeholder fields. |
 | utf8proc 2.12.0 | Preserve both MIT notices and Unicode data terms in `LICENSE.md`. Check modification notices in the data and documentation. |
-| PortAudio `pa_stable_v190700_20210406` | MIT. Check linked platform files for additional authors. The root license includes a template. The Linux archive includes a static library even if Kova never pulls in its objects. |
+| PortAudio `pa_stable_v190700_20210406` | MIT. Check linked platform files for additional authors. The root license includes a template. The Linux archive includes a static library even if Kova never pulls in its objects. The [Windows recipe](https://github.com/k2-fsa/sherpa-onnx/blob/52a0e1e979f752ffdcb383851a8c70614cb48486/.github/workflows/windows-x64.yaml#L81-L89) disables PortAudio. |
 | nlohmann/json 3.12.0 | MIT plus the single header's five distinct copyright lines. The llama.cpp copy matches this header byte for byte. |
 | Eigen 5.0.1 | Kaldi decoder, HMM/GMM and native fbank pin this archive. Check `COPYING.README` and the MPL 2.0, Apache, BSD and MINPACK files against the headers used. |
 
@@ -166,7 +178,8 @@ Run from the build checkout with Python 3.11+ and populated caches. Choose
 python3 scripts/native-notices.py windows-cuda target/review/windows-cuda
 ```
 
-The helper downloads the Sherpa and ORT texts and 13 source archives.
+The helper downloads the revision-specific Sherpa license, ORT texts
+and 13 Linux or 12 Windows source archives.
 Except for Windows CPU it also reads the cached sys `.crate` under
 `.toolchain/cargo/registry/cache` and downloads the YaRN license. It checks
 both CUDA archive licenses for the CUDA cross-build. It verifies SHA-256

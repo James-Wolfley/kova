@@ -22,12 +22,24 @@ use std::{
 };
 use tempfile::NamedTempFile;
 
+const fn backend() -> &'static str {
+    if kova_voice::HAS_ORPHEUS_CUDA {
+        "cuda"
+    } else if kova_voice::HAS_ORPHEUS {
+        "vulkan"
+    } else {
+        "cpu"
+    }
+}
+
 pub(crate) fn target() -> String {
     let platform = format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH);
-    #[cfg(windows)]
-    return format!("{platform}-{}", portable::backend());
-    #[cfg(not(windows))]
-    platform
+    // Keep the existing Linux Vulkan manifest name.
+    if cfg!(target_os = "linux") && backend() == "vulkan" {
+        platform
+    } else {
+        format!("{platform}-{}", backend())
+    }
 }
 
 fn state_dir(paths: &KovaPaths) -> Result<PathBuf> {
@@ -259,7 +271,7 @@ fn check(dir: &Path, apply: bool) -> Result<String> {
     #[cfg(target_os = "linux")]
     install::apply(dir, &path, &File::open("/proc/self/exe")?, &release, input)?;
     #[cfg(windows)]
-    install::apply(dir, &path, &release, input, install::backend() == "cuda")?;
+    install::apply(dir, &path, &release, input, backend() == "cuda")?;
     Ok(format!(
         "Installed Kova {version}. Restart Kova and its service."
     ))

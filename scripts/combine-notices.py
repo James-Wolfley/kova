@@ -14,12 +14,11 @@ from notices import HERE, INDEX, PRIVACY, collect, render
 
 
 # SHA-256 of sorted native-notices.py output: name NUL contents NUL per file.
-GPU = "6d6e13e87562aea9816166ac6bf690fc18d0e285d4832dcf5846a4dc89f3ac45"
 NATIVE = {
-    "linux": GPU,
-    "windows-vulkan": GPU,
-    "windows-cpu": "2b5a2f6f6ca9fd5eb67e7868ee24fd56c8ce6cdc7de189757648b515f47f9e92",
-    "windows-cuda": "85fda690274de67c107dda566e125e40b0ed45f98b589eebfc3425ea0d1dc1ff",
+    "linux": "d80b552c96b810bb64536a85ca07d9af06e1bf1e41e00fd331b4c0ab8073e4b4",
+    "windows-vulkan": "cb728fafd1990137c6cedb8b3a28db283ed43d13e91ac8586648d69f40abc137",
+    "windows-cpu": "538a3576edb70760df5a753156dd153c0c0695b5c072b0159e0a86e5bed81895",
+    "windows-cuda": "0582c2c16437766cfe255879d71f20d148fe4f5b86ade818bd4d7b89885dff92",
 }
 SUPPLEMENTS = {
     "cookie-factory-0.3.3": "d09216dc1ea5f273997667935a8d6514d80f00b89fb6954ecc3a43e0a6e360de",
@@ -59,6 +58,14 @@ def native(build, directory):
     return result
 
 
+def source_notice(root):
+    version = tomllib.loads((root / "Cargo.toml").read_text())["workspace"]["package"]["version"]
+    mpl = (root / "target/mpl-sources" / f"v{version}" / "MPL-SOURCES.txt").read_bytes()
+    if not mpl.startswith(f"Kova v{version} | Mozilla Public License".encode()):
+        raise ValueError("MPL source version mismatch")
+    return mpl
+
+
 def combine(args):
     build = args.build
     texts = native(build, args.native)
@@ -77,7 +84,20 @@ def combine(args):
         unicode_notice = (HERE.parent / "docs/llama-unicode.txt").read_bytes()
         if hashlib.sha256(unicode_notice).hexdigest() != "3ea3dfd05d0cda12005bc7eead5e370d7ed964b8330195b134f24658d7300c34":
             raise ValueError("Unicode notice mismatch")
+    # A missing top-level registry link can refer to an embedded text only
+    # after render has verified coverage, including the pinned supplements.
+    index = index.replace(b"| REVIEW |", b"| See component text below |")
+    root = HERE.parent
+    mpl = source_notice(root)
+    docs = root / "docs"
+    credits = [docs / "model-licenses.md"]
+    credits.extend(docs / "model-notices" / name for name in (
+        "fish/LICENSE.md", "fish/Notice.txt", "llama/LICENSE.txt", "llama/Notice.txt"
+    ))
     output = index + b"\n" + rust + b"\n" + unicode_notice + texts
+    for path in credits:
+        output += f"\n===== {path.relative_to(root)} =====\n".encode() + path.read_bytes() + b"\n"
+    output += b"\n" + mpl
     if len(output) > LIMIT:
         raise ValueError("notice size limit exceeded")
     PRIVACY["scan"](io.BytesIO(output), PRIVACY["patterns"](args))

@@ -1,29 +1,31 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Builds Kova's optional native Vulkan Tier-3 TTS sidecar engines:
-#   1. s2              (Fish Audio S2 Pro 4.6B Dual-AR, rodrigomatta/s2.cpp)
-#   2. qwen-tts-server (Qwen3-TTS 1.7B 12Hz, ServeurpersoCom/qwentts.cpp)
+# Builds the optional Fish Audio S2 Pro Vulkan helper (rodrigomatta/s2.cpp).
 #
-# Installs executables (and any shared GGML libs) into ~/.local/share/kova/bin/.
+# Installs s2 (and any shared GGML libs) into ~/.local/share/kova/bin/.
 # Parallelism is capped at 12 jobs so desktop responsiveness stays smooth.
 
 BIN_DIR="${KOVA_BIN_DIR:-$HOME/.local/share/kova/bin}"
 SRC_DIR="${KOVA_ENGINE_SRC_DIR:-$HOME/.cache/kova/tts-engines-src}"
 JOBS="${CMAKE_BUILD_PARALLEL_LEVEL:-12}"
+revision=2c33261938da1a41d713768b1b391b4d368d7d2c
+if [[ ${1:-} != s2 && ${1:-} != fish ]] || [[ ${2:-} != --accept-fish-license || $# != 2 ]]; then
+    echo "Review https://github.com/rodrigomatta/s2.cpp/blob/$revision/LICENSE.md" >&2
+    echo "Usage: $0 s2 --accept-fish-license" >&2
+    exit 2
+fi
 
 mkdir -p "$BIN_DIR" "$SRC_DIR"
 
 build_s2() {
     echo "==> Building Fish Audio S2 Pro engine (s2.cpp, Vulkan) ..."
-    local dir="$SRC_DIR/s2.cpp"
-    if [[ ! -d "$dir/.git" ]]; then
-        git clone --depth 1 --recurse-submodules --shallow-submodules \
-            https://github.com/rodrigomatta/s2.cpp.git "$dir"
-    else
-        git -C "$dir" pull --ff-only || true
-        git -C "$dir" submodule update --init --recursive
-    fi
+    local dir="$SRC_DIR/s2-$revision"
+    git init -q "$dir"
+    git -C "$dir" fetch --depth 1 https://github.com/rodrigomatta/s2.cpp.git "$revision"
+    git -C "$dir" checkout --detach "$revision"
+    git -C "$dir" submodule update --init --recursive
+    git -C "$dir" diff --quiet HEAD || { echo "Modified helper sources" >&2; exit 1; }
     cmake -S "$dir" -B "$dir/build" \
         -DCMAKE_BUILD_TYPE=Release \
         -DS2_VULKAN=ON \
@@ -35,41 +37,6 @@ build_s2() {
     echo "[ok] Installed $BIN_DIR/s2"
 }
 
-build_qwen() {
-    echo "==> Building Qwen3-TTS engine (qwentts.cpp, Vulkan) ..."
-    local dir="$SRC_DIR/qwentts.cpp"
-    if [[ ! -d "$dir/.git" ]]; then
-        git clone --depth 1 --recurse-submodules --shallow-submodules \
-            https://github.com/ServeurpersoCom/qwentts.cpp.git "$dir"
-    else
-        git -C "$dir" pull --ff-only || true
-        git -C "$dir" submodule update --init --recursive
-    fi
-    cmake -S "$dir" -B "$dir/build" \
-        -DCMAKE_BUILD_TYPE=Release \
-        -DGGML_VULKAN=ON \
-        -DBUILD_SHARED_LIBS=OFF
-    cmake --build "$dir/build" --target tts-server --parallel "$JOBS"
-    install -Dm755 "$dir/build/tts-server" "$BIN_DIR/qwen-tts-server"
-    find "$dir/build" -maxdepth 4 -name "libggml*.so*" -exec cp -P {} "$BIN_DIR/" \; 2>/dev/null || true
-    echo "[ok] Installed $BIN_DIR/qwen-tts-server"
-}
+build_s2
 
-case "${1:-all}" in
-    s2|fish)
-        build_s2
-        ;;
-    qwen|qwen3)
-        build_qwen
-        ;;
-    all)
-        build_s2
-        build_qwen
-        ;;
-    *)
-        echo "Usage: $0 [all|s2|qwen]"
-        exit 1
-        ;;
-esac
-
-echo "Native Vulkan TTS engines ready in $BIN_DIR"
+echo "Native Vulkan TTS engine ready in $BIN_DIR"

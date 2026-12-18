@@ -47,12 +47,29 @@ kova ctl quit
 
 ## Choosing a voice
 
+Check the [model licenses and credits](docs/model-licenses.md) before downloading.
+Orpheus is built with Llama. The optional openWakeWord pretrained models
+are for noncommercial use.
+
 The Voice page recommends Kokoro for CPU speech and Orpheus for standard
 speech on a supported GPU with at least 3 GiB of dedicated memory. Fish S2
 is the high-quality option when the `s2` helper is installed and the GPU has
 5 to 8 GiB, depending on quantization. These checks estimate which models
 fit. They leave your selection alone. Use **Test voice** to check playback.
 In Chat Only, Kova unloads the preview engine after playback.
+
+### Optional Fish S2 setup
+
+Built with Fish Audio. Read the [Fish Audio Research License](https://huggingface.co/rodrigomt/s2-pro-gguf/blob/a7320690b5585b03b20ed6484b55926f3015f48d/LICENSE.md).
+Commercial use requires a separate written agreement. If the terms allow your use:
+
+1. Build the optional [Windows helper](docs/windows.md#optional-fish-s2-engine)
+   or run `./scripts/build-tts-engines.sh s2 --accept-fish-license` on Linux.
+2. Select Fish S2 and a quantization in Voice. Open the [file list](https://huggingface.co/rodrigomt/s2-pro-gguf/tree/a7320690b5585b03b20ed6484b55926f3015f48d)
+   and save `tokenizer.json` and the one GGUF shown in Voice to the displayed
+   `fish-s2` directory. Create the directory if needed. Keep the original filenames.
+3. Restart Kova. Choose Random Voice or a recording you have permission to use,
+   then press **Test voice**. Kova never downloads Fish weights or recordings.
 
 To measure installed models without playing audio, run:
 
@@ -64,14 +81,14 @@ The benchmark loads each engine once and renders six clips. A speed of 1.5×
 means Kova generated three seconds of speech in two seconds. Check the slowest
 clip as well as the median. `first_pcm_seconds` measures how long the loaded
 engine took to produce the first samples. Playback can start later because
-Orpheus and Maya1 measure how quickly audio arrives for each utterance.
-With 10% headroom they can start after two chunks. On slower hardware,
+Orpheus measures how quickly audio arrives for each utterance.
+With 10% headroom it can start after two chunks. On slower hardware,
 Kova saves enough audio to cover the predicted shortfall through the
 generation limit, plus a chunk for delivery timing. Short replies may
 finish generating before playback starts. A sudden slowdown can still
 cause a pause. Kova then rebuilds the buffer without changing voice or speed.
 
-For compatible Orpheus and Maya1 models on CUDA and Vulkan, Kova skips
+For compatible Orpheus models on CUDA and Vulkan, Kova skips
 128,000 text scores per step. The sampler still sees every audio and stop
 token. For single-output decoding the GPU sends just the remaining scores
 to the CPU, saving 512,000 bytes per token. Set `KOVA_SNAC_FULL_TRANSFER=1`
@@ -142,7 +159,7 @@ New installations open setup automatically. Reopen it under **System → Prefere
 
 ## Brain skills and conversations
 
-Kova installs its bundled skills in the Brain project's `.opencode/skills/` directory. These include five voice engine guides, `kova-new-conversation` and `kova-skill-writer`. The default Brain refreshes bundled files on startup. Adopted projects keep existing files.
+Kova installs its bundled skills in the Brain project's `.opencode/skills/` directory. These include voice engine guides, `kova-new-conversation` and `kova-skill-writer`. The default Brain refreshes bundled files on startup. Adopted projects keep existing files.
 
 Keep your own routines in `.opencode/skills/personal/<unique-id>/SKILL.md` under the Brain project. The default location is `~/.local/share/kova/assistant/`. OpenCode discovers nested skills by their final directory name, so avoid bundled IDs. Kova never refreshes files inside `personal/`. Put machine-specific tool choices there or in the Brain project's `AGENTS.md`. In a shared project, those files follow the project's normal version control rules.
 

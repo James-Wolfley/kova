@@ -75,6 +75,12 @@ impl ModelManager {
     {
         let spec = find_model_spec(model_id)
             .ok_or_else(|| format!("Unknown model ID '{model_id}'"))?;
+        if spec.manual_only() {
+            return Err(format!(
+                "Fish requires manual setup. Review the license in Voice and copy {} into the models directory.",
+                spec.rel_path
+            ));
+        }
         if self.is_downloading(model_id) {
             return Ok(());
         }
@@ -423,6 +429,21 @@ fn extract_tar_bz2_strip1(archive_path: &Path, dest_dir: &Path) -> Result<(), St
         }
     }
     Ok(())
+}
+
+#[test]
+fn fish_weights_and_tokenizer_never_enter_the_download_queue() {
+    let manager = ModelManager::default();
+    let mut checked = 0;
+    for spec in kova_core::MODEL_CATALOG.iter().filter(|s| s.rel_path.starts_with("fish-s2/")) {
+        let error = manager
+            .start_download(spec.id, PathBuf::new(), || panic!(), |_| panic!())
+            .unwrap_err();
+        assert!(error.contains(spec.rel_path));
+        checked += 1;
+    }
+    assert_eq!(checked, 5);
+    assert!(manager.snapshot().is_empty());
 }
 
 /// Deletes an installed model (and any partial download) from `models_dir`.

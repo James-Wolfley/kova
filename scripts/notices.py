@@ -24,6 +24,39 @@ STANDARD = {
     "Apache-2.0": "62c7a1e35f56406896d7aa7ca52d0cc0d272ac022b5d2796e7d6905db8a3636a",
     "BSL-1.0": "c9bff75738922193e67fa726fa225535870d2aa1059f91452c411736284ad566",
 }
+RUNE_REV = "21b8b993dd96148fcda3d74081eb30c9cf01a5e6"
+CREDIT_VERSIONS = {
+    "accesskit": "0.25.2",
+    "accesskit_consumer": "0.39.3",
+    "libsqlite3-sys": "0.35.0",
+    "spirv": "0.4.0+sdk-1.4.341.0",
+}
+CREDITS = {
+    "common": "cfe92323955952ecc2785d520654dc989e3a5c318582e2aebf2c1083964344fb",
+    "linux": "3d574cd4388b7bda3eee4d1e2c36c259b428460bff7d3f5c82cf31f3be043e56",
+    "vulkan": "3207c656d141d58bc5368fe9cfb00a0615b47ae37d79f58116f3c8da79e7e557",
+    "rust-library": "c19346e7ae3222899c9ed4cd5ca575e8f5c2a6b3b5b7cb48396a8cc5f0278f1d",
+}
+
+
+def credits(build):
+    """Include notices from source headers, compiled assets and the Rust sysroot."""
+    toolchain = tomllib.loads((HERE.parent / "rust-toolchain.toml").read_text())
+    if toolchain["toolchain"]["channel"] != "1.100.1":
+        raise ValueError("review Rust standard library credits")
+    names = ["common"]
+    if build == "linux":
+        names.append("linux")
+    if build != "windows-cpu":
+        names.append("vulkan")
+    names.append("rust-library")
+    for name in names:
+        path = HERE.parent / "docs/credits" / (name + ".txt")
+        data = path.read_bytes()
+        if path.is_symlink() or hashlib.sha256(data).hexdigest() != CREDITS[name]:
+            raise ValueError("unexpected credit file")
+        yield f"===== {name} credits ====="
+        yield data.decode()
 
 
 def candidate(path, declared=None):
@@ -86,10 +119,14 @@ def collect(packages, lock):
         INDEX["attribution"](p)  # Apply the index's public field and source allowlist.
         name, version = p["name"], p["version"]
         if p["source"] == INDEX["REGISTRY"]:
+            if name in CREDIT_VERSIONS and version != CREDIT_VERSIONS[name]:
+                raise ValueError("review embedded credits after dependency change")
             url = f"https://crates.io/api/v1/crates/{name}/{version}/download"
             files = crate_files(p, checksums[name, version])
         else:
             rev = p["source"].split("#")[1]
+            if rev != RUNE_REV:
+                raise ValueError("review Rune asset and adapter credits")
             directory = Path(p["manifest_path"]).parent
             root = next(a for a in directory.parents if (a / ".git").exists())
             subdir = PurePosixPath(directory.relative_to(root))
@@ -150,6 +187,7 @@ def render(build, records, supplements=None, pins=None):
         rows.insert(0, "DRAFT: missing notices for " + ", ".join(gaps))
     for data, number in texts.items():
         rows.extend(["", f"===== [{number}] =====", data.decode("utf-8")])
+    rows.extend(credits(build))
     return ("\n".join(rows) + "\n").encode(), gaps
 
 

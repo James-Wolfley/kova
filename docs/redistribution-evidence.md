@@ -4,6 +4,32 @@ These comparisons cover the [inspected Kova builds](native-notices.md).
 Repeat them on the files selected for distribution. All digests below
 use SHA-256 unless labeled otherwise.
 
+## Sherpa revisions
+
+Both [release archives](https://github.com/k2-fsa/sherpa-onnx/releases/tag/v2.0.3)
+report 2.0.3. The [release script](https://github.com/k2-fsa/sherpa-onnx/blob/52a0e1e979f752ffdcb383851a8c70614cb48486/new-release.sh#L14-L32)
+writes the checkout's short commit ID and date into `version.cc`.
+`strings` found `38016c6e` in the Linux core library and `target/release/kova`.
+The Windows C API DLL in the archive and all three package ZIPs contained
+`52a0e1e9`. The C++ DLL imports `SherpaOnnxGetGitSha1` from the C API.
+
+| Download or member | SHA-256 |
+| --- | --- |
+| `sherpa-onnx-v2.0.3-linux-x64-static-lib.tar.bz2` | `f927e695d29b8c7ea3fda97eed215204b210fd57f9faf990a93377bac098ad57` |
+| `lib/libsherpa-onnx-core.a` | `b7f30f2962821f0c81caba896ef3dc198863aa383e18e9a303e9590aaf55dd9f` |
+| `sherpa-onnx-v2.0.3-win-x64-shared-MD-Release-lib.tar.bz2` | `4c5f21e6c72ae45cb66138bfe953f573413461a2d45553baf7843f3bec1db288` |
+| `lib/sherpa-onnx-c-api.dll` | `b8671426ee248d5f4ee37b26df457a14453bb32b03d463059c01294b372233da` |
+| `lib/sherpa-onnx-cxx-api.dll` | `3047b4d6912e420e8fcb0d07ddd8437684dba70e0a2746f18388c11cb6e2987c` |
+
+The [changes since the Linux tag](https://github.com/k2-fsa/sherpa-onnx/compare/38016c6e0622e90bf417c35e8b47e0eb805af417...52a0e1e979f752ffdcb383851a8c70614cb48486)
+include five [dependency updates](native-notices.md#embedded-speech-dependencies).
+All ten source archive hashes matched the respective recipes. Each pair
+had identical root license files. OpenFst's `AUTHORS` and kaldifst's
+`basic-filebuf.h` also matched across versions. Both sets of decoder,
+HMM/GMM and fbank recipes pin Eigen 5.0.1. Confirm actual header trees and
+local patches separately. The embedded IDs identify candidate revisions
+even when the builder changes files before compilation.
+
 ## ONNX Runtime
 
 Both [runtime downloads](https://github.com/csukuangfj/onnxruntime-libs/releases/tag/v1.28.2)
@@ -22,12 +48,22 @@ Both DLLs also matched all three Windows package ZIPs.
 `strings` on the archive library and main DLL found `ORT Build Info`
 with `HEAD`, `Release`, `fp8-kv-cache=1` and commit prefixes `33ca96282`
 and `33ca962` respectively. Both match Microsoft's [v1.28.2 commit](https://github.com/microsoft/onnxruntime/commit/33ca9628233dc8f002435e868d4c2e9f82766ca1).
-The [Windows workflow](https://github.com/csukuangfj/onnxruntime-libs/blob/v1.28.2/.github/workflows/windows-x64.yaml)
-can reuse cached builds. Neither the commit strings nor the download
+The [Windows workflow](https://github.com/csukuangfj/onnxruntime-libs/blob/0bc36996aa3b80b98ba9d657b4432db20f559a8e/.github/workflows/windows-x64.yaml)
+can reuse cached builds. The likely [Windows job](https://github.com/csukuangfj/onnxruntime-libs/actions/runs/34078619639/job/101609495550)
+and [Linux job](https://github.com/csukuangfj/onnxruntime-build/actions/runs/33741118168/job/100603010966)
+both ran compilation. Neither the commit strings nor the download
 hashes establish the local changes or dependency overrides. Obtain build
 logs and dependency records tied to these hashes for both platforms, or
 rebuild from recorded inputs. Check the Linux static build separately
-from the shared library workflows.
+from the shared library workflows. The [upstream README](https://github.com/csukuangfj/onnxruntime-libs/blob/v1.28.2/README.md)
+points to a separate [Linux static recipe](https://github.com/csukuangfj/onnxruntime-build/blob/6314c7b252578dc0b8ddd3919b593c4359812818/.github/workflows/linux-217.yaml)
+and [build script](https://github.com/csukuangfj/onnxruntime-build/blob/6314c7b252578dc0b8ddd3919b593c4359812818/build-static_lib.sh).
+The [Linux Sherpa job](https://github.com/k2-fsa/sherpa-onnx/actions/runs/45014220298/job/137182938839)
+and [Windows Sherpa job](https://github.com/csukuangfj/sherpa-onnx/actions/runs/45112060629/job/137486535579)
+match the embedded revisions. No public attestation linking these four
+archive hashes to the exact Eigen trees was available during review.
+The Windows recipe copies `GIT_COMMIT_ID` and notices from Microsoft's ZIP
+while using its own compiled DLLs.
 
 ## Eigen source
 

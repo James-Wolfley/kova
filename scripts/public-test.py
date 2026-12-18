@@ -71,19 +71,19 @@ class Privacy(unittest.TestCase):
 set -eu
 [[ $PWD == /src && $HOME == /build && $USER == builder && $(id -un) == builder ]]
 [[ -z ${UNRELATED_PRIVATE_VALUE:-} && ! -e .git && ! -e target ]]
-[[ $* == 'build --release --locked -p kova-app --features kova-voice/orpheus-cuda' ]]
+[[ $* == 'build --release --locked -p kova-app' ]]
 mkdir -p target/release
 clang++ $CXXFLAGS /src/main.cpp -o target/release/kova
 """)
         (scripts / "cross-windows.sh").write_text("""#!/bin/bash
 set -eu
-[[ $CROSS_BACKEND == cuda && $PWD == /src ]]
-[[ $(cat target/notices/windows-cuda/THIRD-PARTY-NOTICES.txt) == reviewed ]]
-[[ ! -e target/notices/windows-cuda/private ]]
+[[ $CROSS_BACKEND == vulkan && $PWD == /src ]]
+[[ $(cat target/notices/windows-vulkan/THIRD-PARTY-NOTICES.txt) == reviewed ]]
+[[ ! -e target/notices/windows-vulkan/private ]]
 mkdir -p target/packages
 python3 - <<'PY'
 import zipfile
-with zipfile.ZipFile("target/packages/kova-windows-x64-cuda.zip", "w") as z:
+with zipfile.ZipFile("target/packages/kova-windows-x64-vulkan.zip", "w") as z:
     z.writestr("kova.exe", b"MZ fixture")
 PY
 """)
@@ -97,18 +97,23 @@ PY
                          "commit", "--no-gpg-sign", "-m", "fixture")
         build = scripts / "public-build.sh"
         out = self.root / "target/public"
-        error = self.run_command(build, "linux", "cuda", "--forbid", "main.cpp", success=False)
+        for platform in ("linux", "windows"):
+            for backend in ("cpu", "cuda"):
+                error = self.run_command(build, platform, backend, success=False)
+                self.assertIn("Public builds require Vulkan", error)
+                self.assertFalse((out / f"{platform}-{backend}").exists())
+        error = self.run_command(build, "linux", "--forbid", "main.cpp", success=False)
         self.assertIn("additional identifier", error)
-        self.assertFalse((out / "linux-cuda/kova").exists())
-        self.run_command(build, "linux", "cuda")
-        binary = out / "linux-cuda/kova"
+        self.assertFalse((out / "linux-vulkan/kova").exists())
+        self.run_command(build, "linux")
+        binary = out / "linux-vulkan/kova"
         self.assertIn(subprocess.check_output([binary]).strip(), (b"main.cpp", b"./main.cpp"))
-        notices = self.root / "target/notices/windows-cuda"
+        notices = self.root / "target/notices/windows-vulkan"
         notices.mkdir(parents=True)
         (notices / "THIRD-PARTY-NOTICES.txt").write_text("reviewed")
         (notices / "private").write_text("unrelated")
-        self.run_command(build, "windows", "cuda")
-        self.assertTrue(zipfile.is_zipfile(out / "windows-cuda/kova-windows-x64-cuda.zip"))
+        self.run_command(build, "windows", "vulkan")
+        self.assertTrue(zipfile.is_zipfile(out / "windows-vulkan/kova-windows-x64-vulkan.zip"))
 
 
 if __name__ == "__main__":

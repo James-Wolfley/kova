@@ -133,7 +133,7 @@ pub(super) fn start(
             "Fish S2 port {port} is occupied. Unload the active engine or select its model."
         )));
     }
-    let child = ManagedSidecar::spawn("s2", bin, args, tokenizer.parent(), &[], port, None)?;
+    let child = ManagedSidecar::spawn("s2", bin, args, tokenizer.parent(), port)?;
     let pid = child
         .child
         .lock()

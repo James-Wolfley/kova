@@ -457,18 +457,14 @@ pub enum TtsBackendKind {
     Kokoro,
     #[cfg_attr(not(windows), default)]
     Orpheus,
-    Maya1,
-    Qwen3Tts,
     FishS2,
     RemoteOpenAi,
 }
 
 impl TtsBackendKind {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 4] = [
         Self::Kokoro,
         Self::Orpheus,
-        Self::Maya1,
-        Self::Qwen3Tts,
         Self::FishS2,
         Self::RemoteOpenAi,
     ];
@@ -477,8 +473,6 @@ impl TtsBackendKind {
         match self {
             Self::Kokoro => "kokoro",
             Self::Orpheus => "orpheus",
-            Self::Maya1 => "maya1",
-            Self::Qwen3Tts => "qwen3_tts",
             Self::FishS2 => "fish_s2",
             Self::RemoteOpenAi => "remote_openai",
         }
@@ -488,8 +482,6 @@ impl TtsBackendKind {
         match self {
             Self::Kokoro => "Kokoro · CPU only",
             Self::Orpheus => "Orpheus · GPU, ~2.5 GB",
-            Self::Maya1 => "Maya1 · High-memory GPU",
-            Self::Qwen3Tts => "Qwen3-TTS · High-memory GPU",
             Self::FishS2 => "Fish Audio S2 Pro · High-memory GPU",
             Self::RemoteOpenAi => "Remote · OpenAI-compatible server",
         }
@@ -499,27 +491,23 @@ impl TtsBackendKind {
         match self {
             Self::Kokoro => "Kokoro CPU",
             Self::Orpheus => "Orpheus 3B",
-            Self::Maya1 => "Maya1 Q8",
-            Self::Qwen3Tts => "Qwen3-TTS Q8",
             Self::FishS2 => "Fish S2 Pro",
             Self::RemoteOpenAi => "Remote TTS",
         }
     }
 
     pub fn supports_cloning(self) -> bool {
-        matches!(self, Self::Qwen3Tts | Self::FishS2)
+        matches!(self, Self::FishS2)
     }
 
     pub fn supports_expressive_tags(self) -> bool {
-        matches!(self, Self::Orpheus | Self::Maya1 | Self::FishS2)
+        matches!(self, Self::Orpheus | Self::FishS2)
     }
 
     pub fn skill_name(self) -> &'static str {
         match self {
             Self::Kokoro => "tts-kokoro",
             Self::Orpheus => "tts-orpheus",
-            Self::Maya1 => "tts-maya1",
-            Self::Qwen3Tts => "tts-qwen3",
             Self::FishS2 => "tts-fish-s2",
             Self::RemoteOpenAi => "tts-kokoro",
         }
@@ -529,8 +517,6 @@ impl TtsBackendKind {
         match s.trim().to_ascii_lowercase().as_str() {
             "kokoro" | "cpu" | "tier1" | "tier_1" | "low" => Some(Self::Kokoro),
             "orpheus" | "orpheus3b" | "tier2" | "tier_2" | "mid" => Some(Self::Orpheus),
-            "maya1" | "maya" => Some(Self::Maya1),
-            "qwen3_tts" | "qwen3" | "qwen" | "qwentts" => Some(Self::Qwen3Tts),
             "fish_s2" | "fish" | "s2" | "fish_s2_pro" | "s2pro" => Some(Self::FishS2),
             "remote_openai" | "remote" | "openai" | "server" => Some(Self::RemoteOpenAi),
             _ => None,
@@ -631,52 +617,6 @@ impl FishPlaybackMode {
                 Some(Self::SentenceBySentence)
             }
             "live" | "stream" | "live_stream" | "streaming" => Some(Self::LiveStream),
-            _ => None,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
-#[serde(rename_all = "snake_case")]
-pub enum Qwen3TtsMode {
-    #[default]
-    Base,
-    CustomVoice,
-    VoiceDesign,
-}
-
-impl Qwen3TtsMode {
-    pub const ALL: [Self; 3] = [Self::Base, Self::CustomVoice, Self::VoiceDesign];
-
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Base => "base",
-            Self::CustomVoice => "customvoice",
-            Self::VoiceDesign => "voicedesign",
-        }
-    }
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Base => "Base · Zero-Shot Voice Cloning",
-            Self::CustomVoice => "CustomVoice · Built-In Speakers",
-            Self::VoiceDesign => "VoiceDesign · Text Description",
-        }
-    }
-
-    pub fn talker_filename(self) -> &'static str {
-        match self {
-            Self::Base => "qwen-talker-1.7b-base-Q8_0.gguf",
-            Self::CustomVoice => "qwen-talker-1.7b-customvoice-Q8_0.gguf",
-            Self::VoiceDesign => "qwen-talker-1.7b-voicedesign-Q8_0.gguf",
-        }
-    }
-
-    pub fn parse(s: &str) -> Option<Self> {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "base" | "clone" | "cloning" => Some(Self::Base),
-            "customvoice" | "custom_voice" | "speakers" => Some(Self::CustomVoice),
-            "voicedesign" | "voice_design" | "design" => Some(Self::VoiceDesign),
             _ => None,
         }
     }
@@ -800,11 +740,6 @@ pub struct TtsConfig {
     pub custom_persona: String,
     pub kokoro_voice: String,
     pub kokoro_speed: f32,
-    pub maya1_voice_description: String,
-    pub qwen3_mode: Qwen3TtsMode,
-    pub qwen3_speaker: String,
-    pub qwen3_instruct: String,
-    pub qwen3_language: String,
     pub fish_quant: FishS2Quant,
     pub fish_playback_mode: FishPlaybackMode,
     pub fish_temperature: f32,
@@ -834,17 +769,12 @@ impl Default for TtsConfig {
             custom_persona: String::new(),
             kokoro_voice: "af_heart".to_string(),
             kokoro_speed: 1.0,
-            maya1_voice_description: "Warm, natural, clear American female voice in her late 20s with relaxed conversational pacing".to_string(),
-            qwen3_mode: Qwen3TtsMode::Base,
-            qwen3_speaker: "vivian".to_string(),
-            qwen3_instruct: "Warm, clear, relaxed conversational female voice".to_string(),
-            qwen3_language: "English".to_string(),
             fish_quant: FishS2Quant::Q8_0,
             fish_playback_mode: FishPlaybackMode::FullUtterance,
             fish_temperature: 0.60,
             fish_top_p: 0.70,
             fish_top_k: 20,
-            cloned_voice_id: Some("preset:elena".to_string()),
+            cloned_voice_id: None,
             remote_base_url: String::new(),
             remote_model: "tts-1".to_string(),
             remote_voice: "alloy".to_string(),
@@ -884,7 +814,7 @@ impl TtsConfig {
     }
 
     /// Returns the expressive TTS skill name for the active backend (also detecting remote
-    /// Fish S2 / Orpheus / Maya1 / Qwen3 models served via `RemoteOpenAi`).
+    /// Fish S2 / Orpheus models served via `RemoteOpenAi`).
     pub fn active_skill_name(&self) -> &'static str {
         if self.backend != TtsBackendKind::RemoteOpenAi {
             return self.backend.skill_name();
@@ -892,12 +822,8 @@ impl TtsConfig {
         let m = self.remote_model.trim().to_ascii_lowercase();
         if m.contains("s2") || m.contains("fish") {
             "tts-fish-s2"
-        } else if m.contains("maya") {
-            "tts-maya1"
         } else if m.contains("orpheus") {
             "tts-orpheus"
-        } else if m.contains("qwen") {
-            "tts-qwen3"
         } else {
             "tts-kokoro"
         }
@@ -944,70 +870,51 @@ pub fn kokoro_voice_sid(name: &str) -> i32 {
         .unwrap_or(3)
 }
 
-pub const QWEN3_SPEAKERS: &[&str] = &[
-    "vivian", "serena", "ryan", "aiden", "uncle_fu", "ono_anna", "sohee", "eric", "dylan",
-];
-
 #[derive(Debug, Clone, Copy)]
 pub struct BuiltinVoicePreset {
     pub id: &'static str,
     pub slug: &'static str,
     pub label: &'static str,
     pub gender: &'static str,
-    pub url: &'static str,
-    pub fallback_transcript: &'static str,
 }
 
-/// Curated studio-clean Female & Male reference voice presets downloaded on demand
-/// into `~/.local/share/kova/voices/presets/` for Fish S2 Pro & Qwen3-TTS Base.
+/// Recognize locally saved references from earlier versions.
 pub const CLONE_VOICE_PRESETS: &[BuiltinVoicePreset] = &[
     BuiltinVoicePreset {
         id: "preset:elena",
         slug: "preset-elena",
         label: "Elena · Female (Warm US)",
         gender: "female",
-        url: "https://huggingface.co/kyutai/tts-voices/resolve/main/expresso/ex01-ex02_default_001_channel2_198s.wav",
-        fallback_transcript: "",
     },
     BuiltinVoicePreset {
         id: "preset:clara",
         slug: "preset-clara",
         label: "Clara · Female (Crisp US)",
         gender: "female",
-        url: "https://huggingface.co/kyutai/tts-voices/resolve/main/expresso/ex01-ex02_enunciated_001_channel2_354s.wav",
-        fallback_transcript: "",
     },
     BuiltinVoicePreset {
         id: "preset:alba",
         slug: "preset-alba",
         label: "Alba · Female (Casual UK)",
         gender: "female",
-        url: "https://huggingface.co/kyutai/tts-voices/resolve/main/alba-mackenna/casual.wav",
-        fallback_transcript: "",
     },
     BuiltinVoicePreset {
         id: "preset:marcus",
         slug: "preset-marcus",
         label: "Marcus · Male (Natural US)",
         gender: "male",
-        url: "https://huggingface.co/kyutai/tts-voices/resolve/main/expresso/ex01-ex02_default_001_channel1_168s.wav",
-        fallback_transcript: "",
     },
     BuiltinVoicePreset {
         id: "preset:daniel",
         slug: "preset-daniel",
         label: "Daniel · Male (Calm Deep US)",
         gender: "male",
-        url: "https://huggingface.co/kyutai/tts-voices/resolve/main/expresso/ex03-ex01_calm_001_channel1_1143s.wav",
-        fallback_transcript: "",
     },
     BuiltinVoicePreset {
         id: "preset:freeman",
         slug: "preset-freeman",
         label: "Morgan · Male (Narrator)",
         gender: "male",
-        url: "https://raw.githubusercontent.com/ServeurpersoCom/qwentts.cpp/master/examples/freeman.wav",
-        fallback_transcript: "I have been told that I have a voice that people like to listen to.",
     },
 ];
 
@@ -1021,25 +928,6 @@ pub fn find_voice_preset(id: &str) -> Option<&'static BuiltinVoicePreset> {
                 .is_some_and(|short| short.eq_ignore_ascii_case(clean))
     })
 }
-
-pub const MAYA1_PRESETS: &[(&str, &str)] = &[
-    (
-        "Warm US Female",
-        "Warm, natural, clear American female voice in her late 20s with relaxed conversational pacing",
-    ),
-    (
-        "Calm US Male",
-        "Deep, calm, clear American male voice in his early 30s, friendly and conversational",
-    ),
-    (
-        "Crisp UK Female",
-        "Crisp, articulate British female voice in her 30s, dry wit and warm natural tone",
-    ),
-    (
-        "Energetic Young Male",
-        "Upbeat, clear young American male voice in his 20s with expressive casual delivery",
-    ),
-];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -1337,7 +1225,44 @@ impl Default for KovaConfig {
     }
 }
 
+#[test]
+fn removed_voice_engines_require_a_new_choice_without_losing_settings() {
+    for old in ["maya1", "qwen3_tts"] {
+        let raw = format!("[tts]\nbackend = '{old}'\nvoice = 'leah'\nqwen3_mode = 'base'");
+        let cfg = KovaConfig::parse_file(&raw).unwrap();
+        assert_eq!(cfg.output_mode, OutputMode::ChatOnly);
+        assert!(cfg.panel.setup_pending);
+        assert_eq!(cfg.tts.voice, "leah");
+        assert!(TtsBackendKind::parse(old).is_none());
+    }
+    assert!(KovaConfig::parse_file("[tts]\nbackend = 'typo'").is_err());
+}
+
 impl KovaConfig {
+    fn parse_file(raw: &str) -> Result<Self, toml::de::Error> {
+        match toml::from_str(raw) {
+            Ok(cfg) => Ok(cfg),
+            Err(err) => {
+                // Keep existing settings usable without speaking in a replacement voice.
+                let mut value: toml::Value = toml::from_str(raw)?;
+                let Some(tts) = value.get_mut("tts").and_then(toml::Value::as_table_mut) else {
+                    return Err(err);
+                };
+                if !matches!(
+                    tts.get("backend").and_then(toml::Value::as_str),
+                    Some("maya1" | "qwen3_tts")
+                ) {
+                    return Err(err);
+                }
+                tts.remove("backend");
+                let mut cfg: Self = value.try_into()?;
+                cfg.output_mode = OutputMode::ChatOnly;
+                cfg.panel.setup_pending = true;
+                Ok(cfg)
+            }
+        }
+    }
+
     pub fn load(paths: &KovaPaths) -> Result<Self, ConfigError> {
         let path = paths.config_file();
         if !path.exists() {
@@ -1349,7 +1274,7 @@ impl KovaConfig {
             path: path.clone(),
             source,
         })?;
-        let mut cfg: Self = toml::from_str(&raw)?;
+        let mut cfg = Self::parse_file(&raw)?;
         for model in [
             &mut cfg.brain.model,
             &mut cfg.target.model,

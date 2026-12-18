@@ -5,6 +5,12 @@ It requests `kova-<target>.json` on the latest stable release. Until the first
 release includes that asset, checks report that no release is available for
 your build. **System → Updates** shows the running version, last result and schedule.
 
+Public updates cover only the x86-64 Vulkan builds. Linux uses
+`kova-linux-x86_64.json` and Windows uses `kova-windows-x86_64-vulkan.json`.
+CPU and CUDA builds have no default feed, even if a previous install enabled
+scheduled updates. Rebuild those editions locally to update them. To switch to
+Vulkan on Windows, extract the public ZIP into a new folder.
+
 | Command | Effect |
 | --- | --- |
 | `kova update status` | Show build, feed availability, schedule, last attempt in Unix seconds and result. |
@@ -58,13 +64,15 @@ openssl pkey -in "$SIGNING_KEY" -pubout -outform DER | tail -c 32 | openssl base
 
 The official build includes the public key from `crates/kova-app/src/update-key.txt`.
 Keep an encrypted offline backup of the private key. Never upload it to GitHub.
-Forks can override both `KOVA_UPDATE_PUBLIC_KEY` and `KOVA_UPDATE_URL` at
-build time. Key rotation requires a transition release signed with the old
-key or a trusted manual reinstall.
+For private builds, set both `KOVA_UPDATE_PUBLIC_KEY` and `KOVA_UPDATE_URL`
+at compile time and host a separate feed. Local CPU and CUDA targets end in
+`-cpu` and `-cuda` on both platforms. Use `release-manifest.py --backend cpu`
+or `--backend cuda` for private Linux manifests. Key rotation requires a
+transition release signed with the old key or a trusted manual reinstall.
 
 Use Linux x86-64 with Python 3.11+, OpenSSL 3+ and `llvm-readobj`.
 Follow the [isolated build instructions](../scripts/public-build.md) for
-Linux Vulkan and Windows CPU, Vulkan and CUDA. Use the initial builds to
+Linux and Windows Vulkan. Use the initial builds to
 prepare and review the [third-party index and notices](third-party.md) for
 each target. Use [the combiner](third-party.md#combine-candidates-for-review)
 to prepare candidates. After review, place the index and full required texts
@@ -72,12 +80,10 @@ in a single `THIRD-PARTY-NOTICES.txt` per target. Keep these files outside Git:
 
 ```text
 target/notices/linux-vulkan/THIRD-PARTY-NOTICES.txt
-target/notices/windows-cpu/THIRD-PARTY-NOTICES.txt
 target/notices/windows-vulkan/THIRD-PARTY-NOTICES.txt
-target/notices/windows-cuda/THIRD-PARTY-NOTICES.txt
 ```
 
-Rebuild each Windows ZIP with its reviewed file in place. The Windows
+Rebuild the Windows ZIP with its reviewed file in place. The Windows
 packagers include the repository `LICENSE` and pick up the matching notice
 file when present. Development builds may omit notices. Production staging
 requires both files, checks the bundled license against the checkout and
@@ -85,8 +91,8 @@ rejects empty, blank or invalid UTF-8 text. Limits are 64 KiB for `LICENSE`
 and 16 MiB for the notices. Check the final contents against each build's
 dependency list. The scripts cannot verify legal completeness.
 
-Test all four final builds, scan the Linux texts and record six hashes.
-Transfer the builds, Linux notices and trusted checksum list to the signer
+Test both final builds, verify [the MPL sources](mpl-sources.md), scan the Linux texts and record seven hashes.
+Transfer the builds, Linux notices, MPL files and trusted checksum list to the signer
 using the same relative paths. Set `VERIFIED_SHA` to the full
 commit you tested, `VERSION` to the workspace version without `v`, and
 `SIGNING_KEY` to your private key file. Run the staging command from a clean
@@ -96,19 +102,22 @@ build account whose name the privacy scan should reject.
 ```sh
 python3 scripts/public-scan.py LICENSE target/notices/linux-vulkan/THIRD-PARTY-NOTICES.txt
 sha256sum LICENSE target/notices/linux-vulkan/THIRD-PARTY-NOTICES.txt \
+  target/mpl-sources/v"$VERSION"/* \
   target/public/linux-vulkan/kova \
-  target/public/windows-{cpu,vulkan,cuda}/kova-windows-x64-*.zip > target/verified.sha256
+  target/public/windows-vulkan/kova-windows-x64-vulkan.zip > target/verified.sha256
 python3 scripts/release.py --verified-commit "$VERIFIED_SHA" \
   --version "$VERSION" --checksums target/verified.sha256 --key "$SIGNING_KEY"
 ```
 
-The script runs the trusted Linux binary with `--version`. It stages four
-builds, four signed manifests and the separate Linux `LICENSE` and
+The script checks both executables for the public feed URL and signing key,
+checks Windows imports and runs the trusted Linux binary with `--version`.
+It stages two builds, two signed manifests and the separate Linux `LICENSE` and
 `THIRD-PARTY-NOTICES.txt` under `target/releases/v$VERSION/`. The two Linux
 texts have verified checksums during staging and remain outside the signed
 manifest. The standalone `release-manifest.py` helper rejects the production key.
 Create a draft GitHub release tagged `v$VERSION` on the corresponding public
-source snapshot. Attach all ten files unchanged. Check the names and hashes
+source snapshot. Attach all nine files unchanged, including the MPL archive,
+source notice and checksum list. Check the names and hashes
 before publishing it as the latest stable release. The script never tags,
 uploads or publishes.
 
@@ -124,4 +133,15 @@ OpenSSL available:
 
 ```sh
 ./scripts/cargo test -p kova-app release_tool_round_trip -- --ignored
+```
+
+On Windows, use a trusted Vulkan ZIP with the license files included.
+Place the Vulkan `kova-app` test executable built with `cargo test --no-run`
+beside the four matching runtime DLLs and name it `verify-vulkan.exe`.
+The test runs its executable in a temporary installation, checks the
+Vulkan feed and rolls back to the original test executable.
+
+```powershell
+$env:KOVA_TEST_WINDOWS_VULKAN_ZIP = (Resolve-Path .\kova-windows-x64-vulkan.zip).Path
+.\verify-vulkan.exe signed_portable_update_and_live_rollback --ignored
 ```

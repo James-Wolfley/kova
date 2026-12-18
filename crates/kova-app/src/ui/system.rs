@@ -72,16 +72,11 @@ const PORTABLE: &[(&str, &[&str])] = &[
             "custom_persona",
             "kokoro_voice",
             "kokoro_speed",
-            "qwen3_mode",
-            "qwen3_speaker",
             "fish_quant",
             "fish_temperature",
             "fish_playback_mode",
             "fish_top_p",
             "fish_top_k",
-            "maya1_voice_description",
-            "qwen3_instruct",
-            "qwen3_language",
             "remote_speed",
             "remote_format",
         ],
@@ -1303,19 +1298,6 @@ const FEATURES: &[(&str, &[&str])] = &[
     ("Speaker recognition", &["wespeaker"]),
     ("Kokoro", &["kokoro"]),
     ("Orpheus", &["orpheus", "snac"]),
-    ("Maya1", &["maya1_q8", "snac"]),
-    (
-        "Qwen3 · Voice cloning",
-        &["qwen3_base_q8", "qwen3_tokenizer_q8"],
-    ),
-    (
-        "Qwen3 · Preset voices",
-        &["qwen3_customvoice_q8", "qwen3_tokenizer_q8"],
-    ),
-    (
-        "Qwen3 · Voice design",
-        &["qwen3_voicedesign_q8", "qwen3_tokenizer_q8"],
-    ),
     ("Fish S2 · Q4", &["fish_s2_q4_k_m", "fish_s2_tokenizer"]),
     ("Fish S2 · Q5", &["fish_s2_q5_k_m", "fish_s2_tokenizer"]),
     ("Fish S2 · Q6", &["fish_s2_q6_k", "fish_s2_tokenizer"]),
@@ -1347,6 +1329,14 @@ fn feature_rows(state: &UiState, k: &Kit, features: &'static [(&str, &[&str])]) 
         ),
         k,
     )];
+    rows.push(setting_row(
+        "Model licenses",
+        "Review the terms before downloading. The pretrained openWakeWord models are for noncommercial use. Orpheus: Built with Llama. Fish S2: Built with Fish Audio.",
+        Button::new("Licenses")
+            .on_press(|_: &mut UiState| open_external_url(MODEL_LICENSES))
+            .build(k),
+        k,
+    ));
     for &(label, ids) in features {
         let mut bytes = 0;
         let mut done = 0;
@@ -1387,10 +1377,13 @@ fn feature_rows(state: &UiState, k: &Kit, features: &'static [(&str, &[&str])]) 
             continue;
         }
         let installed = missing.is_empty();
+        let manual = kova_core::find_model_spec(ids[0]).is_some_and(|s| s.manual_only());
         let running = !active.is_empty()
             && (active.iter().any(|id| id == ids[0]) || !missing.iter().any(|id| id == ids[0]));
         let mut status = if installed {
             "Installed".into()
+        } else if manual {
+            format!("Manual setup · {} · See Voice for instructions", human_bytes(bytes))
         } else if running {
             format!("{} / {}", human_bytes(done), human_bytes(bytes))
         } else {
@@ -1425,7 +1418,9 @@ fn feature_rows(state: &UiState, k: &Kit, features: &'static [(&str, &[&str])]) 
                     .build(k),
             )
             .child(
-                Button::new(if installed {
+                Button::new(if manual {
+                    "View files"
+                } else if installed {
                     "Remove"
                 } else if running {
                     "Cancel"
@@ -1433,7 +1428,9 @@ fn feature_rows(state: &UiState, k: &Kit, features: &'static [(&str, &[&str])]) 
                     "Install"
                 })
                 .on_press(move |s: &mut UiState| {
-                    if installed {
+                    if manual {
+                        open_external_url(FISH_FILES);
+                    } else if installed {
                         // Remove the unique model first. Keep dependencies while another variant is installed or downloading.
                         for &id in ids {
                             if dependency_in_use(&s.snapshot, label, id) {
@@ -1574,22 +1571,22 @@ mod tests {
     }
 
     #[test]
-    fn shared_codec_survives_removing_a_sibling_voice() {
+    fn shared_tokenizer_survives_removing_a_fish_quantization() {
         let mut snap = preview_state(NavPage::Models).snapshot;
-        let codec = "qwen3_tokenizer_q8";
+        let tokenizer = "fish_s2_tokenizer";
         for m in &mut snap.models {
             m.installed = matches!(
                 m.id.as_str(),
-                "qwen3_base_q8" | "qwen3_customvoice_q8" | "qwen3_tokenizer_q8"
+                "fish_s2_q4_k_m" | "fish_s2_q5_k_m" | "fish_s2_tokenizer"
             );
         }
-        assert!(dependency_in_use(&snap, "Qwen3 · Voice cloning", codec));
+        assert!(dependency_in_use(&snap, "Fish S2 · Q4", tokenizer));
         snap.models
             .iter_mut()
-            .find(|m| m.id == "qwen3_customvoice_q8")
+            .find(|m| m.id == "fish_s2_q5_k_m")
             .unwrap()
             .installed = false;
-        assert!(!dependency_in_use(&snap, "Qwen3 · Voice cloning", codec));
+        assert!(!dependency_in_use(&snap, "Fish S2 · Q4", tokenizer));
     }
 
     #[test]

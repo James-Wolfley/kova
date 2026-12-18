@@ -1,0 +1,9 @@
+Vulkan-Headers 1.4.363, including vulkan.hpp
+https://github.com/KhronosGroup/Vulkan-Headers/blob/v1.4.363/LICENSE.md
+Copyright 2015-2026 The Khronos Group Inc.
+SPDX-License-Identifier: Apache-2.0 OR MIT
+Kova uses the Apache-2.0 option. See the Apache License, Version 2.0 in these notices.
+
+SPIRV-Headers, include/spirv/unified1/spirv.hpp
+https://github.com/KhronosGroup/SPIRV-Headers/blob/vulkan-sdk-1.4.363.0/LICENSE
+See the SPIRV-Headers copyright and MIT terms in the common credits.

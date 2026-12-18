@@ -9,13 +9,11 @@ from urllib.request import urlopen
 from zipfile import ZipFile
 
 
-SHERPA = "https://raw.githubusercontent.com/k2-fsa/sherpa-onnx/v2.0.3/"
+SHERPA = "https://raw.githubusercontent.com/k2-fsa/sherpa-onnx/"
+LINUX_REV = "38016c6e0622e90bf417c35e8b47e0eb805af417"
+WINDOWS_REV = "52a0e1e979f752ffdcb383851a8c70614cb48486"
 ORT = "https://raw.githubusercontent.com/microsoft/onnxruntime/v1.28.2/"
 TEXTS = {
-    "sherpa-onnx-2.0.3-LICENSE.txt": (
-        SHERPA + "LICENSE",
-        "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
-    ),
     "onnxruntime-1.28.2-LICENSE.txt": (
         ORT + "LICENSE",
         "2f07c72751aed99790b8a4869cf2311df85a860b22ded05fa22803587a48922c",
@@ -26,10 +24,10 @@ TEXTS = {
     ),
 }
 
-# sherpa-onnx v2.0.3 cmake/*.cmake. Verify entire source archives before
-# reading notices, including those that exist only inside source comments.
+# Both archives say 2.0.3. Use the recipes at their embedded revisions.
+# Verify entire archives before reading notices, including source comments.
 GITHUB = "https://codeload.github.com/"
-SOURCES = {
+LINUX_SOURCES = {
     "kaldi-decoder-0.4.0": (
         GITHUB + "k2-fsa/kaldi-decoder/tar.gz/refs/tags/v0.4.0",
         "078f2ebb9927c19445096549f880b4ac6db14b7eeb263062f50697873901c955",
@@ -45,11 +43,6 @@ SOURCES = {
         "c9722d55bf791d591baf6f79c8db8c66b7eeacf3bec59a4ac37864eacf2e8f37",
         ["LICENSE"],
     ),
-    "kaldi_native_io-1.23.2": (
-        GITHUB + "csukuangfj/kaldi_native_io/tar.gz/refs/tags/v1.23.2",
-        "8c0eadd3aa2d9cafe62e82c2e3075a57bc41cac7e83f9553671413f07b070426",
-        ["LICENSE"],
-    ),
     "kaldifst-1.9.0": (
         GITHUB + "k2-fsa/kaldifst/tar.gz/refs/tags/v1.9.0",
         "225d8377d1d262e3aedab23558fead106b4cbc83462fb29f1c5e7d9e3b0c14dd",
@@ -60,6 +53,45 @@ SOURCES = {
         "2ff712a32952fcb01d351121a6bc8ccf4fdc6b2aa06ce8df2b3095dedd518c0e",
         ["COPYING", "AUTHORS"],
     ),
+    "portaudio": (
+        "https://files.portaudio.com/archives/pa_stable_v190700_20210406.tgz",
+        "47efbf42c77c19a05d22e627d42873e991ec0c1357219c0d74ce6a2948cb2def",
+        ["LICENSE.txt"],
+    ),
+}
+WINDOWS_SOURCES = {
+    "kaldi-decoder-0.5.0": (
+        GITHUB + "k2-fsa/kaldi-decoder/tar.gz/refs/tags/v0.5.0",
+        "0c5a4f61971cd00a6030edb63eafb8834f9d83cdead0cfa58b6b5152a53b5049",
+        ["LICENSE"],
+    ),
+    "kaldi-hmm-gmm-1.3.5": (
+        GITHUB + "csukuangfj/kaldi-hmm-gmm/tar.gz/refs/tags/v1.3.5",
+        "18a2345c2e235befa5a8a8fd0b35ceaa34db7e174bc9620774152bc09736c5a7",
+        ["LICENSE"],
+    ),
+    "kaldi-native-fbank-1.23.3": (
+        GITHUB + "csukuangfj/kaldi-native-fbank/tar.gz/refs/tags/v1.23.3",
+        "1f14b426da8701b6e14acf6c72e7517f42710d7239dc2868e6610b8fc46ae4b0",
+        ["LICENSE"],
+    ),
+    "kaldifst-1.9.2": (
+        GITHUB + "k2-fsa/kaldifst/tar.gz/refs/tags/v1.9.2",
+        "8007cfde794f6c5e287d0e5e22753c1cf3503c9b02512fbcd6dc5d75e5b41fa2",
+        ["LICENSE"],
+    ),
+    "openfst-1.8.5-2026-11-21": (
+        GITHUB + "csukuangfj/openfst/tar.gz/refs/tags/v1.8.5-2026-11-21",
+        "9ea090fd9b17cf4edfbc47ab49f0645d1b70eb48cd21047c1897509c379a9ef1",
+        ["COPYING", "AUTHORS"],
+    ),
+}
+SOURCES = {
+    "kaldi_native_io-1.23.2": (
+        GITHUB + "csukuangfj/kaldi_native_io/tar.gz/refs/tags/v1.23.2",
+        "8c0eadd3aa2d9cafe62e82c2e3075a57bc41cac7e83f9553671413f07b070426",
+        ["LICENSE"],
+    ),
     "simple-sentencepiece-0.7": (
         GITHUB + "pkufool/simple-sentencepiece/tar.gz/refs/tags/v0.7",
         "1748a822060a35baa9f6609f84efc8eb54dc0e74b9ece3d82367b7119fdc75af",
@@ -69,11 +101,6 @@ SOURCES = {
         GITHUB + "JuliaStrings/utf8proc/tar.gz/refs/tags/v2.12.0",
         "f564011d38b2888d583d510b08e69ffa15aa117155db1b9b49ef1dfe1fa25111",
         ["LICENSE.md"],
-    ),
-    "portaudio": (
-        "https://files.portaudio.com/archives/pa_stable_v190700_20210406.tgz",
-        "47efbf42c77c19a05d22e627d42873e991ec0c1357219c0d74ce6a2948cb2def",
-        ["LICENSE.txt"],
     ),
     "json-3.12.0": (
         GITHUB + "nlohmann/json/tar.gz/refs/tags/v3.12.0",
@@ -104,16 +131,24 @@ def download(url, digest):
         return checked(response.read(20_000_000), digest, url)
 
 
-def speech_notices():
-    texts = {}
-    for root, (url, digest, files) in SOURCES.items():
+def speech_notices(build):
+    revision, platform_sources = (
+        (LINUX_REV, LINUX_SOURCES) if build == "linux" else (WINDOWS_REV, WINDOWS_SOURCES)
+    )
+    texts = {
+        f"sherpa-onnx-2.0.3-{revision}-LICENSE.txt": download(
+            SHERPA + revision + "/LICENSE",
+            "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
+        ),
+    }
+    for root, (url, digest, files) in (SOURCES | platform_sources).items():
         with tarfile.open(fileobj=BytesIO(download(url, digest)), mode="r:gz") as archive:
             def read(path):
                 return archive.extractfile(f"{root}/{path}").read()
 
             for path in files:
                 texts[f"{root}-{path.removesuffix('.txt')}.txt"] = read(path)
-            if root == "kaldifst-1.9.0":
+            if root.startswith("kaldifst-"):
                 # Identical final comment in kaldi_native_io's basic-filebuf.h.
                 header = read("kaldifst/csrc/basic-filebuf.h")
                 texts["libcxx-basic-filebuf.txt"] = header[header.rindex(b"/*"):]
@@ -199,7 +234,7 @@ def main():
         texts["NVIDIA-CUDA-13.5.0-LICENSE.txt"] = cuda_license()
     for name, (url, digest) in TEXTS.items():
         texts[name] = download(url, digest)
-    texts.update(speech_notices())
+    texts.update(speech_notices(args.build))
     args.output.mkdir(parents=True)
     for name, text in texts.items():
         with (args.output / name).open("xb") as dest:

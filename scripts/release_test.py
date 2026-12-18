@@ -2,9 +2,12 @@
 
 import argparse
 import base64
+import hashlib
+import io
 import json
 import runpy
 import subprocess
+import tarfile
 import tempfile
 import unittest
 import zipfile
@@ -54,23 +57,49 @@ class ReleaseTests(unittest.TestCase):
         self.binary.parent.mkdir(parents=True)
         self.notices = self.root / r.LINUX_TEXTS[1]
         self.notices.parent.mkdir(parents=True)
-        self.notices.write_text("Linux license texts")
+        self.mpl = r.mpl_files("v1.2.3")
+        archive, notice, sums = [self.root / f for f in self.mpl]
+        archive.parent.mkdir(parents=True)
+        self.access = f"{r.DOWNLOAD}/v1.2.3/{archive.name}\n"
+        notice.write_text(self.access)
+        self.enterContext(patch.object(r, "MPL_TREE", self.sources()))
+        self.notices.write_text("Linux license texts\n" + self.access)
         subprocess.run(["cc", "-x", "c", "-", "-o", self.binary], text=True, check=True,
                        input=f'#include <stdio.h>\nconst char pin[]="{self.pin}";\n'
+                             f'const char feed[]="{r.FEED}/kova-{r.LINUX}.json";\n'
                              'int main(){puts("kova 1.2.3");}\n')
-        for backend in ("cpu", "vulkan", "cuda"):
-            self.windows(backend)
+        self.windows()
         self.hashes()
 
-    def windows(self, backend, extra=None):
-        path = self.root / r.INPUTS[f"windows-x86_64-{backend}"]
+    def sources(self, source=b"source fixture"):
+        archive, notice, sums = [self.root / f for f in self.mpl]
+        line = f"{hashlib.sha256(source).hexdigest()}  source.rs\n".encode()
+        index = f"{r.digest(notice)}  MPL-SOURCES.txt\n".encode() + line
+        with tarfile.open(archive, "w:gz") as tar:
+            for name, data in [(notice.name, notice.read_bytes()), ("source.rs", source), ("SHA256SUMS", index)]:
+                info = tarfile.TarInfo(f"kova-mpl-sources-v1.2.3/{name}")
+                info.size = len(data)
+                tar.addfile(info, io.BytesIO(data))
+        sums.write_text("".join(f"{r.digest(p)}  {p.name}\n" for p in (archive, notice)))
+        return hashlib.sha256(line).hexdigest()
+
+    def test_rehashed_source_substitution(self):
+        self.sources(b"wrong sources")
+        self.hashes()
+        with patch.object(r, "sign") as sign, patch.object(r.package, "runtime_files"):
+            with self.assertRaisesRegex(ValueError, "Unexpected MPL source tree"):
+                r.stage(self.args)
+            sign.assert_not_called()
+        self.assertFalse(self.out.exists())
+
+    def windows(self, extra=None):
+        path = self.root / r.INPUTS[r.WINDOWS]
         path.parent.mkdir(parents=True, exist_ok=True)
         files = dict.fromkeys(r.package.RUNTIME, b"dll")
-        files.update({"LICENSE": "Kova license", r.package.NOTICES: f"{backend} notices"})
+        files.update({"LICENSE": "Kova license", r.package.NOTICES: "Vulkan notices\n" + self.access})
         files["install-tts-engines.py"] = "# installer"
-        files.update({"windows.md": "Windows", "kova.exe": f"Kova v1.2.3 {self.pin} {backend}"})
-        if backend == "cuda":
-            files.update({prefix + "12.dll": b"dll" for prefix in r.package.CUDA})
+        files.update({"windows.md": "Windows",
+                      "kova.exe": f"Kova v1.2.3 {self.pin} {r.FEED}/kova-{r.WINDOWS}.json"})
         with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as archive:
             for name, data in (files | (extra or {})).items():
                 if data is not None:
@@ -78,7 +107,7 @@ class ReleaseTests(unittest.TestCase):
 
     def hashes(self):
         self.args.checksums.write_text("".join(
-            f"{r.digest(self.root / path)}  {path}\n" for path in (*r.INPUTS.values(), *r.LINUX_TEXTS)
+            f"{r.digest(self.root / path)}  {path}\n" for path in (*r.INPUTS.values(), *r.LINUX_TEXTS, *self.mpl)
         ))
 
     def verify(self, envelope):
@@ -96,6 +125,12 @@ class ReleaseTests(unittest.TestCase):
             "--binary", self.binary, "--url", "https://localhost/",
         ])
         self.assertEqual(self.verify(json.loads(output))["version"], "1.2.3")
+        for backend in ("cpu", "cuda"):
+            output = subprocess.check_output([
+                "python3", Path(__file__).with_name("release-manifest.py"), "--key", self.key,
+                "--binary", self.binary, "--url", "https://localhost/", "--backend", backend,
+            ])
+            self.assertEqual(self.verify(json.loads(output))["target"], f"{r.LINUX}-{backend}")
         with patch("sys.argv", ["release-manifest.py", "--key", str(self.key),
                                 "--binary", str(self.binary), "--url", "https://localhost/"]), \
                 patch("argparse.ArgumentParser.error", side_effect=ValueError), \
@@ -107,17 +142,16 @@ class ReleaseTests(unittest.TestCase):
         def imports(file):
             if file.name != "kova.exe":
                 return set()
-            backend = file.read_text().split()[-1]
-            names = {"onnxruntime.dll", "sherpa-onnx-c-api.dll"}
-            if backend != "cpu":
-                names.add("vulkan-1.dll")
-            if backend == "cuda":
-                names.add("cudart64_12.dll")
-            return names
+            return {"onnxruntime.dll", "sherpa-onnx-c-api.dll", "vulkan-1.dll"}
 
         with patch.object(r.package, "imports", imports), patch("builtins.print"):
             r.stage(self.args)
-        self.assertEqual(len(list(self.out.iterdir())), 10)
+        self.assertEqual({p.name for p in self.out.iterdir()}, {
+            "kova-linux-x86_64", "kova-linux-x86_64.json",
+            "kova-windows-x64-vulkan.zip", "kova-windows-x86_64-vulkan.json",
+            "LICENSE", "THIRD-PARTY-NOTICES.txt",
+            *(p.name for p in self.mpl),
+        })
         for source in r.LINUX_TEXTS:
             self.assertEqual((self.out / source.name).read_bytes(), (self.root / source).read_bytes())
         for target, path in r.INPUTS.items():
@@ -131,8 +165,22 @@ class ReleaseTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "already exists"):
             r.stage(self.args)
 
+    def test_mpl_required_before_signing(self):
+        with patch.object(r, "sign") as sign, patch.object(r.package, "runtime_files"):
+            self.windows({r.package.NOTICES: "missing source access"})
+            self.hashes()
+            with self.assertRaisesRegex(ValueError, "Missing MPL"):
+                r.stage(self.args)
+            (self.root / self.mpl[0]).write_bytes(b"changed")
+            with self.assertRaisesRegex(ValueError, "MPL checksum mismatch"):
+                r.stage(self.args)
+            self.hashes()
+            with self.assertRaisesRegex(ValueError, "Wrong MPL checksum"):
+                r.stage(self.args)
+            sign.assert_not_called()
+
     def test_modified_installer(self):
-        self.windows("cpu", {"install-tts-engines.py": "# changed"})
+        self.windows({"install-tts-engines.py": "# changed"})
         self.hashes()
         with self.assertRaisesRegex(ValueError, "Wrong bundled speech installer"):
             r.stage(self.args)
@@ -169,7 +217,7 @@ class ReleaseTests(unittest.TestCase):
             ({notices: "PrivateBuilder"}, "Private path"),
             ({notices: self.key.read_bytes()}, "Private key"),
         ):
-            self.windows("cuda", change)
+            self.windows(change)
             self.hashes()
             with patch.object(r, "sign") as sign, patch.object(r.package, "runtime_files"):
                 with self.assertRaisesRegex(ValueError, error):
@@ -178,9 +226,23 @@ class ReleaseTests(unittest.TestCase):
             self.assertFalse(self.out.exists())
 
     def test_backend_mismatch(self):
-        with patch.object(r.package, "imports", return_value={
-            "onnxruntime.dll", "sherpa-onnx-c-api.dll", "vulkan-1.dll",
-        }), self.assertRaisesRegex(ValueError, "Vulkan imports"):
+        voice = {"onnxruntime.dll", "sherpa-onnx-c-api.dll"}
+        for imports, error in (
+            (voice, "Vulkan imports"),
+            (voice | {"vulkan-1.dll", "cublas64_13.dll"}, "CUDA imports"),
+        ):
+            with patch.object(r.package, "imports", return_value=imports), self.assertRaisesRegex(ValueError, error):
+                r.stage(self.args)
+        self.binary.write_bytes(self.binary.read_bytes().replace(r.FEED.encode(), b"x" * len(r.FEED)))
+        self.hashes()
+        with self.assertRaisesRegex(ValueError, "public Vulkan feed"):
+            r.stage(self.args)
+        self.assertFalse(self.out.exists())
+
+    def test_reject_extra_build_hashes(self):
+        with self.args.checksums.open("a") as hashes:
+            hashes.write("0" * 64 + "  target/public/windows-cpu/kova-windows-x64-cpu.zip\n")
+        with self.assertRaisesRegex(ValueError, "both Vulkan builds"):
             r.stage(self.args)
         self.assertFalse(self.out.exists())
 
@@ -205,11 +267,13 @@ class ReleaseTests(unittest.TestCase):
                 r.digest(self.binary, 1024)
 
     def test_reject_unverified_or_unsafe_files(self):
-        self.windows("cpu", {"unexpected.pem": "secret"})
+        self.windows({"unexpected.pem": "secret"})
         with self.assertRaisesRegex(ValueError, "checksum"):
             r.stage(self.args)
         for change, error in (
             ({"unexpected.pem": "secret"}, "contents"),
+            ({"cudart64_13.dll": "runtime"}, "contents"),
+            ({"kova.exe": f"Kova v1.2.3 {self.pin}"}, "public Vulkan feed"),
             ({"../kova.exe": "bad"}, "contents"),
             ({"kova.exe": f"Kova v1.2.30 {self.pin}"}, "version"),
             ({"kova.exe": "Kova v1.2.3"}, "pin"),
@@ -218,7 +282,7 @@ class ReleaseTests(unittest.TestCase):
             ({"onnxruntime.dll": r"C:\Users\Someone".encode("utf-16le")}, "Private path"),
             ({"onnxruntime.dll": "privatebuilder"}, "Private path"),
         ):
-            self.windows("cpu", change)
+            self.windows(change)
             self.hashes()
             with self.assertRaisesRegex(ValueError, error):
                 r.stage(self.args)

@@ -10,8 +10,6 @@ import tempfile
 
 
 SOURCES = {
-    "qwen": ("ServeurpersoCom/qwentts.cpp", "f7e9ad57e01b2fb6a3f55785d683e09a19cc0153",
-             "tts-server", "qwen-tts-server.exe", "GGML_VULKAN"),
     "s2": ("rodrigomatta/s2.cpp", "2c33261938da1a41d713768b1b391b4d368d7d2c",
            "s2", "s2.exe", "S2_VULKAN"),
 }
@@ -35,7 +33,7 @@ def checkout(src, repo, revision):
         raise ValueError("Unexpected ggml revision")
 
 
-def verify(exe, engine):
+def verify(exe):
     with exe.open("rb") as f:
         if f.read(2) != b"MZ":
             raise ValueError("Missing executable header")
@@ -43,13 +41,12 @@ def verify(exe, engine):
         f.seek(int.from_bytes(f.read(4), "little"))
         if f.read(6) != b"PE\0\0\x64\x86":
             raise ValueError("Expected Windows x64 executable")
-    # Run away from the build tree to catch missing DLLs. Qwen returns 1 for usage.
+    # Run away from the build tree to catch missing DLLs.
     env = dict(os.environ, PATH=str(Path(os.environ["SystemRoot"]) / "System32"))
     result = subprocess.run([exe, "--help"], cwd=exe.parent, env=env,
                             capture_output=True, timeout=30)
-    flags = [b"--host", b"--port", b"--model"]
-    flags += [b"--codec", b"--device"] if engine == "qwen" else [b"--server", b"--vulkan"]
-    if result.returncode != int(engine == "qwen") or any(
+    flags = [b"--host", b"--port", b"--model", b"--server", b"--vulkan"]
+    if result.returncode != 0 or any(
         flag not in result.stdout + result.stderr for flag in flags
     ):
         raise RuntimeError(f"Server probe failed ({result.returncode}). Check VC++ and Vulkan.")
@@ -75,7 +72,7 @@ def install(engine, destination):
         with tempfile.TemporaryDirectory(dir=destination) as stage:
             exe = Path(stage) / name
             shutil.copyfile(build / f"{target}.exe", exe)
-            verify(exe, engine)
+            verify(exe)
             digest = hashlib.sha256(exe.read_bytes()).hexdigest()
             exe.replace(destination / name)
             print(f"{destination / name} CLI probe passed. SHA256 {digest}")
@@ -86,7 +83,7 @@ if __name__ == "__main__":
     parser.add_argument("engine", choices=SOURCES)
     parser.add_argument("--accept-fish-license", action="store_true")
     args = parser.parse_args()
-    if args.engine == "s2" and not args.accept_fish_license:
+    if not args.accept_fish_license:
         parser.error("Review https://github.com/rodrigomatta/s2.cpp/blob/"
                      f"{SOURCES['s2'][1]}/LICENSE.md before using --accept-fish-license")
     if os.name != "nt" or not os.environ.get("VULKAN_SDK"):

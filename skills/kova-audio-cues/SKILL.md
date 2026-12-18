@@ -1,6 +1,6 @@
 ---
 name: kova-audio-cues
-description: Direct expressive Kova voiceovers and dialogue. Use for audio cues, emotion tags, laughter, sighs, whispers, pauses, pacing, or natural delivery with Fish S2, Maya1, Orpheus, Kokoro or Qwen3, including remote voices.
+description: Direct expressive Kova voiceovers and dialogue. Use for audio cues, emotion tags, laughter, sighs, whispers, pauses, pacing, or natural delivery with Fish S2, Orpheus or Kokoro, including remote voices.
 ---
 
 # Directing speech with Kova
@@ -30,19 +30,13 @@ kova tts generate --model remote --voice sunny --expressive \
 
 Use that example only if the remote model is Fish and `sunny` is listed.
 
-## Orpheus and Maya1
+## Orpheus
 
 Orpheus accepts only `<laugh>`, `<chuckle>`, `<sigh>`, `<cough>`, `<sniffle>`,
 `<groan>`, `<yawn>` and `<gasp>`. Example: `We made it. <sigh> Just barely.`
 
-Maya1 also accepts `<whisper>`, `<scream>`, `<cry>`, `<giggle>`, `<snort>`,
-`<sing>`, `<angry>`, `<excited>`, `<sad>`, `<surprised>`, `<sarcastic>` and
-`<curious>`. For local Maya1, set the baseline voice with `--description`
-and reserve tags for changes within the line.
+## Kokoro and models without inline cues
 
-## Kokoro, Qwen3 and models without inline cues
-
-Use punctuation and sentence breaks. Use `--speed` if listed, or describe
-delivery with `--description` for Qwen3 VoiceDesign. Don't insert spoken
+Use punctuation and sentence breaks. Use `--speed` if listed. Don't insert spoken
 stage directions. For exact pauses, render separate clips and add silence
 in the edit. Cue timing varies by take. Keep non-vocal effects on separate tracks.

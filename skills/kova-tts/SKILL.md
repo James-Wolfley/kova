@@ -28,9 +28,8 @@ If the requested model is missing, report the missing assets rather than substit
 another voice. For a quick draft, prefer Kokoro on CPU when installed.
 
 - Use `--input script.txt` instead of `--text` for scripts, or `--input -` for stdin.
-- Kokoro supports `--speed` from 0.5 to 2. Orpheus, Fish and Maya1 accept `--expressive`.
-- Maya1 and Qwen3 VoiceDesign take `--description "Warm, quiet narrator"` instead of a voice ID.
-- Qwen3 supports `--language`. Fish and Qwen3 Base use locally saved reference voices.
+- Kokoro supports `--speed` from 0.5 to 2. Orpheus and Fish accept `--expressive`.
+- Fish uses locally saved reference voices.
   Use a personal clone only when the user asks for it.
 
 For a preview, render one short line to a new WAV. For dialogue or long narration,

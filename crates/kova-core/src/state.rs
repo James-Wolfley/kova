@@ -228,8 +228,6 @@ impl ClonedVoiceProfile {
 pub struct NativeEngineStatus {
     pub s2_installed: bool,
     pub s2_path: Option<PathBuf>,
-    pub qwen_tts_installed: bool,
-    pub qwen_tts_path: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]

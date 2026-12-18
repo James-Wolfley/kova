@@ -18,11 +18,8 @@ PROMPTS = [
 OPTIONS = {
     "kokoro": {"voice": "af_heart"},
     "orpheus": {"voice": "tara"},
-    "maya1_q8": {"description": "Warm, clear American female voice."},
-    "qwen3_customvoice_q8": {"voice": "vivian"},
-    "qwen3_voicedesign_q8": {"description": "Warm, clear American female voice."},
 }
-REFERENCE_MODELS = {"qwen3_base_q8", "fish_s2_q4_k_m", "fish_s2_q5_k_m",
+REFERENCE_MODELS = {"fish_s2_q4_k_m", "fish_s2_q5_k_m",
                     "fish_s2_q6_k", "fish_s2_q8_0"}
 
 

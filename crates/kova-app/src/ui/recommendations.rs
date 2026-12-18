@@ -98,7 +98,7 @@ impl Advice {
             TtsBackendKind::FishS2 if !self.fish => "Needs s2 runtime",
             TtsBackendKind::FishS2 if self.vram >= Some(fish_memory(quant)) => "High quality",
             TtsBackendKind::FishS2 => "Check Vulkan VRAM",
-            _ => "",
+            TtsBackendKind::RemoteOpenAi => "",
         }
     }
 

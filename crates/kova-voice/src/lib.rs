@@ -49,7 +49,7 @@ pub use engine::{
 pub use error::VoiceError;
 pub use http_tts::{find_native_engine, inspect_native_engines};
 pub use playback::{AudioSink, PlaybackBuffer};
-pub use preprocess::{prepare_for_fish_s2, prepare_for_maya1, prepare_for_speech};
+pub use preprocess::{prepare_for_fish_s2, prepare_for_speech};
 pub use tts::{
     SpeakRequest, StreamingAudioDecoder, StreamingOutputNormalizer, TtsEngine,
     ensure_normalized_wav, normalize_voice_reference, parse_wav_bytes, read_wav_mono_f32,

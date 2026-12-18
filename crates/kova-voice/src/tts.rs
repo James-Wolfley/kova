@@ -47,8 +47,7 @@ impl SpeakRequest {
 }
 
 /// Pluggable TTS backend interface.
-/// Supports Tier 1 CPU (Kokoro), Tier 2 Mid GPU (Orpheus 3B), Tier 3 High GPU
-/// (Maya1 Q8, Qwen3-TTS Q8, Fish S2 Pro), and Remote OpenAI-Compatible TTS.
+/// Supports Kokoro, Orpheus 3B, Fish S2 Pro, and remote OpenAI-compatible TTS.
 pub trait TtsEngine: Send + Sync {
     fn name(&self) -> &'static str;
 

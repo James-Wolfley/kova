@@ -88,7 +88,8 @@ once per variant into new directories. For example, in Bash:
 
 ```bash
 set -e
-for build in linux windows-cpu windows-vulkan windows-cuda; do
+python3 scripts/mpl-sources.py
+for build in linux windows-vulkan; do
   python3 scripts/native-notices.py "$build" "target/review/$build"
 done
 ```
@@ -99,14 +100,15 @@ Adjust the ZIP directory for builds under `target/packages`.
 ```bash
 set -e
 python3 scripts/combine-notices.py linux --native target/review/linux > target/review/linux-vulkan.txt
-for backend in cpu vulkan cuda; do
+for backend in vulkan; do
   build="windows-$backend"
   python3 scripts/combine-notices.py "$build" --native "target/review/$build" \
     --zip "target/public/$build/kova-windows-x64-$backend.zip" > "target/review/$build.txt"
 done
 ```
 
-The combiner regenerates the index and Rust texts, checks supplement and
+The combiner includes [model agreements and credits](model-licenses.md)
+and the versioned [MPL source notice](mpl-sources.md). It regenerates the index and Rust texts, checks supplement and
 Windows DLL hashes and verifies the complete native directory against a
 per-variant SHA-256. For builds with llama.cpp it verifies and includes
 the [Unicode notice](llama-unicode.txt). It appends native files in filename order, checks the
@@ -132,5 +134,5 @@ them. The model catalog is in `crates/kova-core/src/models.rs`.
 * [Fish S2 Pro](https://huggingface.co/fishaudio/s2-pro) and
   [s2.cpp](https://github.com/rodrigomatta/s2.cpp) use the Fish Audio Research
   License. Commercial use requires separate permission.
-* Review Qwen, Kokoro, Orpheus, Maya, SNAC, speech recognition and speaker
+* Review Kokoro, Orpheus, SNAC, speech recognition and speaker
   models individually, including conversion and voice data terms.

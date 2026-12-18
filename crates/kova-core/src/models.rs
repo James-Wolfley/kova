@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::config::{FishS2Quant, Qwen3TtsMode, TtsBackendKind, TtsConfig};
+use crate::config::{FishS2Quant, TtsBackendKind, TtsConfig};
 use crate::state::ModelAssetStatus;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -59,11 +59,14 @@ pub struct ModelSpec {
 }
 
 impl ModelSpec {
-    /// The Fish and Qwen entries use fixed Hugging Face revisions with exact
+    pub fn manual_only(&self) -> bool {
+        self.id.starts_with("fish_s2_")
+    }
+
+    /// The Fish entries use fixed Hugging Face revisions with exact
     /// LFS sizes. Other catalog entries can be estimates.
     pub fn pinned_size(&self) -> Option<u64> {
-        (self.id.starts_with("fish_s2_") || self.id.starts_with("qwen3_"))
-            .then_some(self.expected_bytes)
+        self.manual_only().then_some(self.expected_bytes)
     }
 
     pub fn target_path(&self, models_dir: &Path) -> PathBuf {
@@ -254,7 +257,7 @@ pub const MODEL_CATALOG: &[ModelSpec] = &[
     ModelSpec {
         id: "snac",
         label: "SNAC 24 kHz Audio Decoder",
-        description: "Shared neural audio codec used by Orpheus 3B and Maya1 3B.",
+        description: "Neural audio codec used by Orpheus 3B.",
         category: ModelCategory::TtsTier2,
         rel_path: "snac.onnx",
         sentinel_file: "",
@@ -282,81 +285,6 @@ pub const MODEL_CATALOG: &[ModelSpec] = &[
         }],
     },
     // --- TTS Tier 3: High GPU ---
-    ModelSpec {
-        id: "maya1_q8",
-        label: "Maya1 3B (Q8_0 GGUF)",
-        description: "High-precision Vulkan GPU TTS with natural-language voice design & 20+ emotion tags (~3.8 GB VRAM).",
-        category: ModelCategory::TtsTier3,
-        rel_path: "maya1-q8_0.gguf",
-        sentinel_file: "",
-        archive: ModelArchive::SingleFile,
-        expected_bytes: 3_516_496_288,
-        sources: &[ModelSourceFile {
-            filename: "maya1-q8_0.gguf",
-            url: "https://huggingface.co/Mungert/maya1-GGUF/resolve/main/maya1-q8_0.gguf",
-            github_asset_header: false,
-        }],
-    },
-    ModelSpec {
-        id: "qwen3_tokenizer_q8",
-        label: "Qwen3-TTS 12Hz Codec (Q8_0)",
-        description: "Shared 12Hz neural audio codec required by all Qwen3-TTS 1.7B modes.",
-        category: ModelCategory::TtsTier3,
-        rel_path: "qwen3-tts/qwen-tokenizer-12hz-Q8_0.gguf",
-        sentinel_file: "",
-        archive: ModelArchive::SingleFile,
-        expected_bytes: 291_150_624,
-        sources: &[ModelSourceFile {
-            filename: "qwen3-tts/qwen-tokenizer-12hz-Q8_0.gguf",
-            url: "https://huggingface.co/Serveurperso/Qwen3-TTS-GGUF/resolve/b7ee2e8c7459c3bea99da23e3d178125a7d1713c/qwen-tokenizer-12hz-Q8_0.gguf",
-            github_asset_header: false,
-        }],
-    },
-    ModelSpec {
-        id: "qwen3_base_q8",
-        label: "Qwen3-TTS 1.7B Base · Cloning (Q8_0)",
-        description: "Zero-shot 3s voice cloning + #1 streaming TTFA on Vulkan GPU (~2.6 GB VRAM).",
-        category: ModelCategory::TtsTier3,
-        rel_path: "qwen3-tts/qwen-talker-1.7b-base-Q8_0.gguf",
-        sentinel_file: "",
-        archive: ModelArchive::SingleFile,
-        expected_bytes: 2_079_448_256,
-        sources: &[ModelSourceFile {
-            filename: "qwen3-tts/qwen-talker-1.7b-base-Q8_0.gguf",
-            url: "https://huggingface.co/Serveurperso/Qwen3-TTS-GGUF/resolve/b7ee2e8c7459c3bea99da23e3d178125a7d1713c/qwen-talker-1.7b-base-Q8_0.gguf",
-            github_asset_header: false,
-        }],
-    },
-    ModelSpec {
-        id: "qwen3_customvoice_q8",
-        label: "Qwen3-TTS 1.7B CustomVoice (Q8_0)",
-        description: "Built-in speakers (Vivian, Serena, Ryan, Aiden, etc.) with Vulkan streaming.",
-        category: ModelCategory::TtsTier3,
-        rel_path: "qwen3-tts/qwen-talker-1.7b-customvoice-Q8_0.gguf",
-        sentinel_file: "",
-        archive: ModelArchive::SingleFile,
-        expected_bytes: 2_042_834_304,
-        sources: &[ModelSourceFile {
-            filename: "qwen3-tts/qwen-talker-1.7b-customvoice-Q8_0.gguf",
-            url: "https://huggingface.co/Serveurperso/Qwen3-TTS-GGUF/resolve/b7ee2e8c7459c3bea99da23e3d178125a7d1713c/qwen-talker-1.7b-customvoice-Q8_0.gguf",
-            github_asset_header: false,
-        }],
-    },
-    ModelSpec {
-        id: "qwen3_voicedesign_q8",
-        label: "Qwen3-TTS 1.7B VoiceDesign (Q8_0)",
-        description: "Describe any target voice style in plain text with Vulkan streaming.",
-        category: ModelCategory::TtsTier3,
-        rel_path: "qwen3-tts/qwen-talker-1.7b-voicedesign-Q8_0.gguf",
-        sentinel_file: "",
-        archive: ModelArchive::SingleFile,
-        expected_bytes: 2_042_833_824,
-        sources: &[ModelSourceFile {
-            filename: "qwen3-tts/qwen-talker-1.7b-voicedesign-Q8_0.gguf",
-            url: "https://huggingface.co/Serveurperso/Qwen3-TTS-GGUF/resolve/b7ee2e8c7459c3bea99da23e3d178125a7d1713c/qwen-talker-1.7b-voicedesign-Q8_0.gguf",
-            github_asset_header: false,
-        }],
-    },
     ModelSpec {
         id: "fish_s2_tokenizer",
         label: "Fish Audio S2 Pro Tokenizer",
@@ -447,15 +375,6 @@ pub fn required_model_ids_for_tts(tts: &TtsConfig) -> Vec<&'static str> {
     match tts.backend {
         TtsBackendKind::Kokoro => vec!["kokoro"],
         TtsBackendKind::Orpheus => vec!["snac", "orpheus"],
-        TtsBackendKind::Maya1 => vec!["snac", "maya1_q8"],
-        TtsBackendKind::Qwen3Tts => {
-            let talker = match tts.qwen3_mode {
-                Qwen3TtsMode::Base => "qwen3_base_q8",
-                Qwen3TtsMode::CustomVoice => "qwen3_customvoice_q8",
-                Qwen3TtsMode::VoiceDesign => "qwen3_voicedesign_q8",
-            };
-            vec!["qwen3_tokenizer_q8", talker]
-        }
         TtsBackendKind::FishS2 => {
             let gguf = match tts.fish_quant {
                 FishS2Quant::Q4KM => "fish_s2_q4_k_m",

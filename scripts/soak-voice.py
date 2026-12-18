@@ -1,6 +1,6 @@
 """Alternate local models in fresh Kova CLI processes, without playback.
 
-python scripts/soak-voice.py --binary ./kova.exe kokoro orpheus maya1_q8
+python scripts/soak-voice.py --binary ./kova.exe kokoro orpheus
 
 Run on an idle machine. Deltas measure system-wide available RAM lost and
 NVIDIA VRAM gained per device since startup, after each process exits.
@@ -25,7 +25,6 @@ import wave
 OPTIONS = {
     "kokoro": {"voice": "af_heart"},
     "orpheus": {"voice": "tara"},
-    "maya1_q8": {"description": "Warm, clear American female voice."},
 }
 SHORT = "The morning train has just arrived at the station."
 LONG = (

@@ -18,7 +18,7 @@ use tracing::info;
 
 use crate::error::VoiceError;
 use crate::playback::AudioSink;
-use crate::preprocess::{prepare_for_maya1, prepare_for_speech};
+use crate::preprocess::prepare_for_speech;
 use crate::tts::{SpeakRequest, TtsEngine};
 use crate::wake_vad_stt::build_cpu_session;
 
@@ -112,12 +112,6 @@ impl SnacFrame {
             c2: [codes[2], codes[3], codes[5], codes[6]],
         })
     }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SnacFlavor {
-    Orpheus,
-    Maya1,
 }
 
 #[test]
@@ -322,7 +316,7 @@ fn benchmark_snac_projection() {
     );
 }
 
-/// Orpheus 3B / Maya1 3B (`llama-cpp-2`) + SNAC ONNX streaming TTS engine.
+/// Orpheus 3B (`llama-cpp-2`) + SNAC ONNX streaming TTS engine.
 ///
 /// Architecture:
 /// 1. GPU thread generates audio tokens (7 tokens = 1 SNAC frame = 85.3 ms @ 24 kHz).
@@ -335,7 +329,6 @@ pub struct OrpheusTts {
     stops: Vec<i32>,
     snac: Arc<Mutex<Session>>,
     model_path: PathBuf,
-    flavor: SnacFlavor,
 }
 
 // llama.cpp returns a generic null result for allocation failures. Keep the
@@ -379,18 +372,6 @@ fn retry_only_native_load_failures() {
 
 impl OrpheusTts {
     pub fn load(gguf_path: &Path, snac_path: &Path) -> Result<Self, VoiceError> {
-        Self::load_with_flavor(gguf_path, snac_path, SnacFlavor::Orpheus)
-    }
-
-    pub fn load_maya1(gguf_path: &Path, snac_path: &Path) -> Result<Self, VoiceError> {
-        Self::load_with_flavor(gguf_path, snac_path, SnacFlavor::Maya1)
-    }
-
-    pub fn load_with_flavor(
-        gguf_path: &Path,
-        snac_path: &Path,
-        flavor: SnacFlavor,
-    ) -> Result<Self, VoiceError> {
         if !gguf_path.is_file() {
             return Err(VoiceError::MissingModel(gguf_path.display().to_string()));
         }
@@ -398,29 +379,24 @@ impl OrpheusTts {
             return Err(VoiceError::MissingModel(snac_path.display().to_string()));
         }
         let backend = llama_backend()?;
-        let label = match flavor {
-            SnacFlavor::Orpheus => "Orpheus 3B",
-            SnacFlavor::Maya1 => "Maya1 3B",
-        };
         let model = load_with_fallback(|layers| {
             let params = LlamaModelParams::default().with_n_gpu_layers(layers);
             LlamaModel::load_from_file(backend, gguf_path, &params)
         })
-        .map_err(|e| VoiceError::Tts(format!("failed to load {label} GGUF: {e}")))?;
+        .map_err(|e| VoiceError::Tts(format!("failed to load Orpheus 3B GGUF: {e}")))?;
         let vocab = model.vocab();
         let mut stops = vec![TOKEN_END_OF_SPEECH, TOKEN_EOT];
         stops.extend((0..vocab.n_tokens()).filter(|&id| vocab.is_eog(LlamaToken(id))));
         stops.sort_unstable();
         stops.dedup();
         let snac = build_cpu_session(snac_path, 4)?;
-        info!(path = %gguf_path.display(), flavor = ?flavor, "{label} + SNAC loaded");
+        info!(path = %gguf_path.display(), "Orpheus 3B + SNAC loaded");
         Ok(Self {
             model: Arc::new(model),
             context_init: Mutex::new(()),
             stops,
             snac: Arc::new(Mutex::new(snac)),
             model_path: gguf_path.to_path_buf(),
-            flavor,
         })
     }
 
@@ -445,10 +421,7 @@ fn log_inference_devices() {
 
 impl TtsEngine for OrpheusTts {
     fn name(&self) -> &'static str {
-        match self.flavor {
-            SnacFlavor::Orpheus => "orpheus-3b-snac",
-            SnacFlavor::Maya1 => "maya1-3b-snac",
-        }
+        "orpheus-3b-snac"
     }
 
     fn synthesize_stream(
@@ -457,10 +430,7 @@ impl TtsEngine for OrpheusTts {
         sink: &dyn AudioSink,
         cancel: &Arc<AtomicBool>,
     ) -> Result<(), VoiceError> {
-        let cleaned = match self.flavor {
-            SnacFlavor::Orpheus => prepare_for_speech(&req.text, req.expressive),
-            SnacFlavor::Maya1 => prepare_for_maya1(&req.text, req.expressive),
-        };
+        let cleaned = prepare_for_speech(&req.text, req.expressive);
         if cleaned.is_empty() {
             return Ok(());
         }
@@ -474,25 +444,12 @@ impl TtsEngine for OrpheusTts {
         // Build prompt token sequence:
         // [START_OF_HUMAN, BOS, <text tokens>, EOT, END_OF_HUMAN, START_OF_AI, START_OF_SPEECH]
         let vocab = self.model.vocab();
-        let prompt_str = match self.flavor {
-            SnacFlavor::Orpheus => {
-                let voice = if req.voice.trim().is_empty() {
-                    "tara"
-                } else {
-                    req.voice.trim()
-                };
-                format!("{voice}: {cleaned}")
-            }
-            SnacFlavor::Maya1 => {
-                let desc = req
-                    .voice_description
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or("Warm, natural, clear American female voice in her late 20s with relaxed conversational pacing");
-                format!("<description=\"{desc}\"> {cleaned}")
-            }
+        let voice = if req.voice.trim().is_empty() {
+            "tara"
+        } else {
+            req.voice.trim()
         };
+        let prompt_str = format!("{voice}: {cleaned}");
         let mut text_tokens = Vec::new();
         vocab.tokenize_into(prompt_str.as_bytes(), &mut text_tokens, false, false);
 
@@ -618,7 +575,7 @@ impl TtsEngine for OrpheusTts {
             let elapsed = started.elapsed().as_secs_f32().max(0.001);
             let audio_secs = total_samples as f32 / 24_000.0;
             info!(
-                model = ?self.flavor,
+                model = self.name(),
                 tokens_per_second = (generated_frames * TOKENS_PER_FRAME) as f32 / elapsed,
                 frames = generated_frames,
                 audio_secs,

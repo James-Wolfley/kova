@@ -1,5 +1,6 @@
-use std::collections::HashSet;
-use std::net::{TcpListener, TcpStream};
+#[cfg(any(test, not(target_os = "linux")))]
+use std::net::TcpListener;
+use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{
@@ -8,8 +9,7 @@ use std::sync::{
 };
 use std::time::{Duration, Instant};
 
-use base64::Engine;
-use kova_core::{FishPlaybackMode, KovaPaths, NativeEngineStatus, Qwen3TtsMode};
+use kova_core::{FishPlaybackMode, KovaPaths, NativeEngineStatus};
 use reqwest::{Client, multipart};
 use serde_json::json;
 use tracing::{debug, info, warn};
@@ -17,14 +17,14 @@ use tracing::{debug, info, warn};
 use crate::cue::PLAYBACK_SAMPLE_RATE;
 use crate::error::VoiceError;
 use crate::playback::AudioSink;
-use crate::preprocess::{prepare_for_fish_s2, prepare_for_maya1, prepare_for_speech};
+use crate::preprocess::{prepare_for_fish_s2, prepare_for_speech};
 use crate::tts::{
     SpeakRequest, StreamingAudioDecoder, StreamingOutputNormalizer, TtsEngine,
     ensure_normalized_wav, normalize_speech_output, parse_wav_bytes, resample_linear,
 };
 
-// The CLI and daemon can run different checkpoints at the same time.
-// Neither upstream accepts a pre-bound socket, so release it before spawn.
+// Fish requires a port number before spawning the server.
+#[cfg(not(target_os = "linux"))]
 fn sidecar_port() -> Result<u16, VoiceError> {
     TcpListener::bind(("127.0.0.1", 0))
         .and_then(|listener| listener.local_addr())
@@ -83,12 +83,9 @@ pub fn find_native_engine(paths: &KovaPaths, name: &str) -> Option<PathBuf> {
 
 pub fn inspect_native_engines(paths: &KovaPaths) -> NativeEngineStatus {
     let s2_path = find_native_engine(paths, "s2");
-    let qwen_tts_path = find_native_engine(paths, "qwen-tts-server");
     NativeEngineStatus {
         s2_installed: s2_path.is_some(),
         s2_path,
-        qwen_tts_installed: qwen_tts_path.is_some(),
-        qwen_tts_path,
     }
 }
 
@@ -104,9 +101,7 @@ impl ManagedSidecar {
         bin: &Path,
         args: &[String],
         cwd: Option<&Path>,
-        extra_env: &[(&str, &str)],
         port: u16,
-        health_path: Option<&str>,
     ) -> Result<Self, VoiceError> {
         let mut cmd = Command::new(bin);
         #[cfg(windows)]
@@ -133,9 +128,6 @@ impl ManagedSidecar {
             }
             cmd.env("LD_LIBRARY_PATH", ld);
         }
-        for (k, v) in extra_env {
-            cmd.env(k, v);
-        }
 
         let child = cmd
             .spawn()
@@ -148,17 +140,6 @@ impl ManagedSidecar {
 
         // Wait up to 90s for GPU weight load & loopback listener readiness.
         let deadline = Instant::now() + Duration::from_secs(90);
-        let probe_client = health_path
-            .map(|_| {
-                reqwest::blocking::Client::builder()
-                    .no_proxy()
-                    .redirect(reqwest::redirect::Policy::none())
-                    .timeout(Duration::from_secs(2))
-                    .build()
-                    .map_err(|e| VoiceError::Tts(e.to_string()))
-            })
-            .transpose()?;
-
         while Instant::now() < deadline {
             if let Some(ch) = sidecar.child.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
                 if let Ok(Some(status)) = ch.try_wait() {
@@ -167,22 +148,11 @@ impl ManagedSidecar {
                     )));
                 }
             }
-            let ready = if let (Some(hp), Some(probe_client)) = (health_path, &probe_client) {
-                let url = format!("http://127.0.0.1:{port}{hp}");
-                probe_client
-                    .get(&url)
-                    .send()
-                    .map(|r| r.status().is_success())
-                    .unwrap_or(false)
-            } else {
-                TcpStream::connect(("127.0.0.1", port)).is_ok()
-            };
-            if ready {
+            if TcpStream::connect(("127.0.0.1", port)).is_ok() {
                 info!(engine = name, port, "Managed native Vulkan TTS engine ready");
                 return Ok(sidecar);
             }
-            // TCP-only readiness needs no HTTP worker and can be checked cheaply.
-            std::thread::sleep(Duration::from_millis(if health_path.is_some() { 200 } else { 25 }));
+            std::thread::sleep(Duration::from_millis(25));
         }
 
         Err(VoiceError::Tts(format!(
@@ -325,205 +295,7 @@ mod helper_tests {
 }
 
 // ---------------------------------------------------------------------------
-// Tier 3B: Qwen3-TTS 1.7B Q8_0 (ServeurpersoCom/qwentts.cpp Vulkan sidecar)
-// ---------------------------------------------------------------------------
-
-pub struct Qwen3SidecarTts {
-    _sidecar: ManagedSidecar,
-    base_url: String,
-    mode: Qwen3TtsMode,
-    client: Client,
-    registered_voices: Mutex<HashSet<String>>,
-}
-
-impl Qwen3SidecarTts {
-    pub fn load(
-        paths: &KovaPaths,
-        talker_gguf: &Path,
-        codec_gguf: &Path,
-        mode: Qwen3TtsMode,
-    ) -> Result<Self, VoiceError> {
-        if !talker_gguf.is_file() {
-            return Err(VoiceError::MissingModel(talker_gguf.display().to_string()));
-        }
-        if !codec_gguf.is_file() {
-            return Err(VoiceError::MissingModel(codec_gguf.display().to_string()));
-        }
-        let bin = find_native_engine(paths, "qwen-tts-server").ok_or_else(|| {
-            VoiceError::Tts(
-                if cfg!(windows) {
-                    "Missing qwen-tts-server.exe. See windows.md and run python install-tts-engines.py qwen."
-                } else {
-                    "Qwen3-TTS native engine (`qwen-tts-server`) not installed. Run ./scripts/build-tts-engines.sh qwen."
-                }.into(),
-            )
-        })?;
-
-        let port = sidecar_port()?;
-        let args = vec![
-            "--model".into(),
-            talker_gguf.to_string_lossy().into_owned(),
-            "--codec".into(),
-            codec_gguf.to_string_lossy().into_owned(),
-            "--host".into(),
-            "127.0.0.1".into(),
-            "--port".into(),
-            port.to_string(),
-        ];
-        let sidecar = ManagedSidecar::spawn(
-            "qwen-tts-server",
-            &bin,
-            &args,
-            None,
-            &[],
-            port,
-            Some("/health"),
-        )?;
-        let client = local_client(120)?;
-
-        Ok(Self {
-            _sidecar: sidecar,
-            base_url: format!("http://127.0.0.1:{port}"),
-            mode,
-            client,
-            registered_voices: Mutex::new(HashSet::new()),
-        })
-    }
-
-    async fn ensure_cloned_voice_registered(
-        &self,
-        voice_id: &str,
-        wav_path: &Path,
-        ref_text: &str,
-    ) -> Result<(), VoiceError> {
-        {
-            let guard = self.registered_voices.lock().unwrap_or_else(|e| e.into_inner());
-            if guard.contains(voice_id) {
-                return Ok(());
-            }
-        }
-        let wav_bytes = std::fs::read(wav_path).map_err(|e| {
-            VoiceError::Tts(format!(
-                "failed to read cloned voice WAV {}: {e}",
-                wav_path.display()
-            ))
-        })?;
-        let wav_b64 = base64::engine::general_purpose::STANDARD.encode(&wav_bytes);
-        let body = json!({
-            "name": voice_id,
-            "ref_text": ref_text,
-            "wav_b64": wav_b64,
-        });
-        let resp = self
-            .client
-            .post(format!("{}/v1/audio/voices", self.base_url))
-            .json(&body)
-            .send()
-            .await
-            .map_err(|e| VoiceError::Tts(format!("Qwen3-TTS voice register failed: {e}")))?;
-        if !resp.status().is_success() {
-            let status = resp.status();
-            let detail = resp.text().await.unwrap_or_default();
-            return Err(VoiceError::Tts(format!(
-                "Qwen3-TTS voice register HTTP {status}: {detail}"
-            )));
-        }
-        self.registered_voices
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(voice_id.to_string());
-        info!(voice = %voice_id, "Registered zero-shot cloned voice on Qwen3-TTS");
-        Ok(())
-    }
-}
-
-impl TtsEngine for Qwen3SidecarTts {
-    fn name(&self) -> &'static str {
-        "qwen3-tts-1.7b-vulkan"
-    }
-
-    fn synthesize_stream(
-        &self,
-        req: &SpeakRequest,
-        sink: &dyn AudioSink,
-        cancel: &Arc<AtomicBool>,
-    ) -> Result<(), VoiceError> {
-        run_cancellable(cancel, self.stream_speech(req, sink, cancel))
-    }
-}
-
-impl Qwen3SidecarTts {
-    async fn stream_speech(
-        &self,
-        req: &SpeakRequest,
-        sink: &dyn AudioSink,
-        cancel: &Arc<AtomicBool>,
-    ) -> Result<(), VoiceError> {
-        let cleaned = prepare_for_speech(&req.text, false);
-        if cleaned.is_empty() {
-            return Ok(());
-        }
-        // Only CustomVoice accepts a built-in speaker. VoiceDesign rejects
-        // speaker IDs, and Base requires registration before using a name.
-        let mut voice_name = String::new();
-        if self.mode == Qwen3TtsMode::CustomVoice {
-            voice_name = req.voice.trim().to_string();
-        }
-        if self.mode == Qwen3TtsMode::Base {
-            if let (Some(ref_id), Some(wav_path)) =
-                (req.reference_id.as_deref(), req.reference_wav.as_deref())
-            {
-                let ref_text = req.reference_text.as_deref().unwrap_or("");
-                self.ensure_cloned_voice_registered(ref_id, wav_path, ref_text)
-                    .await?;
-                voice_name = ref_id.to_string();
-            }
-        }
-
-        let mut body = json!({
-            "input": cleaned,
-            "language": req.language.as_deref().unwrap_or("English"),
-            "response_format": "pcm",
-        });
-        if !voice_name.is_empty() {
-            body["voice"] = json!(voice_name);
-        }
-        if self.mode == Qwen3TtsMode::VoiceDesign {
-            if let Some(ref desc) = req.voice_description {
-                if !desc.trim().is_empty() {
-                    body["instructions"] = json!(desc.trim());
-                }
-            }
-        }
-
-        let started = Instant::now();
-        let resp = self
-            .client
-            .post(format!("{}/v1/audio/speech", self.base_url))
-            .json(&body)
-            .send()
-            .await
-            .map_err(|e| VoiceError::Tts(format!("Qwen3-TTS request failed: {e}")))?;
-        if !resp.status().is_success() {
-            let status = resp.status();
-            let detail = resp.text().await.unwrap_or_default();
-            return Err(VoiceError::Tts(format!(
-                "Qwen3-TTS HTTP {status}: {detail}"
-            )));
-        }
-
-        stream_http_audio(resp, PLAYBACK_SAMPLE_RATE, false, sink, cancel).await?;
-        debug!(
-            elapsed_ms = started.elapsed().as_millis(),
-            mode = ?self.mode,
-            "Qwen3-TTS utterance finished"
-        );
-        Ok(())
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Tier 3C: Fish Audio S2 Pro 4.6B Dual-AR (rodrigomatta/s2.cpp Vulkan sidecar)
+// Fish Audio S2 Pro 4.6B Dual-AR (rodrigomatta/s2.cpp Vulkan sidecar)
 // ---------------------------------------------------------------------------
 
 pub struct FishS2SidecarTts {
@@ -562,7 +334,7 @@ impl FishS2SidecarTts {
                 if cfg!(windows) {
                     "Missing s2.exe. See windows.md for licensing and installation."
                 } else {
-                    "Fish S2 Pro native engine (`s2`) not installed. Run ./scripts/build-tts-engines.sh s2."
+                    "Fish S2 Pro native engine (`s2`) not installed. Run ./scripts/build-tts-engines.sh s2 for license and build instructions."
                 }.into(),
             )
         })?;
@@ -597,9 +369,7 @@ impl FishS2SidecarTts {
             &bin,
             &args,
             tokenizer_path.parent(),
-            &[],
             port,
-            None,
         )?);
         let client = local_client(180)?;
 
@@ -894,8 +664,6 @@ impl RemoteOpenAiTts {
         let m = self.model.to_ascii_lowercase();
         if m.contains("s2") || m.contains("fish") {
             prepare_for_fish_s2(text, expressive)
-        } else if m.contains("maya") {
-            prepare_for_maya1(text, expressive)
         } else if m.contains("orpheus") {
             prepare_for_speech(text, expressive)
         } else {

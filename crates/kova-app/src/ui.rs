@@ -7,8 +7,8 @@ use base64::Engine;
 use kova_core::{
     ActiveTarget, AmbientDecisionKind, ApprovalAction, CLONE_VOICE_PRESETS, ChatEntry, ChatWidth,
     ControlRequest, ControlResponse, DownloadState, FishPlaybackMode, FishS2Quant,
-    GatekeeperBackend, InventoryModel, KOKORO_VOICES, KovaPaths, ListeningMode, MAYA1_PRESETS,
-    ModelRef, ORPHEUS_VOICES, OutputMode, OverlayCorner, QWEN3_SPEAKERS, Qwen3TtsMode,
+    GatekeeperBackend, InventoryModel, KOKORO_VOICES, KovaPaths, ListeningMode,
+    ModelRef, ORPHEUS_VOICES, OutputMode, OverlayCorner,
     RuntimeSnapshot, SessionReusePolicy, TranscriptMode, TtsBackendKind, TurnRole, VocabEntry,
     VoicePersona, VoicePhase, WakeWordEngine, WorkerStatus, missing_model_ids_for_tts,
 };
@@ -75,8 +75,6 @@ pub struct UiState {
     pub gate_model_custom: TextEdit,
     pub dataset_dir: TextEdit,
     pub models_dir_input: TextEdit,
-    pub maya1_desc_input: TextEdit,
-    pub qwen3_instruct_input: TextEdit,
     pub remote_tts_url: TextEdit,
     pub remote_tts_api_key: TextEdit,
     pub remote_tts_model: TextEdit,
@@ -127,9 +125,6 @@ pub struct UiState {
     pub tts_backend_dd: SelectState,
     pub voice_dd: SelectState,
     pub kokoro_voice_dd: SelectState,
-    pub maya1_preset_dd: SelectState,
-    pub qwen3_mode_dd: SelectState,
-    pub qwen3_speaker_dd: SelectState,
     pub fish_quant_dd: SelectState,
     pub cloned_voice_dd: SelectState,
     pub remote_tts_fmt_dd: SelectState,
@@ -169,8 +164,6 @@ impl Default for UiState {
             .to_string_lossy()
             .into_owned();
         let models_dir = snap.config.tts.models_dir.to_string_lossy().into_owned();
-        let maya1_desc = snap.config.tts.maya1_voice_description.clone();
-        let qwen3_inst = snap.config.tts.qwen3_instruct.clone();
         let remote_url = snap.config.tts.remote_base_url.clone();
         let remote_model = snap.config.tts.remote_model.clone();
         let remote_voice = snap.config.tts.remote_voice.clone();
@@ -207,8 +200,6 @@ impl Default for UiState {
             gate_model_custom: TextEdit::new(gate_model),
             dataset_dir: TextEdit::new(dataset_dir),
             models_dir_input: TextEdit::new(models_dir),
-            maya1_desc_input: TextEdit::new(maya1_desc),
-            qwen3_instruct_input: TextEdit::new(qwen3_inst),
             remote_tts_url: TextEdit::new(remote_url),
             remote_tts_api_key: TextEdit::new(""),
             remote_tts_model: TextEdit::new(remote_model),
@@ -255,9 +246,6 @@ impl Default for UiState {
             tts_backend_dd: SelectState::default(),
             voice_dd: SelectState::default(),
             kokoro_voice_dd: SelectState::default(),
-            maya1_preset_dd: SelectState::default(),
-            qwen3_mode_dd: SelectState::default(),
-            qwen3_speaker_dd: SelectState::default(),
             fish_quant_dd: SelectState::default(),
             cloned_voice_dd: SelectState::default(),
             remote_tts_fmt_dd: SelectState::default(),
@@ -343,8 +331,6 @@ impl UiState {
         }
         if !self.tts_inputs_synced {
             self.models_dir_input = TextEdit::new(snap.config.tts.models_dir.to_string_lossy());
-            self.maya1_desc_input = TextEdit::new(&snap.config.tts.maya1_voice_description);
-            self.qwen3_instruct_input = TextEdit::new(&snap.config.tts.qwen3_instruct);
             self.remote_tts_url = TextEdit::new(&snap.config.tts.remote_base_url);
             self.remote_tts_model = TextEdit::new(&snap.config.tts.remote_model);
             self.remote_tts_voice = TextEdit::new(&snap.config.tts.remote_voice);
@@ -1145,6 +1131,10 @@ fn submit_chat_composer(s: &mut UiState, tx: &mut Tx) {
         attach_files,
     });
 }
+
+const MODEL_LICENSES: &str = "https://github.com/James-Wolfley/kova/blob/main/docs/model-licenses.md";
+const FISH_FILES: &str = "https://huggingface.co/rodrigomt/s2-pro-gguf/tree/a7320690b5585b03b20ed6484b55926f3015f48d";
+const FISH_LICENSE: &str = "https://huggingface.co/rodrigomt/s2-pro-gguf/blob/a7320690b5585b03b20ed6484b55926f3015f48d/LICENSE.md";
 
 fn open_external_url(url: &str) {
     let trimmed = url.trim();
@@ -3047,8 +3037,44 @@ fn voice_page(state: &UiState, k: &Kit, overlays: &mut Vec<El>, mut page: El) ->
 
     // Inline 1-click download prompt if the selected TTS tier is missing weights.
     let missing_tts = missing_model_ids_for_tts(&cfg.tts, &cfg.tts.models_dir);
-    if !missing_tts.is_empty() {
+    if cfg.tts.backend == TtsBackendKind::FishS2 {
+        let files = kova_core::required_model_ids_for_tts(&cfg.tts)
+            .into_iter()
+            .filter_map(kova_core::find_model_spec)
+            .filter_map(|s| s.rel_path.strip_prefix("fish-s2/"))
+            .collect::<Vec<_>>()
+            .join(" and ");
+        tts_rows.push(setting_row(
+            "Built with Fish Audio",
+            "Review the Research License first. Commercial use requires a separate written agreement.",
+            Button::new("License")
+                .on_press(|_: &mut UiState| open_external_url(FISH_LICENSE))
+                .build(k),
+            k,
+        ));
+        tts_rows.push(setting_row(
+            if missing_tts.is_empty() { "Files detected" } else { "Manual setup" },
+            &format!(
+                "Save {files} in {}. Restart Kova after copying.",
+                cfg.tts.models_dir.join("fish-s2").display()
+            ),
+            Button::new("View files")
+                .on_press(|_: &mut UiState| open_external_url(FISH_FILES))
+                .build(k),
+            k,
+        ));
+    } else if !missing_tts.is_empty() {
         let backend_now = cfg.tts.backend;
+        if backend_now == TtsBackendKind::Orpheus {
+            tts_rows.push(setting_row(
+                "Built with Llama",
+                "Review the Llama 3.2 terms before downloading Orpheus.",
+                Button::new("Model licenses")
+                    .on_press(|_: &mut UiState| open_external_url(MODEL_LICENSES))
+                    .build(k),
+                k,
+            ));
+        }
         let downloading_any = missing_tts.iter().any(|mid| {
             snap.model_downloads.iter().any(|d| {
                 d.model_id == *mid
@@ -3160,170 +3186,6 @@ fn voice_page(state: &UiState, k: &Kit, overlays: &mut Vec<El>, mut page: El) ->
                 })
                 .build(k, overlays);
             tts_rows.push(setting_row("Orpheus voice", "", voice_select, k));
-        }
-        TtsBackendKind::Maya1 => {
-            let preset_opts: Vec<SelectOption> = MAYA1_PRESETS
-                .iter()
-                .map(|(label, desc)| SelectOption::new(*desc, *label))
-                .collect();
-            let preset_sel = Select::options("maya1-preset", preset_opts)
-                .label("Maya1 preset")
-                .appearance(SelectAppearance::Inline)
-                .width(340.0)
-                .current(Some(cfg.tts.maya1_voice_description.as_str()))
-                .open_state(&state.maya1_preset_dd, |s: &mut UiState| {
-                    &mut s.maya1_preset_dd
-                })
-                .on_choose(|s: &mut UiState, desc, _| {
-                    s.maya1_desc_input = TextEdit::new(desc);
-                    let mut next = s.snapshot.config.clone();
-                    next.tts.maya1_voice_description = desc.to_owned();
-                    s.send(ControlRequest::UpdateConfig { config: next });
-                })
-                .build(k, overlays);
-            tts_rows.push(setting_row(
-                "Voice preset",
-                "Quick natural-language voice descriptions for Maya1 3B Q8.",
-                preset_sel,
-                k,
-            ));
-            let cfg_maya = cfg.clone();
-            tts_rows.push(setting_row(
-                "Custom voice description",
-                "Describe age, gender, accent, pacing, and tone in plain English.",
-                row()
-                    .gap(6.0)
-                    .center_y()
-                    .child(
-                        TextInput::new(&state.maya1_desc_input)
-                            .placeholder("Warm American female voice…")
-                            .on_edit(|s: &mut UiState| &mut s.maya1_desc_input)
-                            .build(k)
-                            .w(280.0),
-                    )
-                    .child(
-                        Button::new("Save")
-                            .variant(ButtonVariant::Neutral)
-                            .on_press(move |s: &mut UiState| {
-                                let d = s.maya1_desc_input.text.trim().to_string();
-                                if !d.is_empty() {
-                                    let mut next = cfg_maya.clone();
-                                    next.tts.maya1_voice_description = d;
-                                    s.send(ControlRequest::UpdateConfig { config: next });
-                                }
-                            })
-                            .build(k),
-                    ),
-                k,
-            ));
-        }
-        TtsBackendKind::Qwen3Tts => {
-            let mode_opts: Vec<SelectOption> = Qwen3TtsMode::ALL
-                .iter()
-                .map(|m| SelectOption::new(m.as_str(), m.label()))
-                .collect();
-            let mode_sel = Select::options("qwen3-mode", mode_opts)
-                .label("Qwen3-TTS mode")
-                .appearance(SelectAppearance::Inline)
-                .width(340.0)
-                .current(Some(cfg.tts.qwen3_mode.as_str()))
-                .open_state(&state.qwen3_mode_dd, |s: &mut UiState| &mut s.qwen3_mode_dd)
-                .on_choose(|s: &mut UiState, id, _| {
-                    if let Some(m) = Qwen3TtsMode::parse(id) {
-                        let mut next = s.snapshot.config.clone();
-                        next.tts.qwen3_mode = m;
-                        s.send(ControlRequest::UpdateConfig { config: next });
-                    }
-                })
-                .build(k, overlays);
-            tts_rows.push(setting_row(
-                "Qwen3-TTS 1.7B Q8 Mode",
-                "Base = zero-shot voice cloning, CustomVoice = built-in speakers, VoiceDesign = text description.",
-                mode_sel,
-                k,
-            ));
-            match cfg.tts.qwen3_mode {
-                Qwen3TtsMode::Base => {
-                    tts_rows.push(cloned_voice_selector_row(state, cfg, snap, k, overlays));
-                }
-                Qwen3TtsMode::CustomVoice => {
-                    let spk_opts: Vec<SelectOption> = QWEN3_SPEAKERS
-                        .iter()
-                        .map(|&v| SelectOption::new(v, capitalize(v)))
-                        .collect();
-                    let spk_sel = Select::options("qwen3-speaker", spk_opts)
-                        .label("Qwen3 speaker")
-                        .appearance(SelectAppearance::Inline)
-                        .width(340.0)
-                        .current(Some(cfg.tts.qwen3_speaker.as_str()))
-                        .open_state(&state.qwen3_speaker_dd, |s: &mut UiState| {
-                            &mut s.qwen3_speaker_dd
-                        })
-                        .on_choose(|s: &mut UiState, id, _| {
-                            let mut next = s.snapshot.config.clone();
-                            next.tts.qwen3_speaker = id.to_owned();
-                            s.send(ControlRequest::UpdateConfig { config: next });
-                        })
-                        .build(k, overlays);
-                    tts_rows.push(setting_row(
-                        "Built-in speaker",
-                        "Speaker identity for Qwen3-TTS CustomVoice.",
-                        spk_sel,
-                        k,
-                    ));
-                }
-                Qwen3TtsMode::VoiceDesign => {
-                    let cfg_qi = cfg.clone();
-                    tts_rows.push(setting_row(
-                        "Voice design instructions",
-                        "Describe the desired voice attributes in natural language.",
-                        row()
-                            .gap(6.0)
-                            .center_y()
-                            .child(
-                                TextInput::new(&state.qwen3_instruct_input)
-                                    .placeholder("Warm, clear female voice…")
-                                    .on_edit(|s: &mut UiState| &mut s.qwen3_instruct_input)
-                                    .build(k)
-                                    .w(280.0),
-                            )
-                            .child(
-                                Button::new("Save")
-                                    .variant(ButtonVariant::Neutral)
-                                    .on_press(move |s: &mut UiState| {
-                                        let inst = s.qwen3_instruct_input.text.trim().to_string();
-                                        let mut next = cfg_qi.clone();
-                                        next.tts.qwen3_instruct = inst;
-                                        s.send(ControlRequest::UpdateConfig { config: next });
-                                    })
-                                    .build(k),
-                            ),
-                        k,
-                    ));
-                }
-            }
-            tts_rows.push(setting_row(
-                "Vulkan executable",
-                if snap.native_engines.qwen_tts_installed {
-                    "Kova found the qwen-tts-server executable."
-                } else if cfg!(windows) {
-                    "See windows.md and run python install-tts-engines.py qwen."
-                } else {
-                    "Run ./scripts/build-tts-engines.sh qwen to compile the native Vulkan binary."
-                },
-                Badge::new(if snap.native_engines.qwen_tts_installed {
-                    "Ready"
-                } else {
-                    "Not Built"
-                })
-                .variant(if snap.native_engines.qwen_tts_installed {
-                    BadgeVariant::Success
-                } else {
-                    BadgeVariant::Warning
-                })
-                .build(k),
-                k,
-            ));
         }
         TtsBackendKind::FishS2 => {
             let quant_opts: Vec<SelectOption> = FishS2Quant::ALL
@@ -3483,7 +3345,7 @@ fn voice_page(state: &UiState, k: &Kit, overlays: &mut Vec<El>, mut page: El) ->
                 } else if cfg!(windows) {
                     "See windows.md for the Fish Audio Research License and s2.exe setup."
                 } else {
-                    "Run ./scripts/build-tts-engines.sh s2 to compile the native Vulkan binary."
+                    "Run ./scripts/build-tts-engines.sh s2 for Fish Audio Research License and build instructions."
                 },
                 Badge::new(if snap.native_engines.s2_installed {
                     "Installed"
@@ -3503,7 +3365,7 @@ fn voice_page(state: &UiState, k: &Kit, overlays: &mut Vec<El>, mut page: El) ->
             let cfg_rem = cfg.clone();
             tts_rows.push(setting_row(
                 "Remote Server URL",
-                "Base URL of any OpenAI-compatible /v1/audio/speech TTS server (Kokoro-FastAPI, Fish, Qwen3-TTS, vLLM-Omni, OpenAI).",
+                "Base URL of any OpenAI-compatible /v1/audio/speech TTS server (Kokoro-FastAPI, Fish, vLLM-Omni, OpenAI).",
                 row()
                     .gap(6.0)
                     .center_y()
@@ -3693,7 +3555,7 @@ fn voice_page(state: &UiState, k: &Kit, overlays: &mut Vec<El>, mut page: El) ->
         }
     }
 
-    // Expressive Tags (shared across Fish S2 Pro, Maya1, Orpheus) & Personality Persona
+    // Expressive speech and persona
     if cfg.tts.backend.supports_expressive_tags() {
         let expr = cfg.tts.expressive;
         let expr_desc = "Let Kova add sounds like laughter or sighs to spoken replies.";
@@ -3784,14 +3646,15 @@ fn voice_page(state: &UiState, k: &Kit, overlays: &mut Vec<El>, mut page: El) ->
                     let t = voice_preview::text(&s.snapshot, &s.test_speech.text);
                     s.send(ControlRequest::SpeakTest { text: t });
                 })
-                .build(k),
+                .build(k)
+                .key("test-voice"),
         );
 
     page = page
         .child(section_card("Voice", tts_rows, k))
         .child(section_card("Voice preview", vec![test_row], k));
 
-    // Voice Cloning Profiles Card (used by Fish Audio S2 Pro & Qwen3-TTS Base)
+    // Saved voices for Fish S2 Pro
     let mut clone_rows = vec![
         row()
             .w_full()
@@ -3865,7 +3728,7 @@ fn voice_page(state: &UiState, k: &Kit, overlays: &mut Vec<El>, mut page: El) ->
 
     if snap.cloned_voices.is_empty() {
         clone_rows.push(
-            text("No cloned voices saved yet. Record a 3–8s sample or import a clean .wav file for zero-shot cloning in Fish S2 Pro & Qwen3-TTS.")
+            text("No cloned voices saved yet. Record a 3–8s sample or import a clean .wav file for zero-shot cloning in Fish S2 Pro.")
                 .font(k.ty.caption())
                 .color(k.c.text_faint)
                 .wrap(),
@@ -4014,8 +3877,17 @@ fn cloned_voice_selector_row(
     overlays: &mut Vec<El>,
 ) -> El {
     let mut opts = Vec::new();
+    let cur = cfg.tts.cloned_voice_id.as_deref().map(str::trim)
+        .filter(|id| !id.is_empty()).unwrap_or("random");
+    let presets = kova_core::KovaPaths::resolve().voices_dir().join("presets");
     for preset in CLONE_VOICE_PRESETS {
-        opts.push(SelectOption::new(preset.id, preset.label));
+        if presets.join(format!("{}.wav", preset.slug)).is_file()
+            && presets.join(format!("{}.json", preset.slug)).is_file()
+        {
+            opts.push(SelectOption::new(preset.id, preset.label));
+        } else if cur == preset.id {
+            opts.push(SelectOption::new(preset.id, "Missing reference · choose a voice"));
+        }
     }
     for p in &snap.cloned_voices {
         opts.push(SelectOption::new(
@@ -4025,7 +3897,6 @@ fn cloned_voice_selector_row(
     }
     opts.push(SelectOption::new("random", "Random Voice (Unconditioned)"));
 
-    let cur = cfg.tts.cloned_voice_id.as_deref().unwrap_or("preset:elena");
     let sel = Select::options("cloned-voice-select", opts)
         .label("Voice / reference")
         .appearance(SelectAppearance::Inline)
@@ -4042,8 +3913,8 @@ fn cloned_voice_selector_row(
         .build(k, overlays);
 
     setting_row(
-        "Voice (Built-In Presets or Cloned)",
-        "Pick a consistent Female/Male preset voice (auto-downloaded & cached once) or any of your recorded/imported cloned voices.",
+        "Fish voice",
+        "Choose Random Voice or a local recording you have permission to use.",
         sel,
         k,
     )
@@ -6281,10 +6152,10 @@ fn preview_state(page: NavPage) -> UiState {
     }];
     s.snapshot.config.ambient.mode = ListeningMode::AmbientLive;
     s.snapshot.config.ambient.openai_base_url = "http://localhost:8000/v1".into();
-    s.snapshot.config.ambient.openai_model = "qwen4-35b-a3b".into();
+    s.snapshot.config.ambient.openai_model = "local-35b".into();
     s.gate_base_url = TextEdit::new(&s.snapshot.config.ambient.openai_base_url);
     s.gate_model_custom = TextEdit::new(&s.snapshot.config.ambient.openai_model);
-    s.snapshot.gatekeeper_models = vec!["qwen4-35b-a3b".into(), "qwen3-8b".into()];
+    s.snapshot.gatekeeper_models = vec!["local-35b".into(), "local-8b".into()];
     s.snapshot.speaker_enrolled = true;
     s.snapshot.speaker_samples = 1;
     s.snapshot.models = kova_core::models::MODEL_CATALOG
@@ -6505,6 +6376,42 @@ mod tests {
         assert!(rt.find("setting-Listening mode").is_some());
         assert!(rt.find("setting-Install listening models").is_some());
         assert!(rt.find("setting-Input device").is_none());
+    }
+
+    #[test]
+    fn chat_only_local_voice_buttons_and_manual_fish_setup() {
+        use TtsBackendKind::{FishS2, Kokoro, Orpheus};
+        let empty = tempfile::tempdir().unwrap();
+        for backend in [Kokoro, Orpheus, FishS2] {
+            for dark in [true, false] {
+                let mut state = preview_state(NavPage::Voice);
+                state.snapshot.config.output_mode = OutputMode::ChatOnly;
+                state.snapshot.config.tts.backend = backend;
+                state.snapshot.config.tts.models_dir = empty.path().to_owned();
+                let (tx, rx) = std_mpsc::channel();
+                state.cmd_tx = Some(tx);
+                let input = if dark { "" } else { "A custom preview." };
+                state.test_speech = TextEdit::new(input);
+                let expected = voice_preview::text(&state.snapshot, input);
+                let mut rt = rune::Runtime::new(state, view, (960., 4200.), rune::Env::new(dark, 1.0));
+                rt.frame(0.);
+                for (label, visible) in [
+                    ("Manual setup", backend == FishS2),
+                    ("Built with Fish Audio", backend == FishS2),
+                    ("Built with Llama", backend == Orpheus),
+                    ("Model download required", backend != FishS2),
+                ] {
+                    assert_eq!(rt.find(&format!("setting-{label}")).is_some(), visible, "{label}");
+                }
+                let (x, y) = rt.find("test-voice").unwrap();
+                rt.pointer_down(x, y);
+                rt.pointer_up(x, y);
+                rt.frame(0.);
+                assert!(matches!(rx.try_recv(), Ok((ControlRequest::SpeakTest { text }, None)) if text == expected));
+                assert!(rx.try_recv().is_err());
+                assert_eq!(rt.state.snapshot.config.output_mode, OutputMode::ChatOnly);
+            }
+        }
     }
 
     #[test]

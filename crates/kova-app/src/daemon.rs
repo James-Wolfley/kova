@@ -10,7 +10,7 @@ use kova_core::{
     AmbientDecisionKind, AmbientEvent, ApprovalAction, ApprovalKind, ChatAttachment, ChatEntry,
     ChatWidth, ConnectionInventory, ControlRequest, ControlResponse, FishS2Quant,
     GatekeeperBackend, HealthMap, KovaConfig, KovaPaths, ListeningMode, ModelCategory, ModelRef,
-    OutputMode, OverlayCorner, PendingApproval, Qwen3TtsMode, RecentTurn, RuntimeSnapshot,
+    OutputMode, OverlayCorner, PendingApproval, RecentTurn, RuntimeSnapshot,
     ServerConnection, SessionReusePolicy, SubsystemHealth, TtsBackendKind, TurnRole, VocabEntry,
     VoicePersona, VoicePhase, WorkerStatus, delete_token, find_model_spec, load_token,
     matches_confirm_phrase, missing_model_ids_for_tts, save_token,
@@ -3057,9 +3057,6 @@ impl McpBackend for DaemonCore {
                 "custom_persona": inner.config.tts.custom_persona,
                 "kokoro_voice": inner.config.tts.kokoro_voice,
                 "kokoro_speed": inner.config.tts.kokoro_speed,
-                "maya1_voice_description": inner.config.tts.maya1_voice_description,
-                "qwen3_mode": inner.config.tts.qwen3_mode,
-                "qwen3_speaker": inner.config.tts.qwen3_speaker,
                 "fish_quant": inner.config.tts.fish_quant,
                 "cloned_voice_id": inner.config.tts.cloned_voice_id,
                 "remote_base_url": inner.config.tts.remote_base_url,
@@ -3343,23 +3340,10 @@ impl McpBackend for DaemonCore {
                     return Err(format!("Unknown fish_quant '{fq}'."));
                 }
             }
-            if let Some(qm) = args.get("qwen3_mode").and_then(Value::as_str) {
-                if let Some(m) = Qwen3TtsMode::parse(qm) {
-                    inner.config.tts.qwen3_mode = m;
-                } else {
-                    return Err(format!("Unknown qwen3_mode '{qm}'."));
-                }
-            }
             if let Some(kv) = args.get("kokoro_voice").and_then(Value::as_str) {
                 let t = kv.trim();
                 if !t.is_empty() {
                     inner.config.tts.kokoro_voice = t.to_string();
-                }
-            }
-            if let Some(md) = args.get("maya1_voice_description").and_then(Value::as_str) {
-                let t = md.trim();
-                if !t.is_empty() {
-                    inner.config.tts.maya1_voice_description = t.to_string();
                 }
             }
             if let Some(cv) = args.get("cloned_voice_id").and_then(Value::as_str) {
@@ -4950,6 +4934,11 @@ impl ControlHandler for DaemonCore {
                 }
             }
             ControlRequest::DownloadTtsTierModels { backend } => {
+                if backend == TtsBackendKind::FishS2 {
+                    return ControlResponse::Error {
+                        message: "Fish weights and tokenizer require manual setup. See Voice → Fish S2.".into(),
+                    };
+                }
                 let (mut tts_cfg, models_dir) = {
                     let inner = self.inner.read().await;
                     (inner.config.tts.clone(), inner.config.tts.models_dir.clone())

@@ -10,7 +10,7 @@ use std::sync::{
 use std::time::{Duration, Instant};
 
 use kova_core::{
-    BuiltinVoicePreset, ClonedVoiceProfile, KovaConfig, KovaPaths, ListeningMode,
+    ClonedVoiceProfile, KovaConfig, KovaPaths, ListeningMode,
     ModelAssetStatus, SubsystemHealth, TtsBackendKind, VoicePhase, WakeWordEngine,
     apply_vocabulary, find_voice_preset, inspect_model_catalog, load_token,
 };
@@ -19,10 +19,10 @@ use tracing::{info, warn};
 
 use crate::cue::{CueKind, synthesize_cue};
 use crate::error::VoiceError;
-use crate::http_tts::{FishS2SidecarTts, Qwen3SidecarTts, RemoteOpenAiTts};
+use crate::http_tts::{FishS2SidecarTts, RemoteOpenAiTts};
 use crate::playback::{AudioSink, PlaybackBuffer};
 use crate::tts::{
-    SpeakRequest, TtsEngine, normalize_voice_reference, parse_wav_bytes, read_wav_mono_f32,
+    SpeakRequest, TtsEngine, normalize_voice_reference, read_wav_mono_f32,
     resample_linear, write_wav_mono_f32,
 };
 
@@ -316,110 +316,9 @@ fn load_cloned_voice_profile(paths: &KovaPaths, id: &str) -> Option<ClonedVoiceP
     ClonedVoiceProfile::load(&meta)
 }
 
-/// Ensures a built-in Female/Male preset WAV is downloaded, normalized to studio loudness,
-/// and transcribed once via Parakeet STT into `~/.local/share/kova/voices/presets/`.
-fn ensure_preset_voice_ready(
-    paths: &KovaPaths,
-    preset: &BuiltinVoicePreset,
-    #[cfg(feature = "onnx")] stt: Option<&Arc<crate::wake_vad_stt::ParakeetStt>>,
-) -> Result<ClonedVoiceProfile, String> {
-    let presets_dir = paths.voices_dir().join("presets");
-    let meta_path = presets_dir.join(format!("{}.json", preset.slug));
-    let wav_path = presets_dir.join(format!("{}.wav", preset.slug));
-    if meta_path.is_file() && wav_path.is_file() {
-        if let Ok(raw) = std::fs::read_to_string(&meta_path) {
-            if let Ok(prof) = serde_json::from_str::<ClonedVoiceProfile>(&raw) {
-                if !prof.transcript.trim().is_empty() {
-                    return Ok(prof);
-                }
-            }
-        }
-    }
-
-    std::fs::create_dir_all(&presets_dir).map_err(|e| e.to_string())?;
-    info!(preset = preset.id, url = preset.url, "Downloading built-in voice preset");
-    let client = reqwest::blocking::Client::builder()
-        .user_agent("Kova/0.1")
-        .timeout(Duration::from_secs(30))
-        .build()
-        .map_err(|e| e.to_string())?;
-    let resp = client
-        .get(preset.url)
-        .send()
-        .map_err(|e| format!("failed to download preset {}: {e}", preset.id))?;
-    if !resp.status().is_success() {
-        return Err(format!("HTTP {} downloading preset {}", resp.status(), preset.id));
-    }
-    let raw_bytes = resp
-        .bytes()
-        .map_err(|e| format!("failed to read preset {} bytes: {e}", preset.id))?;
-    let (sr, mono) = parse_wav_bytes(&raw_bytes)?;
-    let normalized = normalize_voice_reference(&mono, sr);
-    let pcm_24k = resample_linear(&normalized, sr, crate::cue::PLAYBACK_SAMPLE_RATE);
-    let duration_secs = pcm_24k.len() as f32 / crate::cue::PLAYBACK_SAMPLE_RATE as f32;
-    write_wav_mono_f32(&wav_path, crate::cue::PLAYBACK_SAMPLE_RATE, &pcm_24k)?;
-
-    let mut transcript = preset.fallback_transcript.trim().to_string();
-    #[cfg(feature = "onnx")]
-    if transcript.is_empty() {
-        if let Some(recognizer) = stt {
-            let pcm_16k = resample_linear(&pcm_24k, crate::cue::PLAYBACK_SAMPLE_RATE, 16_000);
-            if let Ok(text) = recognizer.transcribe(&pcm_16k) {
-                let t = text.trim().to_string();
-                if !t.is_empty() {
-                    transcript = t;
-                }
-            }
-        }
-    }
-    if transcript.is_empty() {
-        transcript = "Hello, this is a reference voice sample.".to_string();
-    }
-
-    let prof = ClonedVoiceProfile {
-        id: preset.id.to_string(),
-        name: preset.label.to_string(),
-        wav_path,
-        transcript,
-        duration_secs,
-    };
-    let body = serde_json::to_string_pretty(&prof).map_err(|e| e.to_string())?;
-    std::fs::write(&meta_path, body).map_err(|e| e.to_string())?;
-    info!(preset = preset.id, duration_secs, transcript = %prof.transcript, "Cached built-in voice preset");
-    Ok(prof)
-}
-
-fn build_speak_request(
-    cfg: &KovaConfig,
-    text: String,
-    #[cfg(feature = "onnx")] stt: Option<&Arc<crate::wake_vad_stt::ParakeetStt>>,
-) -> SpeakRequest {
+fn build_speak_request(cfg: &KovaConfig, text: String) -> Result<SpeakRequest, String> {
     let mut req = SpeakRequest::simple(text, cfg.tts.voice.clone(), cfg.tts.expressive);
     let paths = KovaPaths::resolve();
-
-    let resolve_ref = |desired_id: Option<&str>, fallback_preset: Option<&str>| -> Option<ClonedVoiceProfile> {
-        let id = match desired_id {
-            Some("random") => return None,
-            Some(v) if !v.trim().is_empty() => v.trim(),
-            _ => fallback_preset?,
-        };
-        if let Some(prof) = load_cloned_voice_profile(&paths, id) {
-            return Some(prof);
-        }
-        if let Some(preset) = find_voice_preset(id) {
-            #[cfg(feature = "onnx")]
-            let res = ensure_preset_voice_ready(&paths, preset, stt);
-            #[cfg(not(feature = "onnx"))]
-            let res = ensure_preset_voice_ready(&paths, preset);
-            match res {
-                Ok(prof) => return Some(prof),
-                Err(err) => {
-                    warn!(preset = preset.id, error = %err, "Failed to prepare built-in voice preset");
-                }
-            }
-        }
-        None
-    };
 
     match cfg.tts.backend {
         TtsBackendKind::Kokoro => {
@@ -431,29 +330,18 @@ fn build_speak_request(
             req.voice = cfg.tts.voice.clone();
             req.expressive = cfg.tts.expressive;
         }
-        TtsBackendKind::Maya1 => {
-            req.voice_description = Some(cfg.tts.maya1_voice_description.clone());
-            req.expressive = cfg.tts.expressive;
-        }
-        TtsBackendKind::Qwen3Tts => {
-            req.voice = cfg.tts.qwen3_speaker.clone();
-            req.voice_description = Some(cfg.tts.qwen3_instruct.clone());
-            req.language = Some(cfg.tts.qwen3_language.clone());
-            if let Some(prof) = resolve_ref(cfg.tts.cloned_voice_id.as_deref(), None) {
-                req.reference_id = Some(prof.id);
-                req.reference_wav = Some(prof.wav_path);
-                req.reference_text = Some(prof.transcript);
-            }
-        }
         TtsBackendKind::FishS2 => {
             req.expressive = cfg.tts.expressive;
             req.playback_mode = cfg.tts.fish_playback_mode;
             req.temperature = Some(cfg.tts.fish_temperature);
             req.top_p = Some(cfg.tts.fish_top_p);
             req.top_k = Some(cfg.tts.fish_top_k);
-            // Default to Elena (Warm US Female) instead of randomizing voice on every turn!
-            if let Some(prof) = resolve_ref(cfg.tts.cloned_voice_id.as_deref(), Some("preset:elena"))
+            if let Some(id) = cfg.tts.cloned_voice_id.as_deref().map(str::trim)
+                .filter(|id| !id.is_empty() && *id != "random")
             {
+                let prof = load_cloned_voice_profile(&paths, id)
+                    .filter(|p| p.wav_path.is_file())
+                    .ok_or_else(|| "Fish reference unavailable. Select a saved voice or Random Voice in Voice settings.".to_owned())?;
                 req.reference_id = Some(prof.id);
                 req.reference_wav = Some(prof.wav_path);
                 req.reference_text = Some(prof.transcript);
@@ -465,7 +353,7 @@ fn build_speak_request(
             req.expressive = cfg.tts.expressive;
         }
     }
-    req
+    Ok(req)
 }
 
 /// Drops any currently active TTS engine (freeing GPU VRAM / stopping sidecars) and loads
@@ -556,53 +444,6 @@ fn initialize_backend(
                     SubsystemHealth::issue("Built without Orpheus TTS feature"),
                     false,
                 )
-            }
-        }
-        TtsBackendKind::Maya1 => {
-            #[cfg(feature = "orpheus")]
-            {
-                let gguf = models_dir.join("maya1-q8_0.gguf");
-                let snac = if cfg.tts.snac_model.is_file() {
-                    cfg.tts.snac_model.clone()
-                } else {
-                    models_dir.join("snac.onnx")
-                };
-                match crate::orpheus::OrpheusTts::load_maya1(&gguf, &snac) {
-                    Ok(maya) => {
-                        *tts_engine.lock().unwrap_or_else(|e| e.into_inner()) =
-                            Some(Arc::new(maya));
-                        (SubsystemHealth::ready("Maya1 3B Q8 ready"), true)
-                    }
-                    Err(e) => (SubsystemHealth::issue(format!("Maya1 Q8: {e}")), false),
-                }
-            }
-            #[cfg(not(feature = "orpheus"))]
-            {
-                (
-                    SubsystemHealth::issue("Built without Llama/SNAC TTS feature"),
-                    false,
-                )
-            }
-        }
-        TtsBackendKind::Qwen3Tts => {
-            let talker = models_dir
-                .join("qwen3-tts")
-                .join(cfg.tts.qwen3_mode.talker_filename());
-            let codec = models_dir
-                .join("qwen3-tts")
-                .join("qwen-tokenizer-12hz-Q8_0.gguf");
-            match Qwen3SidecarTts::load(&paths, &talker, &codec, cfg.tts.qwen3_mode) {
-                Ok(qwen) => {
-                    *tts_engine.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(qwen));
-                    (
-                        SubsystemHealth::ready(format!(
-                            "Qwen3-TTS 1.7B Q8 ({}) ready",
-                            cfg.tts.qwen3_mode.as_str()
-                        )),
-                        true,
-                    )
-                }
-                Err(e) => (SubsystemHealth::issue(format!("Qwen3-TTS: {e}")), false),
             }
         }
         TtsBackendKind::FishS2 => {
@@ -946,6 +787,65 @@ impl NativeVoiceRuntime {
     }
 }
 
+// The response window starts when playback ends. A stalled microphone must
+// never start a fresh window when the device comes back.
+#[derive(Clone, Copy)]
+struct FollowUp {
+    ended: Instant,
+    window: Duration,
+}
+
+impl FollowUp {
+    fn ready(self, now: Instant) -> bool {
+        let elapsed = now.saturating_duration_since(self.ended);
+        elapsed >= Duration::from_millis(400) && elapsed < self.window
+    }
+}
+
+#[test]
+fn follow_up_includes_echo_delay_and_expires_during_device_loss() {
+    let ended = Instant::now();
+    let arm = FollowUp {
+        ended,
+        window: Duration::from_secs(4),
+    };
+    for ms in [0, 399, 400, 3999, 4000, 60000] {
+        assert_eq!(
+            arm.ready(ended + Duration::from_millis(ms)),
+            (400..4000).contains(&ms)
+        );
+    }
+}
+
+#[cfg(not(any(windows, feature = "pipewire", feature = "onnx")))]
+#[tokio::test]
+async fn capture_expires_even_when_no_microphone_frames_arrive() {
+    let mut cfg = KovaConfig::default();
+    cfg.output_mode = kova_core::OutputMode::ChatOnly;
+    cfg.voice.cue_enabled = false;
+    cfg.voice.wake_grace_ms = 100;
+    let (tx, mut rx) = mpsc::channel(16);
+    let handle = VoiceHandle::spawn(cfg, tx);
+    handle.listen_now().await;
+    tokio::time::timeout(Duration::from_secs(2), async {
+        let mut started = None;
+        while let Some(event) = rx.recv().await {
+            match event {
+                VoiceEvent::PhaseChanged(VoicePhase::Capturing) => started = Some(Instant::now()),
+                VoiceEvent::PhaseChanged(VoicePhase::Listening) if started.is_some() => {
+                    assert!(started.unwrap().elapsed() >= Duration::from_millis(100));
+                    return;
+                }
+                _ => {}
+            }
+        }
+        panic!("actor shut down during capture");
+    })
+    .await
+    .unwrap();
+    handle.tx.send(VoiceCmd::Shutdown).await.unwrap();
+}
+
 async fn run_voice_actor(
     mut config: KovaConfig,
     mut rx: mpsc::Receiver<VoiceCmd>,
@@ -959,7 +859,7 @@ async fn run_voice_actor(
     let tts_engine: Arc<Mutex<Option<Arc<dyn TtsEngine>>>> = Arc::new(Mutex::new(None));
     let last_playback_ended_at: Arc<Mutex<Option<Instant>>> = Arc::new(Mutex::new(None));
     let stop_cmd_cancel = Arc::new(AtomicBool::new(false));
-    let (playback_done_tx, mut playback_done_rx) = mpsc::channel::<bool>(8);
+    let (playback_done_tx, mut playback_done_rx) = mpsc::channel::<Instant>(8);
 
     // Dedicated speech worker channel so TTS plays sequentially and supports instant barge-in.
     let (speech_tx, mut speech_rx) = mpsc::channel::<SpeechJob>(16);
@@ -1040,8 +940,8 @@ async fn run_voice_actor(
                     playback.synthesis_failed();
                 }
                 let completed_cleanly = res.is_ok() && !tts_cancel.load(Ordering::SeqCst);
-                *last_playback_ended_at.lock().unwrap_or_else(|e| e.into_inner()) =
-                    Some(Instant::now());
+                let ended = Instant::now();
+                *last_playback_ended_at.lock().unwrap_or_else(|e| e.into_inner()) = Some(ended);
 
                 let _ = events
                     .send(VoiceEvent::PhaseChanged(VoicePhase::Listening))
@@ -1050,7 +950,7 @@ async fn run_voice_actor(
                 if job.purpose == SpeechPurpose::Reply {
                     if completed_cleanly {
                         let _ = events.send(VoiceEvent::PlaybackFinished).await;
-                        let _ = playback_done_tx.send(true).await;
+                        let _ = playback_done_tx.send(ended).await;
                     } else if tts_cancel.load(Ordering::SeqCst) && !was_stop_cmd {
                         let _ = events.send(VoiceEvent::PlaybackInterrupted).await;
                     }
@@ -1150,7 +1050,7 @@ async fn run_voice_actor(
     let mut pre_roll: Vec<f32> = Vec::with_capacity(8000);
 
     // Follow-up window & Ambient continuous capture state (never active in WakeWord mode).
-    let mut follow_up_arm_at: Option<Instant> = None;
+    let mut follow_up_arm_at: Option<FollowUp> = None;
     let mut ambient_recording = false;
     let mut ambient_speech_samples: usize = 0;
     let mut ambient_last_speech_at = Instant::now();
@@ -1180,22 +1080,33 @@ async fn run_voice_actor(
 
     loop {
         tokio::select! {
-            Some(clean) = playback_done_rx.recv() => {
-                if clean
-                    && !muted
+            _ = async {
+                tokio::time::sleep_until((capture_started_at + Duration::from_millis(capture_grace_ms)).into()).await
+            }, if capturing && !speech_seen => {
+                capturing = false;
+                command_audio.clear();
+                let _ = events.send(VoiceEvent::PhaseChanged(VoicePhase::Listening)).await;
+            }
+            Some(ended) = playback_done_rx.recv() => {
+                if !muted
                     && listening
                     && !capturing
                     && enrolling_speaker.is_none()
+                    && recording_voice_sample.is_none()
                     && config.ambient.mode == ListeningMode::WakeWordFollowUp
                 {
                     // Arm follow-up capture after a 400 ms echo-settle delay.
-                    follow_up_arm_at = Some(Instant::now() + Duration::from_millis(400));
+                    follow_up_arm_at = Some(FollowUp {
+                        ended,
+                        window: Duration::from_secs(config.effective_respond_window_secs()),
+                    });
                 }
             }
             Some(cmd) = rx.recv() => {
                 match cmd {
                     VoiceCmd::SetListening(en) => {
                         listening = en;
+                        follow_up_arm_at = None;
                         capturing = false;
                         command_audio.clear();
                         #[cfg(any(windows, feature = "pipewire"))]
@@ -1304,20 +1215,17 @@ async fn run_voice_actor(
                                 continue;
                             }
                             let cfg_clone = config.clone();
-                            #[cfg(feature = "onnx")]
-                            let stt_clone = rt.stt.clone();
-                            let req = tokio::task::spawn_blocking(move || {
-                                #[cfg(feature = "onnx")]
-                                {
-                                    build_speak_request(&cfg_clone, text, stt_clone.as_ref())
+                            let req = match tokio::task::spawn_blocking(move || build_speak_request(&cfg_clone, text))
+                                .await.unwrap_or_else(|e| Err(e.to_string())) {
+                                Ok(req) => req,
+                                Err(error) => {
+                                    warn!(%error, "Speech request failed");
+                                    if let Some(d) = done {
+                                        let _ = d.send(Err(error));
+                                    }
+                                    continue;
                                 }
-                                #[cfg(not(feature = "onnx"))]
-                                {
-                                    build_speak_request(&cfg_clone, text)
-                                }
-                            })
-                            .await
-                            .unwrap_or_else(|_| SpeakRequest::simple(String::new(), String::new(), false));
+                            };
                             let _ = speech_tx
                                 .send(SpeechJob {
                                     epoch,
@@ -1354,7 +1262,6 @@ async fn run_voice_actor(
                             || new_cfg.tts.models_dir != config.tts.models_dir
                             || new_cfg.tts.orpheus_gguf != config.tts.orpheus_gguf
                             || new_cfg.tts.snac_model != config.tts.snac_model
-                            || new_cfg.tts.qwen3_mode != config.tts.qwen3_mode
                             || new_cfg.tts.fish_quant != config.tts.fish_quant
                             || new_cfg.tts.remote_base_url != config.tts.remote_base_url
                             || new_cfg.tts.remote_model != config.tts.remote_model
@@ -1698,14 +1605,18 @@ async fn run_voice_actor(
                 }
 
                 // Arm delayed follow-up capture once post-playback echo settle expires.
-                if let Some(arm_at) = follow_up_arm_at {
-                    if Instant::now() >= arm_at {
+                if let Some(arm) = follow_up_arm_at {
+                    let now = Instant::now();
+                    if now.saturating_duration_since(arm.ended) >= arm.window {
                         follow_up_arm_at = None;
-                        if !capturing && !playback.is_playing() && enrolling_speaker.is_none() {
+                    } else if arm.ready(now) {
+                        follow_up_arm_at = None;
+                        if !capturing && !playback.is_playing() && enrolling_speaker.is_none()
+                            && recording_voice_sample.is_none() {
                             capturing = true;
-                            capture_grace_ms = config.effective_respond_window_secs() * 1_000;
+                            capture_grace_ms = (arm.window - now.duration_since(arm.ended)).as_millis() as u64;
                             speech_seen = false;
-                            capture_started_at = Instant::now();
+                            capture_started_at = now;
                             quiet_samples = 0;
                             command_audio.clear();
                             #[cfg(feature = "onnx")]

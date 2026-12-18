@@ -1,6 +1,18 @@
 # Kova on Windows x64
 
-Extract the entire archive to a permanent folder. Keep the DLLs beside `kova.exe`.
+Extract the entire archive to a permanent folder your account can write to.
+Keep the DLLs beside `kova.exe`. Kova needs write access there to update itself.
+Windows builds currently lack a publisher signature. Before extraction,
+run `Get-FileHash .\kova-windows-x64-vulkan.zip -Algorithm SHA256` in PowerShell.
+Compare the hash with the `sha256:` digest beside the ZIP on the matching
+[GitHub release](https://github.com/James-Wolfley/kova/releases).
+Stop if the digest is missing or differs. This checks the download against
+GitHub's copy. If SmartScreen offers
+**More info → Run anyway**, that choice applies to this launch. If Smart App
+Control or an administrator blocks the app, leave those protections enabled.
+Kova cannot guarantee installation on those systems.
+After installation, **System → Updates** can automatically install releases
+with a valid Kova signature. See [updates and rollback](updates.md).
 Install Microsoft's Visual C++ 2015–2022 x64 Redistributable if the runtime is missing.
 Run `kova.exe` to open the control panel. In Brain settings, choose **Managed by Kova**
 to install a private copy of OpenCode or pair an existing server. For offline setup,
@@ -29,14 +41,15 @@ Linux-only. Some applications return a blank image for window capture.
 
 ## Choosing a speech build
 
-For Orpheus and Maya1, install a current graphics driver with Vulkan support.
+For Orpheus, install a current graphics driver with Vulkan support.
 
 - GeForce GTX 10 series: use the Vulkan package. Pascal falls below the
   CUDA package's minimum compute capability of 7.5.
-- GeForce RTX 20 series and newer: choose CUDA with a compatible NVIDIA driver.
-  The package includes native `sm_75` kernels for Turing.
+- GeForce RTX 20 series and newer: use Vulkan with a compatible NVIDIA driver.
 - AMD Radeon RX 6000 series and newer: choose Vulkan.
 
+Public releases target Vulkan. CPU-only and CUDA builds are for local use.
+Do not distribute local CUDA archives. They contain NVIDIA components.
 The CUDA build checks whether the driver can load its kernels on each GPU.
 If that check fails, the same card can still run through Vulkan. If Windows
 cannot start the app because a CUDA DLL is missing, use the Vulkan package.
@@ -50,11 +63,11 @@ sentences on your device. If synthesis struggles to keep up, Kova may buffer
 more audio before speaking to reduce pauses. Try Kokoro on CPU if the wait
 is too long.
 
-## Optional Qwen3 and Fish S2 engines
+## Optional Fish S2 engine
 
-All Windows editions can launch separate Vulkan helpers. Neither upstream
-offers GitHub release binaries. The ZIP includes `install-tts-engines.py`.
-It downloads source only when invoked, checks each pinned Git commit and
+All Windows editions can launch the Fish S2 Vulkan helper.
+The ZIP includes `install-tts-engines.py`.
+It downloads source only when invoked, checks the pinned Git commit and
 its ggml submodule, builds with static ggml, and probes the x64 EXE's help
 output with only System32 on PATH before replacing the installed helper.
 The printed SHA256 identifies your local build. A successful probe confirms
@@ -68,14 +81,7 @@ reports long paths.
 
 ```powershell
 .\kova.exe service stop
-python .\install-tts-engines.py qwen
 ```
-
-[qwentts.cpp](https://github.com/ServeurpersoCom/qwentts.cpp/blob/f7e9ad57e01b2fb6a3f55785d683e09a19cc0153/LICENSE)
-uses MIT. The [Qwen GGUF repository](https://huggingface.co/Serveurperso/Qwen3-TTS-GGUF)
-lists Apache 2.0. In Models install the Qwen 12 Hz codec and each desired
-1.7B talker. CustomVoice uses built-in speakers. VoiceDesign takes an
-instruction. Base uses a saved reference.
 
 ### Optional Fish integration: Built with Fish Audio
 
@@ -85,7 +91,7 @@ or the [weights and tokenizer](https://huggingface.co/rodrigomt/s2-pro-gguf/blob
 It covers the engine source too. Commercial use requires a separate written
 license. Review section IV before distributing anything that uses Fish,
 including the license-copy, Notice and attribution requirements.
-Kova's MIT license does not extend to these files. Keep the helpers,
+Kova's MIT license does not extend to these files. Keep the helper,
 weights, tokenizer and voice recordings out of Kova release archives.
 Only if you accept the terms, run:
 
@@ -93,11 +99,12 @@ Only if you accept the terms, run:
 python .\install-tts-engines.py s2 --accept-fish-license
 ```
 
-Install the Fish tokenizer and a matching quantization in Models.
-The following example uses Q4_K_M. Both engines use the user data folder
+Manually copy `tokenizer.json` and one GGUF from the [pinned file list](https://huggingface.co/rodrigomt/s2-pro-gguf/tree/a7320690b5585b03b20ed6484b55926f3015f48d)
+to the directory shown in Voice. Create it if needed.
+The following example uses Q4_K_M. Fish uses the user data folder
 `%LOCALAPPDATA%\kova` or `KOVA_DATA_DIR` if set. Kova checks `bin\s2.exe`
-and `bin\qwen-tts-server.exe` before absolute PATH entries. The Model catalog
-checks pinned file lengths under `models\fish-s2` and `models\qwen3-tts`.
+before absolute PATH entries. The model catalog checks pinned file lengths
+under `models\fish-s2`.
 Length checks detect truncation but cannot authenticate copied weights.
 
 ### Verify on Windows hardware
@@ -107,16 +114,15 @@ Length checks detect truncation but cannot authenticate copied weights.
    same-stem WAV together under `voices` or `voices\presets`.
 2. Stop Kova to free GPU memory. Check that the desired models report
    `installed: true` and `missing: []`. Check both reference IDs appear
-   in both lists. Voice listing also works before model installation.
+   in the voice list. Voice listing also works before model installation.
 
 ```powershell
 .\kova.exe service stop
 .\kova.exe tts models --json
-.\kova.exe tts voices --model qwen3_base_q8 --json
 .\kova.exe tts voices --model fish_s2_q4_k_m --json
 $a = Read-Host "First saved voice ID"
 $b = Read-Host "Second saved voice ID"
-.\kova.exe tts generate --model qwen3_base_q8 --voice $a --text "The train arrives at noon." --output first.wav
+.\kova.exe tts generate --model fish_s2_q4_k_m --voice $a --text "The train arrives at noon." --output first.wav
 .\kova.exe tts generate --model fish_s2_q4_k_m --voice $b --text "The train arrives at noon." --output second.wav
 ```
 
@@ -125,12 +131,12 @@ $b = Read-Host "Second saved voice ID"
 
 ```powershell
 $digest = Read-Host "ZIP SHA256 from the build host"
-python scripts\cross\smoke.py kova-windows-x64-vulkan.zip $digest qwen3_customvoice_q8 qwen3_voicedesign_q8 qwen3_base_q8 fish_s2_q4_k_m --reference $a --reference $b
+python scripts\cross\smoke.py kova-windows-x64-vulkan.zip $digest fish_s2_q4_k_m --reference $a --reference $b
 ```
 
 4. Expect three non-silent 24 kHz mono WAV renders per model, alternating
-   A/B/A for Base and Fish. Check GPU activity and dedicated memory in Task
-   Manager during synthesis. Confirm both helper processes exit afterward.
+   A/B/A between references. Check GPU activity and dedicated memory in Task
+   Manager during synthesis. Confirm the helper process exits afterward.
    Restart Kova and use Test voice with each reference on the chosen output
    device. The automated check measures timing and format. Verify speaker
    identity and audible playback by ear.
@@ -194,7 +200,7 @@ The first build caches the Windows SDK, CRT and Sherpa under `target/cross-tools
 Subsequent builds can run `./scripts/cross-windows.sh` without the license flag.
 The default CPU build includes Kokoro.
 
-For Orpheus and Maya1, install Clang and libclang, `llvm-dlltool`, `llvm-rc`,
+For Orpheus, install Clang and libclang, `llvm-dlltool`, `llvm-rc`,
 `llvm-mt`, CMake, Ninja, `glslc`, Vulkan-Headers and SPIRV-Headers. Linux
 builds the shader generator and compiles the shaders. Windows loads Vulkan
 from the installed graphics driver. The build host needs no GPU.
@@ -249,9 +255,9 @@ $digest = Read-Host "SHA256 from the build host"
 python scripts\cross\smoke.py kova-windows-x64-cpu.zip $digest kokoro
 # For the Vulkan ZIP, use its own digest.
 $digest = Read-Host "Vulkan ZIP SHA256"
-python scripts\cross\smoke.py kova-windows-x64-vulkan.zip $digest orpheus maya1_q8
+python scripts\cross\smoke.py kova-windows-x64-vulkan.zip $digest orpheus
 $digest = Read-Host "CUDA ZIP SHA256"
-python scripts\cross\smoke.py kova-windows-x64-cuda.zip $digest orpheus maya1_q8
+python scripts\cross\smoke.py kova-windows-x64-cuda.zip $digest orpheus
 ```
 
 The check extracts into a temporary directory, restricts `PATH` to System32,

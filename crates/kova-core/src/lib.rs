@@ -11,8 +11,8 @@ pub mod vocab;
 pub use config::{
     ActiveTarget, AmbientConfig, BrainConfig, BuiltinVoicePreset, CLONE_VOICE_PRESETS, ChatWidth,
     ConfigError, FishPlaybackMode, FishS2Quant, GatekeeperBackend, KOKORO_VOICES, KovaConfig,
-    ListeningMode, MAYA1_PRESETS, ModelRef, ORPHEUS_VOICES, OutputMode, OverlayConfig,
-    OverlayCorner, QWEN3_SPEAKERS, Qwen3TtsMode, ServerConnection, SessionReusePolicy,
+    ListeningMode, ModelRef, ORPHEUS_VOICES, OutputMode, OverlayConfig,
+    OverlayCorner, ServerConnection, SessionReusePolicy,
     TranscriptMode, TtsBackendKind, TtsConfig, VocabEntry, VoiceConfig, VoicePersona, WakeWordEngine, delete_token,
     find_voice_preset, kokoro_voice_sid, load_token, save_token,
 };
