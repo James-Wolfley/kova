@@ -1,5 +1,5 @@
 use super::*;
-use crate::updates::{self, Action, Mode, Status};
+use crate::updates::{self, Action, Channel, Mode, Status};
 
 #[derive(Default)]
 pub(super) struct State {
@@ -43,6 +43,8 @@ pub(super) fn view_updates(state: &UiState, k: &Kit, page: El) -> El {
     let panel = &state.panel.updates;
     let mode = panel.status.mode;
     let ready = updates::configured();
+    let channel = panel.status.channel;
+    let next = if channel == Channel::Release { Channel::Dev } else { Channel::Release };
     let action = |label: &'static str, command: Action, enabled: bool, confirm: bool| {
         let pending = panel.confirm == Some(label);
         Button::new(if pending { "Confirm" } else { label })
@@ -73,6 +75,13 @@ pub(super) fn view_updates(state: &UiState, k: &Kit, page: El) -> El {
     page.child(section_card("Kova updates", vec![
         setting_row(&format!("Running Kova {} · {}", env!("CARGO_PKG_VERSION"), updates::target()), info,
             action("Check now", Action::Check, ready, false), k),
+        setting_row("Update channel", match (channel, mode) {
+            (Channel::Release, Mode::Install) => "Release · Stable builds. Switching will automatically install newer Dev pre-releases.",
+            (Channel::Release, _) => "Release · Stable builds. Dev offers early builds that may have bugs.",
+            (Channel::Dev, _) => "Dev · Public pre-releases. Release waits for a newer stable build. Switching keeps your schedule.",
+        }, action(if next == Channel::Dev { "Switch to Dev" } else { "Switch to Release" },
+            Action::Channel { channel: next }, updates::dev_available() || channel == Channel::Dev,
+            mode == Mode::Install).key("update-channel"), k),
         setting_row("Daily checks", "Check while the background service runs. Turning this off also stops automatic installs.",
             action(if mode == Mode::Off { "Enable" } else { "Disable" },
                 Action::Schedule { mode: if mode == Mode::Off { Mode::Check } else { Mode::Off } },
@@ -102,6 +111,7 @@ mod tests {
             );
             rt.frame(0.);
             for row in [
+                "Update channel",
                 "Daily checks",
                 "Automatic installs",
                 "Install latest",

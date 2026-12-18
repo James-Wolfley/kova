@@ -18,6 +18,13 @@ import release as r
 
 
 class ReleaseTests(unittest.TestCase):
+    def test_prerelease_order(self):
+        versions = ["0.1.0-alpha.9", "0.1.0-alpha.10", "0.1.0-beta.1", "0.1.0-rc.1", "0.1.0", "0.1.1-dev.1"]
+        self.assertEqual(sorted(reversed(versions), key=r.precedence), versions)
+        for invalid in ["1.0.0-alpha.01", "1.0.0-dev", "1.0.0+local", "1.0.0-test.1"]:
+            with self.assertRaises(ValueError):
+                r.precedence(invalid)
+
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)

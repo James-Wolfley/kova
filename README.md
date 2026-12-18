@@ -1,20 +1,21 @@
 # Kova
 
-Kova is a voice assistant for Linux and [Windows](docs/windows.md). It connects to OpenCode and supports local speech recognition and synthesis.
+Talk to OpenCode on Windows or Linux. Kova can read replies aloud, keep a conversation going and tell you when a coding task needs your attention.
+
+[Download Kova](https://github.com/James-Wolfley/kova/releases) · [First alpha guide](docs/alpha.md) · [Updates and rollback](docs/updates.md)
+
+## Get started
+
+1. Open **Releases** and choose a build. For Windows x64, download `kova-windows-x64-vulkan.zip`. For Linux x64, download `kova-linux-x86_64`. The source archives are for developers.
+2. [Verify the download](docs/alpha.md). On Windows, extract the entire ZIP and open `kova.exe`.
+3. In setup, connect an existing OpenCode server or choose **Managed by Kova**. Sign in to your own provider and pick a model.
+4. Send a message in **Chat**. Then set up the microphone and try a voice preview. Start with Kokoro on CPU or try Orpheus on a supported GPU.
+
+Kova recognizes speech locally. OpenCode sends requests to the provider you choose. Remote voices also send reply text to your voice server. Closing the panel leaves Kova running. Mute the microphone to stop listening.
 
 Kova's source is available under the [MIT License](LICENSE). Third-party runtimes, models and voices have their own terms. Check those terms before redistribution or commercial use.
 
-## What Kova Does
-
-- **Background Voice Engine + Control Panel UI:** Runs quietly in the background (with optional start-at-login and a system tray icon). Opening Kova launches the Control Panel attached to the running background service; closing the window leaves Kova running.
-- **Native OpenCode Brain:** Connects via `opencode pair` to any local or remote OpenCode server and hosts Kova's persistent assistant conversation inside a normal OpenCode project (default `~/.local/share/kova/assistant`, or adopt any existing folder). All history, compaction, models, browser tools, and MCP servers work the normal OpenCode way.
-- **Disaggregated Project Orchestration:** Pair one or more OpenCode servers, pick default targets (Server / Project / Session / Agent / Model) in the UI or by voice, launch coding workers, and get notified aloud when workers finish or request permission.
-- **Local Voice Compute:**
-  - CPU Wake Word (`openWakeWord` — `hey_jarvis` default, freely swappable to a custom `kova` `.onnx` model)
-  - CPU Silero VAD + Parakeet STT (`sherpa-onnx`, 0 GB VRAM) + Hex-style Vocabulary ("sounds like") corrections
-  - Vulkan Orpheus 3B + SNAC 24 kHz streaming TTS (pluggable `TtsEngine` trait)
-
-## Usage
+## Command line
 
 ```bash
 # Launch Kova (starts the background service if needed and opens the Control Panel)
@@ -180,9 +181,9 @@ Under **Listening → Gatekeeper → Transcript processing**, choose **Verbatim*
 
 ## Kova updates
 
-Use **System → Updates** or `kova update status` to check release support.
-Daily checks and automatic installs are opt-in. This repository has no published
-feed yet. See [signed releases and rollback](docs/updates.md).
+Choose **Dev** for public pre-releases or **Release** for stable builds under
+**System → Updates**. Select **Check now** or enable daily checks and automatic
+installs. [How updates and rollback work](docs/updates.md).
 
 ## Development
 

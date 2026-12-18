@@ -83,8 +83,12 @@ fn digest(path: &Path) -> Result<String> {
 pub enum Action {
     Status,
     Check,
-    /// Recheck and install the latest stable release.
+    /// Recheck and install a newer build from the selected channel.
     Apply,
+    /// Select signed stable releases or public development pre-releases.
+    Channel {
+        channel: Channel,
+    },
     /// Restore the previous release and turn off automatic updates.
     Rollback,
     /// Repair an interrupted portable update in the current working directory.
@@ -105,11 +109,46 @@ pub enum Mode {
     Install,
 }
 
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize, clap::ValueEnum)]
+#[serde(rename_all = "lowercase")]
+pub enum Channel {
+    #[default]
+    Release,
+    Dev,
+}
+
+impl Channel {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Release => "Release",
+            Self::Dev => "Dev",
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize)]
 pub struct Status {
+    // Existing schedules must never silently opt in to pre-releases.
+    #[serde(default)]
+    pub channel: Channel,
     pub mode: Mode,
     last_attempt: u64,
     pub message: String,
+}
+
+impl Default for Status {
+    fn default() -> Self {
+        Self {
+            channel: if dev_available() && !env!("CARGO_PKG_VERSION_PRE").is_empty() {
+                Channel::Dev
+            } else {
+                Channel::Release
+            },
+            mode: Mode::Off,
+            last_attempt: 0,
+            message: String::new(),
+        }
+    }
 }
 
 impl Status {
@@ -153,6 +192,10 @@ fn status_in(dir: &Path) -> Result<Status> {
 
 pub fn configured() -> bool {
     Feed::configured().is_ok()
+}
+
+pub fn dev_available() -> bool {
+    option_env!("KOVA_UPDATE_URL").is_none() && configured()
 }
 
 pub fn run(paths: &KovaPaths, action: Action) -> Result<String> {
@@ -212,6 +255,17 @@ fn execute(paths: &KovaPaths, action: Option<Action>) -> Result<String> {
         None => Action::Check,
     };
     match action {
+        Action::Channel { channel } => {
+            ensure!(
+                channel == Channel::Release || dev_available(),
+                "Dev requires an official Vulkan build"
+            );
+            state.channel = channel;
+            state.last_attempt = 0;
+            state.message = format!("{} selected. No checks yet.", channel.name());
+            state.save(&dir)?;
+            Ok(state.message)
+        }
         Action::Schedule { mode } => {
             if mode != Mode::Off {
                 Feed::configured()?;
@@ -236,7 +290,7 @@ fn execute(paths: &KovaPaths, action: Option<Action>) -> Result<String> {
             state.last_attempt = now();
             state.message = "Check started".into();
             state.save(&dir)?;
-            let result = check(&dir, matches!(action, Action::Apply));
+            let result = check(&dir, matches!(action, Action::Apply), state.channel);
             state.message = match &result {
                 Ok(message) => message.clone(),
                 Err(e) => format!("Update failed: {e}"),
@@ -250,16 +304,23 @@ fn execute(paths: &KovaPaths, action: Option<Action>) -> Result<String> {
     }
 }
 
-fn check(dir: &Path, apply: bool) -> Result<String> {
+fn check(dir: &Path, apply: bool, channel: Channel) -> Result<String> {
     #[cfg(windows)]
     install::ensure_current()?;
-    let release = Feed::configured()?.latest()?;
+    let Some(release) = Feed::configured()?.latest(channel)? else {
+        return Ok(format!(
+            "No {} build published for this platform yet.",
+            channel.name()
+        ));
+    };
     let current = Version::parse(env!("CARGO_PKG_VERSION"))?;
     let version = &release.version;
-    ensure!(
-        version.cmp_precedence(&current).is_ge(),
-        "Feed version is older than Kova {current}"
-    );
+    if version.cmp_precedence(&current).is_lt() {
+        return Ok(format!(
+            "{} has {version}. Keeping newer Kova {current}.",
+            channel.name()
+        ));
+    }
     if version.cmp_precedence(&current).is_eq() {
         return Ok(format!("Kova {current} is current"));
     }
@@ -301,6 +362,29 @@ pub fn start_scheduler(paths: KovaPaths) {
 mod tests {
     use super::*;
     #[test]
+    fn changing_channels_preserves_policy_and_clears_old_results() -> Result<()> {
+        let old: Status =
+            serde_json::from_str(r#"{"mode":"check","last_attempt":42,"message":"old"}"#)?;
+        assert_eq!(old.channel, Channel::Release);
+        if !dev_available() {
+            return Ok(());
+        }
+        let tmp = tempfile::tempdir()?;
+        let mut paths = KovaPaths::resolve();
+        paths.state_dir = tmp.path().into();
+        let dir = state_dir(&paths)?;
+        fs::create_dir_all(&dir)?;
+        old.save(&dir)?;
+        for channel in [Channel::Dev, Channel::Release] {
+            run(&paths, Action::Channel { channel })?;
+            let saved = status(&paths)?;
+            assert_eq!(saved.channel, channel);
+            assert!(saved.mode == Mode::Check && saved.last_attempt == 0);
+            assert!(saved.message.contains(channel.name()));
+        }
+        Ok(())
+    }
+    #[test]
     fn schedule_is_opt_in_persistent_and_daily() -> Result<()> {
         let tmp = tempfile::tempdir()?;
         let mut paths = KovaPaths::resolve();
@@ -310,6 +394,7 @@ mod tests {
         fs::create_dir_all(&dir)?;
         for mode in [Mode::Check, Mode::Install] {
             Status {
+                channel: Channel::Release,
                 mode,
                 last_attempt: 10,
                 message: String::new(),

@@ -36,6 +36,15 @@ INPUTS = {
     WINDOWS: Path("target/public/windows-vulkan/kova-windows-x64-vulkan.zip"),
 }
 STABLE = re.compile(r"(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2}")
+VERSION = re.compile(STABLE.pattern + r"(?:-(alpha|beta|dev|rc)\.(0|[1-9][0-9]*))?")
+
+
+def precedence(version):
+    match = VERSION.fullmatch(version)
+    if not match:
+        raise ValueError("Expected X.Y.Z or a numbered Kova pre-release")
+    core = tuple(map(int, version.partition("-")[0].split(".")))
+    return (*core, not match[1], match[1] or "", int(match[2] or 0))
 
 
 def b64(data):
@@ -59,8 +68,8 @@ def linux_version(binary):
     if header[:6] != b"\x7fELF\x02\x01" or int.from_bytes(header[18:20], "little") != arch:
         raise ValueError("Expected a native Linux ELF binary")
     name, _, version = subprocess.check_output([binary, "--version"], text=True).strip().partition(" ")
-    if name != "kova" or not STABLE.fullmatch(version):
-        raise ValueError("Expected a stable Kova version")
+    if name != "kova" or not VERSION.fullmatch(version):
+        raise ValueError("Expected a Kova release version")
     return f"linux-{machine}", version
 
 
@@ -108,11 +117,11 @@ def check_prod(commit, version, key):
         raise ValueError("Expected a clean prod checkout")
     git("merge-base", "--is-ancestor", "HEAD", "refs/heads/main")
     workspace = tomllib.loads(git("show", "HEAD:Cargo.toml"))["workspace"]["package"]
-    if not STABLE.fullmatch(version) or workspace["version"] != version:
-        raise ValueError("Expected the stable prod workspace version")
-    current = tuple(map(int, version.split(".")))
+    if workspace["version"] != version:
+        raise ValueError("Expected the prod workspace version")
+    current = precedence(version)
     for tag in git("tag", "--list", "v*").splitlines():
-        if STABLE.fullmatch(tag[1:]) and tuple(map(int, tag[1:].split("."))) >= current:
+        if VERSION.fullmatch(tag[1:]) and precedence(tag[1:]) >= current:
             raise ValueError(f"Version must exceed {tag}")
     if key.is_relative_to(ROOT) or not key.is_file() or key.stat().st_mode & 0o077:
         raise ValueError("Use an owner-only signing key outside the checkout")
@@ -327,7 +336,7 @@ def stage(args):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--verified-commit", required=True, help="Full SHA tested on main")
-    parser.add_argument("--version", required=True, help="Stable workspace version without v")
+    parser.add_argument("--version", required=True, help="Workspace version without v")
     parser.add_argument("--checksums", type=Path, required=True, help="sha256sum output for tested artifacts")
     parser.add_argument("--key", type=Path, required=True, help="External Ed25519 private key PEM")
     parser.add_argument("--days", type=int, default=30)

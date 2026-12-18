@@ -137,8 +137,8 @@ def pack(tree, archive):
 def build(output, inputs=None):
     check_lock(tomllib.loads((ROOT / "Cargo.lock").read_text()))
     version = tomllib.loads((ROOT / "Cargo.toml").read_text())["workspace"]["package"]["version"]
-    if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version):
-        raise ValueError("Expected a stable Kova workspace version")
+    if not re.fullmatch(r"(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2}(?:-(?:alpha|beta|dev|rc)\.(?:0|[1-9][0-9]*))?", version):
+        raise ValueError("Expected a Kova workspace release version")
     tag = f"v{version}"
     dest = output / tag
     if dest.exists():

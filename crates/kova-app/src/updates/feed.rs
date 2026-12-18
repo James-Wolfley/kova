@@ -1,4 +1,4 @@
-use super::target as target_name;
+use super::{Channel, target as target_name};
 use anyhow::{Context, Result, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use reqwest::{Url, blocking::Client, redirect::Policy};
@@ -10,6 +10,77 @@ use std::{io::Read, time::Duration};
 pub(super) const MAX_SIZE: u64 = if cfg!(windows) { 1024 } else { 512 } * 1024 * 1024;
 const MAX_METADATA: u64 = 32 * 1024;
 const REPOSITORY: &str = "/James-Wolfley/kova/releases/";
+const INDEX: &str = "https://api.github.com/repos/James-Wolfley/kova/releases?per_page=100";
+const INDEX_LIMIT: u64 = 8 * 1024 * 1024;
+
+#[derive(Deserialize)]
+struct Entry {
+    draft: bool,
+    prerelease: bool,
+    tag_name: String,
+    assets: Vec<Asset>,
+}
+
+#[derive(Deserialize)]
+struct Asset {
+    name: String,
+    state: String,
+}
+
+fn dev_version(v: &Version) -> bool {
+    v.build.is_empty()
+        && v.pre.as_str().split_once('.').is_some_and(|(kind, n)| {
+            matches!(kind, "dev" | "alpha" | "beta" | "rc")
+                && !n.is_empty()
+                && n.bytes().all(|b| b.is_ascii_digit())
+        })
+}
+
+fn newest_dev(entries: &[Entry], name: &str) -> Option<Version> {
+    entries
+        .iter()
+        .filter(|e| {
+            e.prerelease
+                && !e.draft
+                && e.assets
+                    .iter()
+                    .any(|a| a.name == name && a.state == "uploaded")
+        })
+        .filter_map(|e| Version::parse(e.tag_name.strip_prefix('v')?).ok())
+        .filter(dev_version)
+        .max()
+}
+
+fn dev_manifest() -> Result<Option<(Version, Url)>> {
+    let asset = format!("kova-{}.json", target_name());
+    let mut bytes = Vec::new();
+    download(&https(INDEX)?, INDEX_LIMIT, 30)?
+        .take(INDEX_LIMIT + 1)
+        .read_to_end(&mut bytes)?;
+    ensure!(
+        bytes.len() as u64 <= INDEX_LIMIT,
+        "Oversized GitHub release list"
+    );
+    let entries: Vec<Entry> = serde_json::from_slice(&bytes)?;
+    let Some(version) = newest_dev(&entries, &asset) else {
+        return Ok(None);
+    };
+    // Never follow arbitrary links supplied by the index.
+    let url = https(&format!(
+        "https://github.com{REPOSITORY}download/v{version}/{asset}"
+    ))?;
+    Ok(Some((version, url)))
+}
+
+#[derive(Debug)]
+struct MissingAsset;
+
+impl std::fmt::Display for MissingAsset {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("No published GitHub release asset for this build")
+    }
+}
+impl std::error::Error for MissingAsset {}
 
 // Release staging checks for the complete URL in each production executable.
 const PUBLIC_FEED: Option<&str> = public_feed(
@@ -122,15 +193,36 @@ impl Feed {
         })
     }
 
-    pub fn latest(&self) -> Result<Release> {
+    pub fn latest(&self, channel: Channel) -> Result<Option<Release>> {
+        let (expected, url) = match channel {
+            Channel::Release => (None, self.url.clone()),
+            Channel::Dev => {
+                ensure!(
+                    super::dev_available(),
+                    "Dev requires an official Vulkan build"
+                );
+                let Some((version, url)) = dev_manifest()? else {
+                    return Ok(None);
+                };
+                (Some(version), url)
+            }
+        };
         let mut bytes = Vec::new();
-        download(&self.url, MAX_METADATA, 30)?
-            .take(MAX_METADATA + 1)
-            .read_to_end(&mut bytes)?;
-        self.verify(&bytes, super::now())
+        let input = match download(&url, MAX_METADATA, 30) {
+            Err(e) if expected.is_none() && e.is::<MissingAsset>() => return Ok(None),
+            other => other?,
+        };
+        input.take(MAX_METADATA + 1).read_to_end(&mut bytes)?;
+        self.verify_for(&bytes, super::now(), expected.as_ref())
+            .map(Some)
     }
 
+    #[cfg(test)]
     fn verify(&self, bytes: &[u8], now: u64) -> Result<Release> {
+        self.verify_for(bytes, now, None)
+    }
+
+    fn verify_for(&self, bytes: &[u8], now: u64, dev_tag: Option<&Version>) -> Result<Release> {
         ensure!(
             bytes.len() as u64 <= MAX_METADATA,
             "Oversized release metadata"
@@ -153,10 +245,16 @@ impl Feed {
             "Invalid SHA-256"
         );
         let version = Version::parse(&m.version)?;
-        ensure!(
-            version.pre.is_empty() && version.build.is_empty(),
-            "Expected stable version"
-        );
+        match dev_tag {
+            Some(tag) => ensure!(
+                dev_version(&version) && tag == &version,
+                "Signed version does not match the Dev tag"
+            ),
+            None => ensure!(
+                version.pre.is_empty() && version.build.is_empty(),
+                "Expected stable version"
+            ),
+        }
         Ok(Release {
             version,
             size: m.size,
@@ -170,6 +268,7 @@ impl Feed {
 pub(super) fn download(url: &Url, limit: u64, seconds: u64) -> Result<impl Read> {
     let response = Client::builder()
         .https_only(true)
+        .user_agent(concat!("Kova/", env!("CARGO_PKG_VERSION")))
         .referer(false)
         .redirect(Policy::custom(|attempt| {
             if allowed_redirect(attempt.previous(), attempt.url()) {
@@ -184,7 +283,7 @@ pub(super) fn download(url: &Url, limit: u64, seconds: u64) -> Result<impl Read>
         .send()
         .map_err(reqwest::Error::without_url)?;
     if response.status() == 404 && github_asset(url) {
-        anyhow::bail!("No published GitHub release asset for this build");
+        return Err(MissingAsset.into());
     }
     let response = response
         .error_for_status()
@@ -282,6 +381,31 @@ mod tests {
         assert_eq!(digest(&exe)?, old);
         assert!(!root.join("install-tts-engines.py").exists());
         Ok(())
+    }
+
+    #[test]
+    fn dev_index_selects_highest_uploaded_matching_prerelease() {
+        let entry = |tag, draft, prerelease, name, state| {
+            json!({
+                "tag_name":tag,"draft":draft,"prerelease":prerelease,"assets":[{"name":name,"state":state}]
+            })
+        };
+        let rows: Vec<Entry> = serde_json::from_value(json!([
+            entry("v1.0.0-alpha.10", false, true, "linux", "uploaded"),
+            entry("v1.0.0-alpha.9", false, true, "linux", "uploaded"),
+            entry("v2.0.0-alpha.1", true, true, "linux", "uploaded"),
+            entry("v2.0.0-beta.1", false, false, "linux", "uploaded"),
+            entry("v2.0.0", false, true, "linux", "uploaded"),
+            entry("v3.0.0-dev.8", false, true, "linux", "starter"),
+            entry("v4.0.0-dev.8", false, true, "other", "uploaded"),
+            entry("v5.0.0-dev.9+test", false, true, "linux", "uploaded")
+        ]))
+        .unwrap();
+        assert_eq!(
+            newest_dev(&rows, "linux").unwrap().to_string(),
+            "1.0.0-alpha.10"
+        );
+        assert!(newest_dev(&rows, "missing").is_none());
     }
 
     #[test]
@@ -439,6 +563,17 @@ mod tests {
             .unwrap()
         };
         let good = signed(&manifest);
+        let mut preview = manifest.clone();
+        preview["version"] = json!("1.2.3-alpha.1");
+        let alpha = signed(&preview);
+        let tag = Version::parse("1.2.3-alpha.1").unwrap();
+        assert!(feed.verify_for(&alpha, 99, Some(&tag)).is_ok());
+        assert!(feed.verify_for(&good, 99, Some(&tag)).is_err());
+        assert!(
+            feed.verify_for(&alpha, 99, Some(&Version::parse("1.2.3-alpha.2").unwrap()))
+                .is_err()
+        );
+        assert!(feed.verify(&alpha, 99).is_err());
         assert_eq!(
             feed.verify(&good, 99).unwrap().version,
             Version::new(1, 2, 3)

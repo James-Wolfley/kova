@@ -1,9 +1,18 @@
 # Kova updates
 
 Kova checks GitHub Releases only when you request a check or enable a schedule.
-It requests `kova-<target>.json` on the latest stable release. Until the first
-release includes that asset, checks report that no release is available for
-your build. **System → Updates** shows the running version, last result and schedule.
+Open **System → Updates** to choose a channel, check for updates or restore the last build.
+
+| Channel | What you get |
+| --- | --- |
+| Release | GitHub's latest stable release for your platform. |
+| Dev | The highest numbered compatible pre-release among the 100 most recent GitHub releases. Drafts are excluded. |
+
+Fresh public pre-releases start on Dev. Stable builds and older schedules start on Release.
+Switching keeps your schedule and never downgrades Kova. Select **Check now**,
+then **Install** and confirm to update immediately. For automatic installs, enable
+**Daily checks** first. Restart Kova and its service to run the new version.
+If there are no builds on your channel, keep using your installed version.
 
 Public updates cover only the x86-64 Vulkan builds. Linux uses
 `kova-linux-x86_64.json` and Windows uses `kova-windows-x86_64-vulkan.json`.
@@ -14,7 +23,9 @@ Vulkan on Windows, extract the public ZIP into a new folder.
 | Command | Effect |
 | --- | --- |
 | `kova update status` | Show build, feed availability, schedule, last attempt in Unix seconds and result. |
-| `kova update check` | Verify the current manifest and compare stable versions. |
+| `kova update channel dev` | Follow public pre-releases. |
+| `kova update channel release` | Wait for a newer stable version. |
+| `kova update check` | Verify the selected channel's manifest and compare versions. |
 | `kova update apply` | Fetch fresh metadata and install a newer verified binary. |
 | `kova update schedule check` | Check daily and report the result in Updates. |
 | `kova update schedule install` | Check daily and install newer verified releases automatically. |
@@ -53,8 +64,11 @@ same release. The Linux updater only downloads and verifies the executable.
 
 ## Preparing a signed release
 
-Ship only verified `prod` builds. Each release needs a higher stable workspace
-version. Use a dedicated Ed25519 signing key kept outside the repository on
+Ship only verified `prod` builds. Increase the workspace version using SemVer.
+Use `0.1.0-alpha.1`, `0.1.0-alpha.2` and then `0.1.0` for example.
+Dev accepts numbered `alpha`, `beta`, `dev` and `rc` suffixes. The signed
+version must match the GitHub tag without its `v` prefix.
+Use a dedicated Ed25519 signing key kept outside the repository on
 the signing host. Obtain the public key independently. On the signing host,
 the following prints its 32 raw bytes in standard Base64:
 
@@ -118,7 +132,8 @@ manifest. The standalone `release-manifest.py` helper rejects the production key
 Create a draft GitHub release tagged `v$VERSION` on the corresponding public
 source snapshot. Attach all nine files unchanged, including the MPL archive,
 source notice and checksum list. Check the names and hashes
-before publishing it as the latest stable release. The script never tags,
+before publishing. For Dev, select **This is a pre-release** and leave **Set as latest release** off.
+For Release, publish a stable version as latest. The script never tags,
 uploads or publishes.
 
 The signed payload binds the target, version, URL, size, SHA-256 and expiry.
