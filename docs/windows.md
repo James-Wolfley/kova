@@ -142,10 +142,14 @@ the Windows SDK. From the repository root run:
 
 ```powershell
 pwsh -File .\scripts\build-windows.ps1
+pwsh -File .\scripts\test-windows-package.ps1
 ```
 
-The script verifies the sherpa-onnx 2.0.3 archive, links its ONNX Runtime
+The build script verifies the sherpa-onnx 2.0.3 archive, links its ONNX Runtime
 1.28.2 import library and creates `target\windows\kova-x64.zip`.
+The local test starts a daemon in temporary directories and checks IPC,
+managed runtime status, mute and shutdown. Pass `-Exe` to test another
+unpacked package.
 
 For GPU builds, start an x64 Visual Studio developer shell with Ninja,
 libclang and the Vulkan SDK on the build machine. Set `VULKAN_SDK` to the SDK
