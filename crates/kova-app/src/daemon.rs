@@ -357,6 +357,7 @@ pub struct DaemonCore {
     memory: Mutex<Notebook>,
     memory_version: AtomicU64,
     review_lock: Mutex<()>,
+    mute_lock: Mutex<()>,
     paths: KovaPaths,
     inner: RwLock<DaemonInner>,
     voice: VoiceHandle,
@@ -376,6 +377,41 @@ pub struct DaemonCore {
     quit_tx: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
 }
 
+// Check before spawning the voice actor so startup never briefly opens a muted mic.
+fn saved_mute(path: &std::path::Path) -> bool {
+    !matches!(std::fs::symlink_metadata(path), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+}
+
+fn save_mute(path: &std::path::Path, muted: bool) -> std::io::Result<()> {
+    use std::io::ErrorKind;
+    if muted {
+        match std::fs::File::create_new(path) {
+            Ok(_) => Ok(()),
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => Ok(()),
+            Err(e) => Err(e),
+        }
+    } else {
+        match std::fs::remove_file(path) {
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+            result => result,
+        }
+    }
+}
+
+#[test]
+fn mute_survives_restart_until_explicitly_cleared() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("muted");
+    assert!(!saved_mute(&path));
+    for muted in [true, true, false, false] {
+        save_mute(&path, muted).unwrap();
+        assert_eq!(saved_mute(&path), muted);
+    }
+    std::fs::create_dir(&path).unwrap();
+    assert!(save_mute(&path, false).is_err());
+    assert!(saved_mute(&path));
+}
+
 impl DaemonCore {
     pub async fn run(paths: KovaPaths) -> Result<()> {
         let mut config = KovaConfig::load(&paths)?;
@@ -391,7 +427,13 @@ impl DaemonCore {
         let (notice_tx, mut notice_rx) = mpsc::unbounded_channel::<InternalNotice>();
         let (quit_tx, quit_rx) = tokio::sync::oneshot::channel::<()>();
 
-        let voice = VoiceHandle::spawn(config.clone(), voice_ev_tx);
+        let muted = saved_mute(&paths.state_dir.join("muted"));
+        let phase = if muted {
+            VoicePhase::Muted
+        } else {
+            VoicePhase::Listening
+        };
+        let voice = VoiceHandle::spawn_with_mute(config.clone(), voice_ev_tx, muted);
         let (audio_inputs, audio_outputs) = list_audio_devices();
         let monitors = list_monitors();
 
@@ -429,9 +471,9 @@ impl DaemonCore {
             memory_version: 0,
             timings: Default::default(),
             config: config.clone(),
-            phase: VoicePhase::Listening,
+            phase,
             listening: true,
-            muted: false,
+            muted,
             models_loaded: false,
             health: HealthMap {
                 voice: SubsystemHealth::ready("Starting..."),
@@ -483,15 +525,16 @@ impl DaemonCore {
             memory: Mutex::new(memory),
             memory_version: AtomicU64::new(0),
             review_lock: Mutex::new(()),
+            mute_lock: Mutex::new(()),
             paths: paths.clone(),
             inner: RwLock::new(DaemonInner {
                 timings: Default::default(),
                 brain_start: None,
                 speech_start: None,
                 config: config.clone(),
-                phase: VoicePhase::Listening,
+                phase,
                 listening: true,
-                muted: false,
+                muted,
                 models_loaded: false,
                 health: HealthMap::default(),
                 tracker: WorkerTracker::default(),
@@ -4118,12 +4161,22 @@ impl ControlHandler for DaemonCore {
                 self.ok_snap(None)
             }
             action @ (ControlRequest::ToggleMute | ControlRequest::SetMuted { .. }) => {
+                let _guard = self.mute_lock.lock().await;
+                let mut warning = None;
                 let muted = {
                     let mut inner = self.inner.write().await;
                     let muted = match action {
                         ControlRequest::SetMuted { muted } => muted,
                         _ => !inner.muted,
                     };
+                    if let Err(e) = save_mute(&self.paths.state_dir.join("muted"), muted) {
+                        if !muted {
+                            return ControlResponse::Error {
+                                message: format!("Could not clear microphone mute: {e}"),
+                            };
+                        }
+                        warning = Some(format!("Muted for this run only. Could not save mute: {e}"));
+                    }
                     inner.muted = muted;
                     if muted {
                         inner.follow_up_until_ms = None;
@@ -4135,6 +4188,9 @@ impl ControlHandler for DaemonCore {
                 }
                 self.voice.set_muted(muted).await;
                 self.publish_snapshot().await;
+                if let Some(message) = warning {
+                    return ControlResponse::Error { message };
+                }
                 self.ok_snap(None)
             }
             ControlRequest::ListenNow => {

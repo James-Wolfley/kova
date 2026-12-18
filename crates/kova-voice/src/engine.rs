@@ -152,6 +152,14 @@ pub struct VoiceHandle {
 
 impl VoiceHandle {
     pub fn spawn(config: KovaConfig, events: mpsc::Sender<VoiceEvent>) -> Self {
+        Self::spawn_with_mute(config, events, false)
+    }
+
+    pub fn spawn_with_mute(
+        config: KovaConfig,
+        events: mpsc::Sender<VoiceEvent>,
+        muted: bool,
+    ) -> Self {
         let (tx, rx) = mpsc::channel(64);
         let playback = PlaybackBuffer::new();
         let tts_cancel = Arc::new(AtomicBool::new(false));
@@ -160,7 +168,7 @@ impl VoiceHandle {
             playback: playback.clone(),
             tts_cancel: tts_cancel.clone(),
         };
-        tokio::spawn(run_voice_actor(config, rx, events, playback, tts_cancel));
+        tokio::spawn(run_voice_actor(config, rx, events, playback, tts_cancel, muted));
         handle
     }
 
@@ -944,9 +952,9 @@ async fn run_voice_actor(
     events: mpsc::Sender<VoiceEvent>,
     playback: PlaybackBuffer,
     tts_cancel: Arc<AtomicBool>,
+    mut muted: bool,
 ) {
     let mut listening = true;
-    let mut muted = false;
     let mic_busy = Arc::new(AtomicBool::new(false));
     let tts_engine: Arc<Mutex<Option<Arc<dyn TtsEngine>>>> = Arc::new(Mutex::new(None));
     let last_playback_ended_at: Arc<Mutex<Option<Instant>>> = Arc::new(Mutex::new(None));
@@ -1210,6 +1218,7 @@ async fn run_voice_actor(
                     }
                     VoiceCmd::SetMuted(m) => {
                         muted = m;
+                        follow_up_arm_at = None;
                         capturing = false;
                         command_audio.clear();
                         if muted {

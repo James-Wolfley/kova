@@ -42,12 +42,14 @@ jobs:
               $writer.WriteLine('{"op":"managed_brain","action":"status"}')
               $reply = $reader.ReadLine() | ConvertFrom-Json
               $managed = $reply.message | ConvertFrom-Json
-              if ($reply.kind -ne 'ok' -or $managed.supported -ne $false -or $managed.running -ne $false) {
+              if ($reply.kind -ne 'ok' -or $managed.supported -ne $true -or
+                  $managed.installed -ne $false -or $managed.running -ne $false -or
+                  $managed.selected -ne $false) {
                 throw 'Unexpected managed runtime status'
               }
               $writer.WriteLine('{"op":"managed_brain","action":"start"}')
               if (($reader.ReadLine() | ConvertFrom-Json).kind -ne 'error') {
-                throw 'Windows accepted a managed launch'
+                throw 'Windows started managed OpenCode without an installed runtime'
               }
             } finally {
               $pipe.Dispose()
