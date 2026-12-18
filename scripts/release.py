@@ -117,7 +117,7 @@ def check_prod(commit, version, key):
         raise ValueError("Expected a clean prod checkout")
     git("merge-base", "--is-ancestor", "HEAD", "refs/heads/main")
     workspace = tomllib.loads(git("show", "HEAD:Cargo.toml"))["workspace"]["package"]
-    if workspace["version"] != version:
+    if workspace["version"] != version or not STABLE.fullmatch(version):
         raise ValueError("Expected the prod workspace version")
     current = precedence(version)
     for tag in git("tag", "--list", "v*").splitlines():

@@ -136,11 +136,14 @@ pub struct Status {
     pub message: String,
 }
 
+// Set alongside the workspace version before building a public release.
+const NEW_INSTALL_CHANNEL: Channel = Channel::Dev;
+
 impl Default for Status {
     fn default() -> Self {
         Self {
-            channel: if dev_available() && !env!("CARGO_PKG_VERSION_PRE").is_empty() {
-                Channel::Dev
+            channel: if dev_available() {
+                NEW_INSTALL_CHANNEL
             } else {
                 Channel::Release
             },

@@ -65,8 +65,9 @@ same release. The Linux updater only downloads and verifies the executable.
 ## Preparing a signed release
 
 Ship only verified `prod` builds. Increase the workspace version using SemVer.
-Use `0.1.0-alpha.1`, `0.1.0-alpha.2` and then `0.1.0` for example.
-Dev accepts numbered `alpha`, `beta`, `dev` and `rc` suffixes. The signed
+Use plain versions such as `0.1.0`, `0.1.1` and `0.2.0` across both channels.
+Set `NEW_INSTALL_CHANNEL` in `crates/kova-app/src/updates/mod.rs` to match
+the intended GitHub release type. Dev follows GitHub's pre-release flag. The signed
 version must match the GitHub tag without its `v` prefix.
 Use a dedicated Ed25519 signing key kept outside the repository on
 the signing host. Obtain the public key independently. On the signing host,

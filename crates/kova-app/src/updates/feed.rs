@@ -28,12 +28,7 @@ struct Asset {
 }
 
 fn dev_version(v: &Version) -> bool {
-    v.build.is_empty()
-        && v.pre.as_str().split_once('.').is_some_and(|(kind, n)| {
-            matches!(kind, "dev" | "alpha" | "beta" | "rc")
-                && !n.is_empty()
-                && n.bytes().all(|b| b.is_ascii_digit())
-        })
+    v.build.is_empty() && v.pre.is_empty()
 }
 
 fn newest_dev(entries: &[Entry], name: &str) -> Option<Version> {
@@ -396,6 +391,10 @@ mod tests {
             entry("v2.0.0-alpha.1", true, true, "linux", "uploaded"),
             entry("v2.0.0-beta.1", false, false, "linux", "uploaded"),
             entry("v2.0.0", false, true, "linux", "uploaded"),
+            entry("v2.0.1", false, false, "linux", "uploaded"),
+            entry("v2.0.2", true, true, "linux", "uploaded"),
+            entry("v2.0.3", false, true, "linux", "starter"),
+            entry("v2.0.4", false, true, "other", "uploaded"),
             entry("v3.0.0-dev.8", false, true, "linux", "starter"),
             entry("v4.0.0-dev.8", false, true, "other", "uploaded"),
             entry("v5.0.0-dev.9+test", false, true, "linux", "uploaded")
@@ -403,7 +402,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             newest_dev(&rows, "linux").unwrap().to_string(),
-            "1.0.0-alpha.10"
+            "2.0.0"
         );
         assert!(newest_dev(&rows, "missing").is_none());
     }
@@ -566,11 +565,11 @@ mod tests {
         let mut preview = manifest.clone();
         preview["version"] = json!("1.2.3-alpha.1");
         let alpha = signed(&preview);
-        let tag = Version::parse("1.2.3-alpha.1").unwrap();
-        assert!(feed.verify_for(&alpha, 99, Some(&tag)).is_ok());
-        assert!(feed.verify_for(&good, 99, Some(&tag)).is_err());
+        let tag = Version::parse("1.2.3").unwrap();
+        assert!(feed.verify_for(&good, 99, Some(&tag)).is_ok());
+        assert!(feed.verify_for(&alpha, 99, Some(&tag)).is_err());
         assert!(
-            feed.verify_for(&alpha, 99, Some(&Version::parse("1.2.3-alpha.2").unwrap()))
+            feed.verify_for(&good, 99, Some(&Version::parse("1.2.4").unwrap()))
                 .is_err()
         );
         assert!(feed.verify(&alpha, 99).is_err());
