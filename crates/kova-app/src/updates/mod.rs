@@ -1,18 +1,71 @@
 mod feed;
+#[cfg(target_os = "linux")]
 mod install;
+#[cfg(any(windows, test))]
+mod portable;
+#[cfg(windows)]
+use portable as install;
+#[cfg(windows)]
+pub use portable::remember_executable;
 
 use anyhow::{Result, ensure};
 use feed::Feed;
 use kova_core::KovaPaths;
+use ring::digest::{Context as Hash, SHA256};
 use semver::Version;
 use serde::{Deserialize, Serialize};
 use std::{
     fs::{self, File},
-    io::Write,
-    path::Path,
+    io::{Read, Write},
+    path::{Path, PathBuf},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tempfile::NamedTempFile;
+
+pub(crate) fn target() -> String {
+    let platform = format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH);
+    #[cfg(windows)]
+    return format!("{platform}-{}", portable::backend());
+    #[cfg(not(windows))]
+    platform
+}
+
+fn state_dir(paths: &KovaPaths) -> Result<PathBuf> {
+    let dir = paths.state_dir.join("updates");
+    // Opting in for one portable copy must not opt in other installations.
+    #[cfg(windows)]
+    let dir = dir.join(portable::installation_id(&portable::running_root()?)?);
+    Ok(dir)
+}
+
+fn copy_hash(input: impl Read, mut output: impl Write, size: u64) -> Result<String> {
+    ensure!((1..=feed::MAX_SIZE).contains(&size), "Invalid file size");
+    let mut hash = Hash::new(&SHA256);
+    let mut input = input.take(size + 1);
+    let mut buf = [0; 65536];
+    let mut total = 0;
+    loop {
+        let n = input.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        total += n as u64;
+        hash.update(&buf[..n]);
+        output.write_all(&buf[..n])?;
+    }
+    ensure!(total == size, "File length mismatch");
+    Ok(hash
+        .finish()
+        .as_ref()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect())
+}
+
+fn digest(path: &Path) -> Result<String> {
+    let file = File::open(path)?;
+    copy_hash(&file, std::io::sink(), file.metadata()?.len())
+}
 
 #[derive(Clone, Copy, clap::Subcommand)]
 pub enum Action {
@@ -20,8 +73,11 @@ pub enum Action {
     Check,
     /// Recheck and install the latest stable release.
     Apply,
-    /// Restore the previous binary and turn off automatic updates.
+    /// Restore the previous release and turn off automatic updates.
     Rollback,
+    /// Repair an interrupted portable update in the current working directory.
+    #[cfg(windows)]
+    Recover,
     /// Choose off, daily checks or daily automatic installs.
     Schedule {
         mode: Mode,
@@ -66,12 +122,17 @@ fn write_atomic(dir: &Path, name: &str, bytes: &[u8]) -> Result<()> {
     temp.write_all(bytes)?;
     temp.as_file().sync_all()?;
     temp.persist(dir.join(name))?;
+    #[cfg(unix)]
     File::open(dir)?.sync_all()?;
     Ok(())
 }
 
 pub fn status(paths: &KovaPaths) -> Result<Status> {
-    match fs::read(paths.state_dir.join("updates/status.json")) {
+    status_in(&state_dir(paths)?)
+}
+
+fn status_in(dir: &Path) -> Result<Status> {
+    match fs::read(dir.join("status.json")) {
         Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Status::default()),
         Err(e) => Err(e.into()),
@@ -90,17 +151,47 @@ pub fn run(paths: &KovaPaths, action: Action) -> Result<String> {
 fn execute(paths: &KovaPaths, action: Option<Action>) -> Result<String> {
     if matches!(action, Some(Action::Status)) {
         return Ok(format!(
-            "Kova {} | feed configured: {}\n{}",
+            "Kova {} | {} | feed configured: {}\n{}",
             env!("CARGO_PKG_VERSION"),
+            target(),
             configured(),
             serde_json::to_string_pretty(&status(paths)?)?
         ));
     }
-    let dir = paths.state_dir.join("updates");
+    #[cfg(windows)]
+    let root = if matches!(action, Some(Action::Recover)) {
+        std::env::current_dir()?
+    } else {
+        portable::running_root()?
+    };
+    #[cfg(windows)]
+    let dir = paths
+        .state_dir
+        .join("updates")
+        .join(portable::installation_id(&root)?);
+    #[cfg(unix)]
+    let dir = state_dir(paths)?;
     fs::create_dir_all(&dir)?;
+    #[cfg(unix)]
     let lock = File::open(&dir)?;
+    #[cfg(windows)]
+    let lock = File::options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(dir.join("update.lock"))?;
     lock.try_lock()
         .map_err(|_| anyhow::anyhow!("Update operation already running"))?;
+    #[cfg(windows)]
+    {
+        if let Some(message) = portable::recover(&dir, &root)? {
+            return Ok(message.into());
+        }
+        if matches!(action, Some(Action::Recover)) {
+            return Ok("No pending update in the current folder".into());
+        }
+    }
     let mut state = status(paths)?;
     let action = match action {
         Some(action) => action,
@@ -125,7 +216,7 @@ fn execute(paths: &KovaPaths, action: Option<Action>) -> Result<String> {
             state.mode = Mode::Off;
             state.save(&dir)?;
             install::rollback(&dir, &path)?;
-            state.message = "Previous binary restored. Restart Kova and its service.".into();
+            state.message = "Previous release restored. Restart Kova and its service.".into();
             state.save(&dir)?;
             Ok(state.message)
         }
@@ -142,10 +233,14 @@ fn execute(paths: &KovaPaths, action: Option<Action>) -> Result<String> {
             result
         }
         Action::Status => unreachable!(),
+        #[cfg(windows)]
+        Action::Recover => unreachable!(),
     }
 }
 
 fn check(dir: &Path, apply: bool) -> Result<String> {
+    #[cfg(windows)]
+    install::ensure_current()?;
     let release = Feed::configured()?.latest()?;
     let current = Version::parse(env!("CARGO_PKG_VERSION"))?;
     let version = &release.version;
@@ -160,9 +255,11 @@ fn check(dir: &Path, apply: bool) -> Result<String> {
         return Ok(format!("Kova {version} is available"));
     }
     let path = install::installed()?;
-    let current = File::open("/proc/self/exe")?;
     let input = feed::download(&release.url, release.size, 600)?;
-    install::apply(dir, &path, &current, &release, input)?;
+    #[cfg(target_os = "linux")]
+    install::apply(dir, &path, &File::open("/proc/self/exe")?, &release, input)?;
+    #[cfg(windows)]
+    install::apply(dir, &path, &release, input, install::backend() == "cuda")?;
     Ok(format!(
         "Installed Kova {version}. Restart Kova and its service."
     ))
@@ -197,8 +294,8 @@ mod tests {
         let mut paths = KovaPaths::resolve();
         paths.state_dir = tmp.path().into();
         assert!(!status(&paths)?.due(u64::MAX));
-        let dir = paths.state_dir.join("updates");
-        fs::create_dir(&dir)?;
+        let dir = state_dir(&paths)?;
+        fs::create_dir_all(&dir)?;
         for mode in [Mode::Check, Mode::Install] {
             Status {
                 mode,

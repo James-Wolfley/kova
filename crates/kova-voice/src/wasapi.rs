@@ -11,10 +11,12 @@ use std::{
         mpsc,
     },
     thread,
-    time::{Duration, Instant},
+    time::Duration,
 };
 use tokio::sync::mpsc::Sender;
 
+pub(crate) use crate::playback::recovery::OutputTicket;
+use crate::playback::recovery::{StreamStatus, supervise};
 use crate::{CAPTURE_SAMPLE_RATE, PLAYBACK_SAMPLE_RATE, PlaybackBuffer, VoiceError};
 
 pub fn list_audio_devices() -> (Vec<String>, Vec<String>) {
@@ -123,115 +125,71 @@ impl Capture {
     }
 
     fn record(name: Option<String>, tx: Sender<Vec<f32>>, mic: bool) -> Result<Self, VoiceError> {
+        let open = move || -> Result<_, String> {
+            let (device, config) = endpoint(name.clone(), mic)?;
+            let tx = tx.clone();
+            let status = Arc::new(StreamStatus::default());
+            let input = status.clone();
+            let error = status.clone();
+            let channels = config.channels as usize;
+            let rate = config.sample_rate.0;
+            let stream = device
+                .build_input_stream(
+                    &config,
+                    move |data: &[f32], _| {
+                        input.active.store(true, Ordering::Relaxed);
+                        let mono: Vec<_> = data
+                            .chunks_exact(channels)
+                            .map(|frame| frame.iter().sum::<f32>() / channels as f32)
+                            .collect();
+                        let _ =
+                            tx.try_send(crate::resample_linear(&mono, rate, CAPTURE_SAMPLE_RATE));
+                    },
+                    move |err| {
+                        error.failed.store(true, Ordering::Relaxed);
+                        tracing::warn!("WASAPI capture: {err}");
+                    },
+                    None,
+                )
+                .map_err(|e| e.to_string())?;
+            stream.play().map_err(|e| e.to_string())?;
+            Ok((Some(stream), status))
+        };
+        let first_open = open.clone();
         Self::start(
             move || {
-                let (device, config) = endpoint(name, mic)?;
-                let channels = config.channels as usize;
-                let rate = config.sample_rate.0;
-                let stream = device
-                    .build_input_stream(
-                        &config,
-                        move |data: &[f32], _| {
-                            let mono: Vec<_> = data
-                                .chunks_exact(channels)
-                                .map(|frame| frame.iter().sum::<f32>() / channels as f32)
-                                .collect();
-                            let _ = tx.try_send(crate::resample_linear(
-                                &mono,
-                                rate,
-                                CAPTURE_SAMPLE_RATE,
-                            ));
-                        },
-                        |err| tracing::warn!("WASAPI capture: {err}"),
-                        None,
-                    )
-                    .map_err(|e| e.to_string())?;
-                stream.play().map_err(|e| e.to_string())?;
-                Ok(stream)
+                // The mic may already be absent at login or on an RDP reconnect.
+                // Keep retries on the same owner thread so mute joins them too.
+                Ok(first_open().unwrap_or_else(|err| {
+                    tracing::warn!("WASAPI capture unavailable, retrying: {err}");
+                    let status = Arc::new(StreamStatus::default());
+                    status.failed.store(true, Ordering::Relaxed);
+                    (None, status)
+                }))
             },
-            |_stream, stopped| {
-                // Capture has no reopen path, including after mute.
-                let _ = stopped.recv();
+            move |first, stopped| {
+                // Silent render endpoints legitimately produce no loopback packets.
+                supervise(
+                    first,
+                    |delay| {
+                        !matches!(
+                            stopped.recv_timeout(delay),
+                            Err(mpsc::RecvTimeoutError::Timeout)
+                        )
+                    },
+                    open,
+                    None,
+                    mic,
+                    || {},
+                );
             },
         )
-    }
-}
-
-// WASAPI may stop signalling buffers without reporting an error on RDP disconnect.
-// Each stream gets fresh flags so late callbacks cannot invalidate its replacement.
-#[derive(Default)]
-struct OutputStatus {
-    rendered: AtomicBool,
-    failed: AtomicBool,
-}
-
-const CHECK_INTERVAL: Duration = Duration::from_millis(250);
-const STALL_TIMEOUT: Duration = Duration::from_secs(2);
-const RETRY_INTERVAL: Duration = Duration::from_secs(1);
-
-fn supervise_output<T>(
-    mut current: (T, Arc<OutputStatus>),
-    mut stopping: impl FnMut(Duration) -> bool,
-    mut reopen: impl FnMut() -> Result<(T, Arc<OutputStatus>), String>,
-    generation: &AtomicU64,
-    interrupt: impl Fn(),
-) {
-    loop {
-        let (stream, status) = current;
-        let mut last_render = Instant::now();
-        loop {
-            if stopping(CHECK_INTERVAL) {
-                return;
-            }
-            if status.failed.load(Ordering::Relaxed) {
-                break;
-            }
-            if status.rendered.swap(false, Ordering::Relaxed) {
-                last_render = Instant::now();
-            } else if last_render.elapsed() >= STALL_TIMEOUT {
-                tracing::warn!("WASAPI output stopped requesting audio");
-                break;
-            }
-        }
-
-        // Don't replay a private reply on a different default endpoint.
-        generation.fetch_add(1, Ordering::SeqCst);
-        interrupt();
-        drop(stream);
-        loop {
-            if stopping(RETRY_INTERVAL) {
-                return;
-            }
-            match reopen() {
-                Ok(next) => {
-                    current = next;
-                    generation.fetch_add(1, Ordering::SeqCst);
-                    break;
-                }
-                Err(e) => tracing::debug!("WASAPI output still unavailable: {e}"),
-            }
-        }
     }
 }
 
 pub struct Playback {
     session: Session,
     generation: Arc<AtomicU64>,
-}
-
-// Even generations are live. A job queued before a disconnect must stay
-// invalid even if the default endpoint has already been replaced.
-pub struct OutputTicket(Arc<AtomicU64>, u64);
-
-impl OutputTicket {
-    pub fn valid(&self) -> bool {
-        self.1.is_multiple_of(2) && self.0.load(Ordering::SeqCst) == self.1
-    }
-}
-
-fn interrupt_output(buffer: &PlaybackBuffer, cancel: &AtomicBool) {
-    cancel.store(true, Ordering::SeqCst);
-    buffer.clear_immediately();
 }
 
 impl Playback {
@@ -244,10 +202,11 @@ impl Playback {
         let flag = generation.clone();
         let first_buffer = buffer.clone();
         let first_name = name.clone();
+        buffer.reset_endpoint();
         let session = Session::start(
             move || Self::open(first_buffer, first_name),
             move |first, stopped| {
-                supervise_output(
+                supervise(
                     first,
                     |delay| {
                         !matches!(
@@ -257,11 +216,12 @@ impl Playback {
                     },
                     || {
                         // Drop cues and any final samples queued during cancellation.
-                        buffer.clear_immediately();
+                        buffer.reset_endpoint();
                         Self::open(buffer.clone(), name.clone())
                     },
-                    &flag,
-                    || interrupt_output(&buffer, &cancel),
+                    Some(&flag),
+                    true,
+                    || buffer.interrupt(&cancel),
                 )
             },
         )?;
@@ -281,8 +241,8 @@ impl Playback {
     fn open(
         buffer: PlaybackBuffer,
         name: Option<String>,
-    ) -> Result<(Stream, Arc<OutputStatus>), String> {
-        let status = Arc::new(OutputStatus::default());
+    ) -> Result<(Stream, Arc<StreamStatus>), String> {
+        let status = Arc::new(StreamStatus::default());
         let render = status.clone();
         let error = status.clone();
         let (device, config) = endpoint(name, false)?;
@@ -295,7 +255,7 @@ impl Playback {
             .build_output_stream(
                 &config,
                 move |out: &mut [f32], _| {
-                    render.rendered.store(true, Ordering::Relaxed);
+                    render.active.store(true, Ordering::Relaxed);
                     let step = PLAYBACK_SAMPLE_RATE as usize;
                     samples.resize((phase + out.len() / channels * step) / rate, 0.0);
                     buffer.read_into(&mut samples);
@@ -324,80 +284,5 @@ impl Playback {
     pub fn shutdown(&mut self) {
         self.session.shutdown();
         self.generation.fetch_or(1, Ordering::SeqCst);
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn interruption_releases_drain_and_rejects_late_audio() {
-        use crate::AudioSink;
-        let buffer = PlaybackBuffer::new();
-        let cancel = Arc::new(AtomicBool::new(false));
-        buffer.begin_utterance();
-        buffer.push_samples(&[0.5; 100], &cancel).unwrap();
-        buffer.finish_utterance();
-        interrupt_output(&buffer, &cancel);
-        assert!(cancel.load(Ordering::SeqCst));
-        assert!(!buffer.is_playing());
-        assert!(buffer.push_samples(&[0.5], &cancel).is_err());
-        buffer.wait_until_drained(&cancel);
-        let mut samples = [1.0; 100];
-        buffer.read_into(&mut samples);
-        assert_eq!(samples, [0.0; 100]);
-    }
-
-    #[test]
-    fn invalidation_interrupts_once_and_retries_until_replaced() {
-        let generation = Arc::new(AtomicU64::new(0));
-        let queued = OutputTicket(generation.clone(), 0);
-        let offline = OutputTicket(generation.clone(), 1);
-        let failed = Arc::new(OutputStatus::default());
-        failed.failed.store(true, Ordering::Relaxed);
-        let interrupted = AtomicBool::new(false);
-        let mut attempts = 0;
-        assert!(queued.valid());
-        supervise_output(
-            ((), failed),
-            |_| generation.load(Ordering::SeqCst) == 2,
-            || {
-                assert!(interrupted.load(Ordering::SeqCst));
-                assert!(!queued.valid() && !offline.valid());
-                attempts += 1;
-                match attempts {
-                    1 => Err("device missing".into()),
-                    2 => Ok(((), Arc::new(OutputStatus::default()))),
-                    _ => panic!("unexpected open"),
-                }
-            },
-            &generation,
-            || assert!(!interrupted.swap(true, Ordering::SeqCst)),
-        );
-        assert_eq!(attempts, 2);
-        assert!(!queued.valid() && !offline.valid());
-        assert!(OutputTicket(generation, 2).valid());
-    }
-
-    #[test]
-    fn silent_stall_is_detected_and_shutdown_interrupts_backoff() {
-        let generation = AtomicU64::new(0);
-        let status = Arc::new(OutputStatus::default());
-        status.rendered.store(true, Ordering::Relaxed);
-        supervise_output(
-            ((), status),
-            |delay| {
-                if delay == RETRY_INTERVAL {
-                    return true;
-                }
-                thread::sleep(delay);
-                false
-            },
-            || panic!("shutdown must prevent reopen"),
-            &generation,
-            || {},
-        );
-        assert_eq!(generation.load(Ordering::SeqCst), 1);
     }
 }

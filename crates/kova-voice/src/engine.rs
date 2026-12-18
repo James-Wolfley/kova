@@ -113,6 +113,7 @@ enum VoiceCmd {
     SetMuted(bool),
     ListenNow,
     Speak {
+        epoch: u64,
         text: String,
         polite: bool,
         purpose: SpeechPurpose,
@@ -235,8 +236,7 @@ impl VoiceHandle {
     }
 
     pub fn cancel_speech(&self) {
-        self.tts_cancel.store(true, Ordering::SeqCst);
-        self.playback.clear_immediately();
+        self.playback.interrupt(&self.tts_cancel);
     }
 
     pub async fn speak(&self, text: String, polite: bool) -> Result<(), String> {
@@ -261,6 +261,7 @@ impl VoiceHandle {
         let (done_tx, done_rx) = oneshot::channel();
         self.tx
             .send(VoiceCmd::Speak {
+                epoch: self.playback.epoch(),
                 text,
                 polite,
                 purpose,
@@ -285,6 +286,7 @@ pub fn inspect_models(cfg: &KovaConfig) -> Vec<ModelAssetStatus> {
 }
 
 struct SpeechJob {
+    epoch: u64,
     #[cfg(windows)]
     output: Option<crate::wasapi::OutputTicket>,
     req: SpeakRequest,
@@ -300,14 +302,10 @@ fn load_cloned_voice_profile(paths: &KovaPaths, id: &str) -> Option<ClonedVoiceP
             .voices_dir()
             .join("presets")
             .join(format!("{}.json", preset.slug));
-        let raw = std::fs::read_to_string(meta).ok()?;
-        let prof = serde_json::from_str::<ClonedVoiceProfile>(&raw).ok()?;
-        return prof.wav_path.is_file().then_some(prof);
+        return ClonedVoiceProfile::load(&meta);
     }
     let meta = paths.voices_dir().join(format!("{id}.json"));
-    let raw = std::fs::read_to_string(meta).ok()?;
-    let prof = serde_json::from_str::<ClonedVoiceProfile>(&raw).ok()?;
-    prof.wav_path.is_file().then_some(prof)
+    ClonedVoiceProfile::load(&meta)
 }
 
 /// Ensures a built-in Female/Male preset WAV is downloaded, normalized to studio loudness,
@@ -972,7 +970,10 @@ async fn run_voice_actor(
                 // Polite speech waits briefly until mic is quiet (up to 6s).
                 if job.polite {
                     let deadline = Instant::now() + Duration::from_secs(6);
-                    while mic_busy.load(Ordering::Relaxed) && Instant::now() < deadline {
+                    while playback.epoch() == job.epoch
+                        && mic_busy.load(Ordering::Relaxed)
+                        && Instant::now() < deadline
+                    {
                         tokio::time::sleep(Duration::from_millis(80)).await;
                     }
                 }
@@ -985,9 +986,6 @@ async fn run_voice_actor(
                     continue;
                 }
 
-                tts_cancel.store(false, Ordering::SeqCst);
-                // Validate after resetting cancellation so a later disconnect
-                // always reaches the active synthesizer.
                 #[cfg(windows)]
                 if !job.output.is_some_and(|ticket| ticket.valid()) {
                     if let Some(done) = job.done {
@@ -995,9 +993,16 @@ async fn run_voice_actor(
                     }
                     continue;
                 }
+                if !playback.begin_if_current(job.epoch, &tts_cancel) {
+                    if let Some(done) = job.done {
+                        let _ = done.send(Ok(()));
+                    }
+                    continue;
+                }
                 stop_cmd_cancel.store(false, Ordering::SeqCst);
-                playback.begin_utterance();
-                let _ = events.send(VoiceEvent::PhaseChanged(VoicePhase::Speaking)).await;
+                let _ = events
+                    .send(VoiceEvent::PhaseChanged(VoicePhase::Speaking))
+                    .await;
 
                 let req = job.req;
                 let pb = playback.clone();
@@ -1014,8 +1019,8 @@ async fn run_voice_actor(
                         Ok(engine) => engine.synthesize_stream(&req, &pb, &cancel),
                         Err(e) => Err(VoiceError::Tts(e.clone())),
                     };
-                    pb.finish_utterance();
                     if out.is_ok() {
+                        pb.finish_utterance();
                         pb.wait_until_drained(&cancel);
                     }
                     out
@@ -1023,6 +1028,9 @@ async fn run_voice_actor(
                 .await
                 .unwrap_or_else(|e| Err(VoiceError::Tts(e.to_string())));
 
+                if res.is_err() {
+                    playback.synthesis_failed();
+                }
                 let completed_cleanly = res.is_ok() && !tts_cancel.load(Ordering::SeqCst);
                 *last_playback_ended_at.lock().unwrap_or_else(|e| e.into_inner()) =
                     Some(Instant::now());
@@ -1120,6 +1128,7 @@ async fn run_voice_actor(
     // Capture turn state.
     let mut wake_pcm: Vec<f32> = Vec::with_capacity(2560);
     let mut stop_pcm: Vec<f32> = Vec::with_capacity(2560);
+    let mut stop_window = None;
     let mut vad_pcm: Vec<f32> = Vec::with_capacity(1024);
     let mut capturing = false;
     let mut capture_grace_ms: u64 = config.voice.wake_grace_ms;
@@ -1204,8 +1213,7 @@ async fn run_voice_actor(
                         capturing = false;
                         command_audio.clear();
                         if muted {
-                            tts_cancel.store(true, Ordering::SeqCst);
-                            playback.clear_immediately();
+                            playback.interrupt(&tts_cancel);
                             #[cfg(any(windows, feature = "pipewire"))]
                             {
                                 rt.stop_capture();
@@ -1240,8 +1248,7 @@ async fn run_voice_actor(
                     }
                     VoiceCmd::ListenNow => {
                         if !muted && listening {
-                            tts_cancel.store(true, Ordering::SeqCst);
-                            playback.clear_immediately();
+                            playback.interrupt(&tts_cancel);
                             if config.voice.cue_enabled {
                                 playback.push_immediate(&synthesize_cue(
                                     CueKind::CaptureStart,
@@ -1264,8 +1271,8 @@ async fn run_voice_actor(
                             let _ = events.send(VoiceEvent::PhaseChanged(VoicePhase::Capturing)).await;
                         }
                     }
-                    VoiceCmd::Speak { text, polite, purpose, done } => {
-                        if muted {
+                    VoiceCmd::Speak { epoch, text, polite, purpose, done } => {
+                        if muted || epoch != playback.epoch() {
                             if let Some(d) = done {
                                 let _ = d.send(Ok(()));
                             }
@@ -1304,6 +1311,7 @@ async fn run_voice_actor(
                             .unwrap_or_else(|_| SpeakRequest::simple(String::new(), String::new(), false));
                             let _ = speech_tx
                                 .send(SpeechJob {
+                                    epoch,
                                     #[cfg(windows)]
                                     output,
                                     req, polite, purpose, done,
@@ -1356,8 +1364,7 @@ async fn run_voice_actor(
                         config = new_cfg;
                         if output_mode_changed || tts_engine_changed {
                             if !config.output_mode.speaks_aloud() {
-                                tts_cancel.store(true, Ordering::SeqCst);
-                                playback.clear_immediately();
+                                playback.interrupt(&tts_cancel);
                                 let (th, _) = load_tts_backend(&config, &tts_engine);
                                 last_tts_health = th;
                                 let _ = events
@@ -1368,8 +1375,7 @@ async fn run_voice_actor(
                                     })
                                     .await;
                             } else if last_models_loaded || tts_engine_changed {
-                                tts_cancel.store(true, Ordering::SeqCst);
-                                playback.clear_immediately();
+                                playback.interrupt(&tts_cancel);
                                 let cfg_for_load = config.clone();
                                 let engine_ref = tts_engine.clone();
                                 let (th, loaded) = tokio::task::spawn_blocking(move || {
@@ -1438,8 +1444,7 @@ async fn run_voice_actor(
                                     p.shutdown();
                                     #[cfg(windows)]
                                     {
-                                        tts_cancel.store(true, Ordering::SeqCst);
-                                        playback.clear_immediately();
+                                        playback.interrupt(&tts_cancel);
                                     }
                                 }
                                 if let Ok(p) = Playback::spawn(
@@ -1485,8 +1490,7 @@ async fn run_voice_actor(
                                     )))
                                     .await;
                             } else {
-                                tts_cancel.store(true, Ordering::SeqCst);
-                                playback.clear_immediately();
+                                playback.interrupt(&tts_cancel);
                                 capturing = false;
                                 follow_up_arm_at = None;
                                 ambient_recording = false;
@@ -1536,8 +1540,7 @@ async fn run_voice_actor(
                         }
                     }
                     VoiceCmd::RecordVoiceSample { id, name, wav_path } => {
-                        tts_cancel.store(true, Ordering::SeqCst);
-                        playback.clear_immediately();
+                        playback.interrupt(&tts_cancel);
                         capturing = false;
                         follow_up_arm_at = None;
                         ambient_recording = false;
@@ -1601,8 +1604,7 @@ async fn run_voice_actor(
                         }
                     }
                     VoiceCmd::ReloadTts => {
-                        tts_cancel.store(true, Ordering::SeqCst);
-                        playback.clear_immediately();
+                        playback.interrupt(&tts_cancel);
                         let cfg_for_load = config.clone();
                         let engine_ref = tts_engine.clone();
                         let (th, loaded) = tokio::task::spawn_blocking(move || {
@@ -1720,9 +1722,19 @@ async fn run_voice_actor(
                 // cuts TTS + interrupts the Brain turn immediately without triggering wake capture.
                 let recording_any_sample =
                     enrolling_speaker.is_some() || recording_voice_sample.is_some();
-                let is_playing_now = playback.is_playing();
+                let window = if recording_any_sample { None } else { playback.stop_window() };
+                if window != stop_window {
+                    stop_window = window;
+                    stop_pcm.clear();
+                    // The previous utterance may have ended exactly on a KWS
+                    // chunk boundary, leaving detector history but no PCM.
+                    #[cfg(feature = "onnx")]
+                    if let Some(det) = rt.stop_kws_detector.as_mut() {
+                        det.reset();
+                    }
+                }
                 let mut stopped_by_command = false;
-                if !recording_any_sample && is_playing_now {
+                if let Some(_utterance) = window {
                     stop_pcm.extend_from_slice(&samples);
                     #[cfg(feature = "onnx")]
                     while stop_pcm.len() >= crate::wake_vad_stt::WakeWordDetector::CHUNK_SAMPLES {
@@ -1734,10 +1746,10 @@ async fn run_voice_actor(
                             .as_mut()
                             .and_then(|det| det.process_samples(&chunk))
                         {
+                            if !playback.spoken_stop(_utterance, &tts_cancel, &stop_cmd_cancel) {
+                                break;
+                            }
                             info!(phrase = %stop_hit, "Spoken stop command detected (stopping speech)");
-                            stop_cmd_cancel.store(true, Ordering::SeqCst);
-                            tts_cancel.store(true, Ordering::SeqCst);
-                            playback.clear_immediately();
                             wake_pcm.clear();
                             stop_pcm.clear();
                             capturing = false;
@@ -1755,14 +1767,6 @@ async fn run_voice_actor(
                                 .await;
                             stopped_by_command = true;
                             break;
-                        }
-                    }
-                } else if !stop_pcm.is_empty() {
-                    stop_pcm.clear();
-                    #[cfg(feature = "onnx")]
-                    if let Some(det) = rt.stop_kws_detector.as_mut() {
-                        if det.samples_since_reset() > 0 {
-                            det.reset();
                         }
                     }
                 }
@@ -1811,16 +1815,14 @@ async fn run_voice_actor(
                             // Ambient barge-in only: silently stop TTS so the user's speech
                             // flows directly into the rolling ambient stream without clipping.
                             info!(wake = %hit, "Ambient barge-in (stopping speech)");
-                            tts_cancel.store(true, Ordering::SeqCst);
-                            playback.clear_immediately();
+                            playback.interrupt(&tts_cancel);
                             continue;
                         }
 
                         if crate::ending::named_control(&hit) {
                             info!(phrase = %hit, "Named voice dismissal");
                             follow_up_arm_at = None;
-                            tts_cancel.store(true, Ordering::SeqCst);
-                            playback.clear_immediately();
+                            playback.interrupt(&tts_cancel);
                             wake_pcm.clear();
                             let _ = events.send(VoiceEvent::SpeechStopRequested { phrase: hit }).await;
                             break;
@@ -1828,8 +1830,7 @@ async fn run_voice_actor(
                         info!(wake = %hit, "Wake word detected");
                         let was_speaking = playback.is_playing();
                         // Instant wake-word barge-in!
-                        tts_cancel.store(true, Ordering::SeqCst);
-                        playback.clear_immediately();
+                        playback.interrupt(&tts_cancel);
                         if !was_speaking && config.voice.cue_enabled {
                             playback.push_immediate(&synthesize_cue(
                                 CueKind::CaptureStart,

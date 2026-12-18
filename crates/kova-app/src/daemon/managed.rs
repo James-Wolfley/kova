@@ -1,26 +1,26 @@
 use super::*;
 use anyhow::ensure;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", all(windows, target_arch = "x86_64")))]
 use anyhow::Context;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", all(windows, target_arch = "x86_64")))]
 use kova_core::BrainConfig;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", all(windows, target_arch = "x86_64")))]
 use kova_opencode::{installer, managed::ManagedRuntime};
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", all(windows, target_arch = "x86_64")))]
 use std::path::Path;
 use std::path::PathBuf;
 
 pub(super) const ID: &str = "@managed";
 
-#[cfg(not(target_os = "linux"))]
-const UNSUPPORTED: &str = "Managed OpenCode requires Linux. Pair an OpenCode server instead.";
+#[cfg(not(any(target_os = "linux", all(windows, target_arch = "x86_64"))))]
+const UNSUPPORTED: &str = "Managed OpenCode requires Linux or Windows x64. Pair an OpenCode server instead.";
 
 pub(super) fn selected(config: &KovaConfig) -> bool {
     config.brain.connection_id.as_deref() == Some(ID)
 }
 
 fn project(paths: &KovaPaths) -> PathBuf {
-    paths.data_dir.join("managed/assistant")
+    paths.data_dir.join("managed").join("assistant")
 }
 
 pub(super) fn validate(config: &KovaConfig, paths: &KovaPaths) -> Result<()> {
@@ -28,7 +28,7 @@ pub(super) fn validate(config: &KovaConfig, paths: &KovaPaths) -> Result<()> {
         config.connection(ID).is_none() && config.target.connection_id.as_deref() != Some(ID),
         "Managed OpenCode is reserved for the Brain"
     );
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", all(windows, target_arch = "x86_64"))))]
     ensure!(!selected(config), UNSUPPORTED);
     if selected(config) {
         ensure!(
@@ -47,7 +47,7 @@ pub(super) fn notebook(paths: &KovaPaths, managed: bool) -> Result<Notebook> {
     }))
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", all(windows, target_arch = "x86_64")))]
 fn switch(config: &mut KovaConfig, paths: &KovaPaths, enable: bool) -> Result<()> {
     if selected(config) == enable {
         return Ok(());
@@ -73,7 +73,7 @@ fn switch(config: &mut KovaConfig, paths: &KovaPaths, enable: bool) -> Result<()
     validate(config, paths)
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", all(windows, target_arch = "x86_64")))]
 #[derive(Default)]
 pub(super) struct Supervisor {
     child: Option<ManagedRuntime>,
@@ -85,7 +85,7 @@ pub(super) struct Supervisor {
     closing: bool,
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", all(windows, target_arch = "x86_64")))]
 impl Supervisor {
     async fn stop(&mut self) {
         if let Some(mut child) = self.child.take() {
@@ -99,12 +99,12 @@ impl Supervisor {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", all(windows, target_arch = "x86_64")))]
 async fn verified(root: PathBuf) -> Result<PathBuf> {
     tokio::task::spawn_blocking(move || installer::current(&root)).await?
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", all(windows, target_arch = "x86_64"))))]
 impl DaemonCore {
     pub(super) async fn managed_request(
         &self,
@@ -130,10 +130,10 @@ impl DaemonCore {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", all(windows, target_arch = "x86_64")))]
 impl DaemonCore {
     fn runtime_dir(&self) -> PathBuf {
-        self.paths.data_dir.join("runtime/opencode")
+        self.paths.data_dir.join("runtime").join("opencode")
     }
 
     async fn select_mode(&self, enable: bool) -> Result<()> {
@@ -188,12 +188,17 @@ impl DaemonCore {
         }
     }
 
-    async fn launch(&self, state: &mut Supervisor, binary: &Path) -> Result<()> {
-        let root = self.paths.data_dir.join("managed");
-        let child = ManagedRuntime::start(binary, &root).await?;
+    async fn launch(&self, state: &mut Supervisor) -> Result<()> {
+        let child = installer::start(&self.paths.data_dir).await?;
+        state.installed = Some(true);
         let bind = self.inner.read().await.config.brain.mcp_bind.clone();
         init_or_adopt_brain_project(&project(&self.paths), &bind, true)?;
         self.select_mode(true).await?;
+        self.attach_managed(state, child).await;
+        Ok(())
+    }
+
+    async fn attach_managed(&self, state: &mut Supervisor, child: ManagedRuntime) {
         let client = child.client();
         state.child = Some(child);
         state.started = Some(Instant::now());
@@ -210,6 +215,63 @@ impl DaemonCore {
         }
         self.sync_memory().await;
         self.publish_snapshot().await;
+    }
+
+    async fn upgrade_managed(&self, state: &mut Supervisor, source: Option<&Path>) -> Result<()> {
+        let runtime = self.runtime_dir();
+        ensure!(
+            selected(&self.inner.read().await.config) && state.child.is_some(),
+            "Start the managed Brain before upgrading"
+        );
+        ensure!(
+            installer::upgrade_available(&runtime),
+            "No tested managed OpenCode upgrade available"
+        );
+        // Stage while the current server is available. Recheck idleness after I/O.
+        let staged = installer::stage_release(&runtime, source).await?;
+        let _send = self.brain_send.try_lock().context("Brain is busy")?;
+        let client = state
+            .child
+            .as_ref()
+            .context("Managed Brain stopped")?
+            .client();
+        let directory = project(&self.paths);
+        let sessions = tokio::time::timeout(
+            Duration::from_secs(10),
+            client.list_sessions(Some(directory.to_str().context("Invalid assistant path")?)),
+        )
+        .await?
+        .map_err(|_| anyhow::anyhow!("Cannot check managed history"))?;
+        let history: Vec<_> = sessions.into_iter().map(|s| s.id).collect();
+        ensure!(client.sessions_idle().await?, "Managed OpenCode is busy");
+        let session = {
+            let inner = self.inner.read().await;
+            ensure!(
+                selected(&inner.config)
+                    && inner.quiet()
+                    && !inner.approvals.iter().any(|a| a.connection_id == ID),
+                "Finish the current turn before upgrading"
+            );
+            inner.config.brain.session_id.clone()
+        };
+        self.detach_managed().await;
+        state.stop().await;
+        state.attempts = 0;
+        state.retry = None;
+        let result =
+            installer::upgrade(&self.paths.data_dir, staged, session.as_deref(), &history).await;
+        let child = match result {
+            Ok(child) => child,
+            Err(err) => {
+                // Normal startup also retries any interrupted recovery.
+                let child = installer::start(&self.paths.data_dir)
+                    .await
+                    .context("Managed upgrade failed and recovery needs attention")?;
+                self.attach_managed(state, child).await;
+                return Err(err.context("Managed upgrade failed. Restarted the verified runtime"));
+            }
+        };
+        self.attach_managed(state, child).await;
         Ok(())
     }
 
@@ -235,17 +297,18 @@ impl DaemonCore {
                 self.sync_memory().await;
                 self.publish_snapshot().await;
             }
+            "upgrade" => {
+                self.upgrade_managed(state, source.as_deref().map(Path::new))
+                    .await?
+            }
             "start" | "install" => {
                 ensure!(state.child.is_none(), "Managed OpenCode is already running");
                 let root = self.runtime_dir();
                 state.installed = None;
-                let binary = if action == "install" {
-                    installer::install(&root, source.as_deref().map(Path::new)).await?
-                } else {
-                    verified(root).await?
-                };
-                state.installed = Some(true);
-                self.launch(state, &binary).await?;
+                if action == "install" {
+                    installer::install(&root, source.as_deref().map(Path::new)).await?;
+                }
+                self.launch(state).await?;
             }
             _ => anyhow::bail!("Unknown managed Brain action"),
         }
@@ -271,8 +334,9 @@ impl DaemonCore {
             "project": project(&self.paths),
             "installed": state.installed.unwrap_or(false),
             "running": state.child.is_some(),
+            "upgrade_available": state.child.is_some() && installer::upgrade_available(&self.runtime_dir()),
             "error": state.error,
-            "download": cfg!(all(target_os="linux", target_arch="x86_64", target_env="gnu")),
+            "download": cfg!(all(target_arch="x86_64", any(windows, all(target_os="linux", target_env="gnu")))),
         });
         ControlResponse::Ok {
             message: Some(status.to_string()),
@@ -321,13 +385,11 @@ impl DaemonCore {
     }
 
     async fn manage_start(&self, state: &mut Supervisor) -> Result<()> {
-        let binary = verified(self.runtime_dir()).await;
-        state.installed = Some(binary.is_ok());
-        self.launch(state, &binary?).await
+        self.launch(state).await
     }
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(all(test, any(target_os = "linux", all(windows, target_arch = "x86_64"))))]
 mod tests {
     use super::*;
 

@@ -6,7 +6,7 @@ import sys
 from pathlib import Path
 
 sys.dont_write_bytecode = True
-from release import check_metadata, digest, linux_version, public_key, sign
+from release import PIN, ROOT, check_metadata, digest, linux_version, public_key, sign
 
 
 def main():
@@ -18,10 +18,11 @@ def main():
     args = parser.parse_args()
     try:
         check_metadata(args.url, args.days)
+        if public_key(args.key) == (ROOT / PIN).read_text().strip():
+            raise ValueError("Use scripts/release.py for the production key")
         binary = args.binary.resolve(strict=True)
         sha = digest(binary)
         target, version = linux_version(binary)
-        public_key(args.key)
         print(sign(args.key, target, version, binary.stat().st_size, sha, args.url, args.days))
     except (OSError, ValueError, subprocess.CalledProcessError) as error:
         parser.error(str(error))

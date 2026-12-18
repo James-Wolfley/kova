@@ -424,6 +424,7 @@ pub struct StreamingAudioDecoder {
     sample_rate: u32,
     bits_per_sample: u16,
     pcm_carry: Vec<u8>,
+    aligned_blocks: bool,
 }
 
 impl StreamingAudioDecoder {
@@ -438,6 +439,7 @@ impl StreamingAudioDecoder {
             sample_rate: default_rate,
             bits_per_sample: 16,
             pcm_carry: Vec::new(),
+            aligned_blocks: false,
         }
     }
 
@@ -514,11 +516,28 @@ impl StreamingAudioDecoder {
         self.decode_chunk(bytes)
     }
 
+    /// Fish uses 44.1 kHz input. Whole 40 ms blocks map to exactly 960
+    /// output samples, keeping both interpolation and gain independent of
+    /// HTTP fragmentation. Flush the final partial block at EOF.
+    pub(crate) fn align_blocks(&mut self) {
+        self.aligned_blocks = true;
+    }
+
+    pub(crate) fn finish(&mut self) -> Result<Vec<f32>, String> {
+        self.aligned_blocks = false;
+        self.decode_chunk(&[])
+    }
+
     fn decode_chunk(&mut self, bytes: &[u8]) -> Result<Vec<f32>, String> {
         self.pcm_carry.extend_from_slice(bytes);
         let bytes_per_sample = (self.bits_per_sample as usize / 8).max(2);
         let frame_bytes = bytes_per_sample * self.channels.max(1) as usize;
-        let usable = (self.pcm_carry.len() / frame_bytes) * frame_bytes;
+        let block_bytes = if self.aligned_blocks && matches!(self.sample_rate, 44_100 | 24_000) {
+            frame_bytes * (self.sample_rate as usize / 25)
+        } else {
+            frame_bytes
+        };
+        let usable = (self.pcm_carry.len() / block_bytes) * block_bytes;
         if usable == 0 {
             return Ok(Vec::new());
         }
@@ -536,6 +555,21 @@ impl StreamingAudioDecoder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fish_resampling_preserves_phase_and_tail_across_odd_reads() {
+        let raw: Vec<_> = (0..9137_i16).flat_map(i16::to_le_bytes).collect();
+        let mut decoder = StreamingAudioDecoder::new(44_100);
+        decoder.align_blocks();
+        let mut pcm = Vec::new();
+        for chunk in raw.chunks(17) {
+            pcm.extend(decoder.push(chunk).unwrap());
+        }
+        assert_eq!(pcm.len(), 5 * 960);
+        pcm.extend(decoder.finish().unwrap());
+        let expected = StreamingAudioDecoder::new(44_100).push(&raw).unwrap();
+        assert_eq!(pcm, expected);
+    }
 
     #[test]
     fn wav_roundtrip_and_streaming_decoder_handle_provisional_headers() {

@@ -180,7 +180,7 @@ async fn download_spec(
                 fs::create_dir_all(parent).map_err(|e| e.to_string())?;
             }
             let part = part_path(&target);
-            download_file_resumable(
+            let bytes = download_file_resumable(
                 &client,
                 src.url,
                 src.github_asset_header,
@@ -194,6 +194,11 @@ async fn download_spec(
                 },
             )
             .await?;
+            if let Some(expected) = spec.pinned_size()
+                && bytes != expected
+            {
+                return Err(format!("{}: received {bytes} bytes, expected {expected}", spec.id));
+            }
             fs::rename(&part, &target).map_err(|e| {
                 format!("failed to finalize {}: {e}", target.display())
             })?;
@@ -468,12 +473,8 @@ pub fn list_cloned_voices(voices_dir: &Path) -> Vec<ClonedVoiceProfile> {
             if path.extension().and_then(|e| e.to_str()) != Some("json") {
                 continue;
             }
-            if let Ok(raw) = fs::read_to_string(&path) {
-                if let Ok(profile) = serde_json::from_str::<ClonedVoiceProfile>(&raw) {
-                    if profile.wav_path.is_file() {
-                        list.push(profile);
-                    }
-                }
+            if let Some(profile) = ClonedVoiceProfile::load(&path) {
+                list.push(profile);
             }
         }
     }

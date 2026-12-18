@@ -1,8 +1,11 @@
 pub mod client;
-#[cfg(target_os = "linux")]
+pub mod compatibility;
+#[cfg(any(target_os = "linux", windows))]
 pub mod installer;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 pub mod managed;
+#[cfg(windows)]
+mod windows;
 pub mod pairing;
 pub mod tracker;
 pub mod watcher;

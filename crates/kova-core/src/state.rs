@@ -211,6 +211,19 @@ pub struct ClonedVoiceProfile {
     pub duration_secs: f32,
 }
 
+impl ClonedVoiceProfile {
+    /// A copied voice library can contain absolute paths from another machine.
+    /// Prefer the paired WAV beside its metadata, including preset: IDs.
+    pub fn load(meta: &std::path::Path) -> Option<Self> {
+        let mut profile: Self = serde_json::from_slice(&std::fs::read(meta).ok()?).ok()?;
+        let sibling = meta.with_extension("wav");
+        if sibling.is_file() {
+            profile.wav_path = sibling;
+        }
+        profile.wav_path.is_file().then_some(profile)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct NativeEngineStatus {
     pub s2_installed: bool,

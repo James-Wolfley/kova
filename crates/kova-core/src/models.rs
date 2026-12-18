@@ -59,6 +59,13 @@ pub struct ModelSpec {
 }
 
 impl ModelSpec {
+    /// The Fish and Qwen entries use fixed Hugging Face revisions with exact
+    /// LFS sizes. Other catalog entries can be estimates.
+    pub fn pinned_size(&self) -> Option<u64> {
+        (self.id.starts_with("fish_s2_") || self.id.starts_with("qwen3_"))
+            .then_some(self.expected_bytes)
+    }
+
     pub fn target_path(&self, models_dir: &Path) -> PathBuf {
         if self.rel_path.is_empty() {
             models_dir.to_path_buf()
@@ -69,7 +76,9 @@ impl ModelSpec {
 
     pub fn is_installed(&self, models_dir: &Path) -> bool {
         match self.archive {
-            ModelArchive::SingleFile => self.target_path(models_dir).is_file(),
+            ModelArchive::SingleFile => self.target_path(models_dir).metadata().is_ok_and(|m| {
+                m.is_file() && self.pinned_size().is_none_or(|bytes| bytes == m.len())
+            }),
             ModelArchive::TarBz2Strip1 => {
                 let dir = self.target_path(models_dir);
                 if self.sentinel_file.is_empty() {
@@ -299,7 +308,7 @@ pub const MODEL_CATALOG: &[ModelSpec] = &[
         expected_bytes: 291_150_624,
         sources: &[ModelSourceFile {
             filename: "qwen3-tts/qwen-tokenizer-12hz-Q8_0.gguf",
-            url: "https://huggingface.co/Serveurperso/Qwen3-TTS-GGUF/resolve/main/qwen-tokenizer-12hz-Q8_0.gguf",
+            url: "https://huggingface.co/Serveurperso/Qwen3-TTS-GGUF/resolve/b7ee2e8c7459c3bea99da23e3d178125a7d1713c/qwen-tokenizer-12hz-Q8_0.gguf",
             github_asset_header: false,
         }],
     },
@@ -314,7 +323,7 @@ pub const MODEL_CATALOG: &[ModelSpec] = &[
         expected_bytes: 2_079_448_256,
         sources: &[ModelSourceFile {
             filename: "qwen3-tts/qwen-talker-1.7b-base-Q8_0.gguf",
-            url: "https://huggingface.co/Serveurperso/Qwen3-TTS-GGUF/resolve/main/qwen-talker-1.7b-base-Q8_0.gguf",
+            url: "https://huggingface.co/Serveurperso/Qwen3-TTS-GGUF/resolve/b7ee2e8c7459c3bea99da23e3d178125a7d1713c/qwen-talker-1.7b-base-Q8_0.gguf",
             github_asset_header: false,
         }],
     },
@@ -329,7 +338,7 @@ pub const MODEL_CATALOG: &[ModelSpec] = &[
         expected_bytes: 2_042_834_304,
         sources: &[ModelSourceFile {
             filename: "qwen3-tts/qwen-talker-1.7b-customvoice-Q8_0.gguf",
-            url: "https://huggingface.co/Serveurperso/Qwen3-TTS-GGUF/resolve/main/qwen-talker-1.7b-customvoice-Q8_0.gguf",
+            url: "https://huggingface.co/Serveurperso/Qwen3-TTS-GGUF/resolve/b7ee2e8c7459c3bea99da23e3d178125a7d1713c/qwen-talker-1.7b-customvoice-Q8_0.gguf",
             github_asset_header: false,
         }],
     },
@@ -344,7 +353,7 @@ pub const MODEL_CATALOG: &[ModelSpec] = &[
         expected_bytes: 2_042_833_824,
         sources: &[ModelSourceFile {
             filename: "qwen3-tts/qwen-talker-1.7b-voicedesign-Q8_0.gguf",
-            url: "https://huggingface.co/Serveurperso/Qwen3-TTS-GGUF/resolve/main/qwen-talker-1.7b-voicedesign-Q8_0.gguf",
+            url: "https://huggingface.co/Serveurperso/Qwen3-TTS-GGUF/resolve/b7ee2e8c7459c3bea99da23e3d178125a7d1713c/qwen-talker-1.7b-voicedesign-Q8_0.gguf",
             github_asset_header: false,
         }],
     },
@@ -359,7 +368,7 @@ pub const MODEL_CATALOG: &[ModelSpec] = &[
         expected_bytes: 12_217_872,
         sources: &[ModelSourceFile {
             filename: "fish-s2/tokenizer.json",
-            url: "https://huggingface.co/rodrigomt/s2-pro-gguf/resolve/main/tokenizer.json",
+            url: "https://huggingface.co/rodrigomt/s2-pro-gguf/resolve/a7320690b5585b03b20ed6484b55926f3015f48d/tokenizer.json",
             github_asset_header: false,
         }],
     },
@@ -374,7 +383,7 @@ pub const MODEL_CATALOG: &[ModelSpec] = &[
         expected_bytes: 5_630_037_088,
         sources: &[ModelSourceFile {
             filename: "fish-s2/s2-pro-q8_0.gguf",
-            url: "https://huggingface.co/rodrigomt/s2-pro-gguf/resolve/main/s2-pro-q8_0.gguf",
+            url: "https://huggingface.co/rodrigomt/s2-pro-gguf/resolve/a7320690b5585b03b20ed6484b55926f3015f48d/s2-pro-q8_0.gguf",
             github_asset_header: false,
         }],
     },
@@ -389,7 +398,7 @@ pub const MODEL_CATALOG: &[ModelSpec] = &[
         expected_bytes: 4_525_266_528,
         sources: &[ModelSourceFile {
             filename: "fish-s2/s2-pro-q6_k.gguf",
-            url: "https://huggingface.co/rodrigomt/s2-pro-gguf/resolve/main/s2-pro-q6_k.gguf",
+            url: "https://huggingface.co/rodrigomt/s2-pro-gguf/resolve/a7320690b5585b03b20ed6484b55926f3015f48d/s2-pro-q6_k.gguf",
             github_asset_header: false,
         }],
     },
@@ -404,7 +413,7 @@ pub const MODEL_CATALOG: &[ModelSpec] = &[
         expected_bytes: 4_031_183_968,
         sources: &[ModelSourceFile {
             filename: "fish-s2/s2-pro-q5_k_m.gguf",
-            url: "https://huggingface.co/rodrigomt/s2-pro-gguf/resolve/main/s2-pro-q5_k_m.gguf",
+            url: "https://huggingface.co/rodrigomt/s2-pro-gguf/resolve/a7320690b5585b03b20ed6484b55926f3015f48d/s2-pro-q5_k_m.gguf",
             github_asset_header: false,
         }],
     },
@@ -419,7 +428,7 @@ pub const MODEL_CATALOG: &[ModelSpec] = &[
         expected_bytes: 3_566_165_088,
         sources: &[ModelSourceFile {
             filename: "fish-s2/s2-pro-q4_k_m.gguf",
-            url: "https://huggingface.co/rodrigomt/s2-pro-gguf/resolve/main/s2-pro-q4_k_m.gguf",
+            url: "https://huggingface.co/rodrigomt/s2-pro-gguf/resolve/a7320690b5585b03b20ed6484b55926f3015f48d/s2-pro-q4_k_m.gguf",
             github_asset_header: false,
         }],
     },

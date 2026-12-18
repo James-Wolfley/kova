@@ -33,7 +33,7 @@ mod setup;
 mod system;
 mod tasks;
 use crate::voice_preview;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 mod update_page;
 mod providers;
 use library::*;
@@ -793,12 +793,12 @@ fn detail_pane(state: &UiState, k: &Kit, overlays: &mut Vec<El>, width: f32) -> 
         NavPage::Skills => skills_page(state, k, inner),
         NavPage::Diagnostics => diagnostics_page(state, k, inner),
         NavPage::Advanced => advanced_page(state, k, inner),
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         NavPage::Updates => update_page::view_updates(state, k, inner),
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", windows)))]
         NavPage::Updates => inner.child(section_card(
             "Kova updates",
-            vec![hint("Automatic updates and rollback are available on Linux only.", k)],
+            vec![hint("Automatic updates and rollback are available on Linux and Windows.", k)],
             k,
         )),
         NavPage::Appearance => appearance_page(state, k, overlays, inner),
@@ -3305,7 +3305,9 @@ fn voice_page(state: &UiState, k: &Kit, overlays: &mut Vec<El>, mut page: El) ->
             tts_rows.push(setting_row(
                 "Vulkan executable",
                 if snap.native_engines.qwen_tts_installed {
-                    "Native Vulkan qwen-tts-server installed in ~/.local/share/kova/bin."
+                    "Kova found the qwen-tts-server executable."
+                } else if cfg!(windows) {
+                    "See windows.md and run python install-tts-engines.py qwen."
                 } else {
                     "Run ./scripts/build-tts-engines.sh qwen to compile the native Vulkan binary."
                 },
@@ -3479,7 +3481,7 @@ fn voice_page(state: &UiState, k: &Kit, overlays: &mut Vec<El>, mut page: El) ->
                 if snap.native_engines.s2_installed {
                     "Kova found the s2 executable."
                 } else if cfg!(windows) {
-                    "Install s2.exe in Kova's bin folder or on PATH."
+                    "See windows.md for the Fish Audio Research License and s2.exe setup."
                 } else {
                     "Run ./scripts/build-tts-engines.sh s2 to compile the native Vulkan binary."
                 },

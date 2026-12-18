@@ -16,7 +16,7 @@ native-voice = ["kova-voice/native"]
 windows-voice = ["kova-voice/onnx"]
 ui = ["dep:rune", "dep:rune-kit", "dep:rune-theme-opencode", "dep:ksni"]
 
-[target.'cfg(target_os = "linux")'.dependencies]
+[target.'cfg(any(target_os = "linux", windows))'.dependencies]
 ring = "0.17"
 semver = "1"
 

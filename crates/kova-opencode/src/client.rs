@@ -21,7 +21,7 @@ pub struct OpenCodeClient {
 }
 
 impl OpenCodeClient {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     pub(crate) fn managed(port: u16, password: String) -> Result<Self, reqwest::Error> {
         Ok(Self {
             http: reqwest::Client::builder()
@@ -270,7 +270,13 @@ impl OpenCodeClient {
         connection_id: &str,
         directory: Option<&str>,
     ) -> ConnectionInventory {
-        let projects = match self.list_projects().await {
+        let projects = async {
+            self.check_compatibility().await?;
+            self.list_projects().await.map_err(|_| {
+                OpenCodeError::Protocol("Cannot read OpenCode V2 projects from /api/project".into())
+            })
+        };
+        let projects = match projects.await {
             Ok(p) => p,
             Err(e) => {
                 return ConnectionInventory {
@@ -288,9 +294,15 @@ impl OpenCodeClient {
             .or_else(|| projects.first().map(|p| p.path.as_str()));
         let sessions = match self.list_sessions(effective_dir).await {
             Ok(v) => v,
-            Err(e) => {
-                tracing::warn!(connection = connection_id, dir = ?effective_dir, error = %e, "list_sessions failed");
-                Vec::new()
+            Err(_) => {
+                return ConnectionInventory {
+                    connection_id: connection_id.to_string(),
+                    connected: false,
+                    last_error: Some(
+                        "Cannot read OpenCode V2 history from /api/session. Check the server version and pairing.".into(),
+                    ),
+                    ..Default::default()
+                };
             }
         };
         let agents = match self.list_agents(effective_dir).await {

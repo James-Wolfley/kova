@@ -38,6 +38,11 @@ for part in rustup cargo/bin cargo/git cargo/registry sherpa-onnx; do
     fi
 done
 if [[ $platform == windows ]]; then
+    notices="target/notices/windows-$backend/THIRD-PARTY-NOTICES.txt"
+    if [[ -e $notices || -L $notices ]]; then
+        [[ -f $notices && ! -L $notices ]] || { echo "Invalid notices file" >&2; exit 1; }
+        install -Dm644 "$notices" "$src/$notices"
+    fi
     cross=$(realpath -m "${CROSS_TOOLS:-target/cross-tools}")
     scan+=(--build-root "$cross")
     if [[ -d $cross ]]; then

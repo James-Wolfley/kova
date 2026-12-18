@@ -188,6 +188,71 @@ mod tests {
     };
     use serde_json::json;
 
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "runs the trusted CPU package at KOVA_TEST_WINDOWS_CPU_ZIP"]
+    fn signed_portable_update_and_live_rollback() -> Result<()> {
+        use super::super::{digest, now, portable};
+        use std::{fs, path::PathBuf, process::Command};
+
+        let zip = PathBuf::from(std::env::var_os("KOVA_TEST_WINDOWS_CPU_ZIP").unwrap());
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join("app");
+        let state = temp.path().join("state");
+        fs::create_dir(&root)?;
+        let dir = state
+            .join("updates")
+            .join(portable::installation_id(&root)?);
+        fs::create_dir_all(&dir)?;
+        let exe = root.join("kova.exe");
+        fs::copy(std::env::current_exe()?, &exe)?;
+        let old = digest(&exe)?;
+        let mut archive = zip::ZipArchive::new(fs::File::open(&zip)?)?;
+        for name in [
+            "onnxruntime.dll",
+            "onnxruntime_providers_shared.dll",
+            "sherpa-onnx-c-api.dll",
+            "sherpa-onnx-cxx-api.dll",
+        ] {
+            std::io::copy(
+                &mut archive.by_name(name)?,
+                &mut fs::File::create(root.join(name))?,
+            )?;
+        }
+        let key = Ed25519KeyPair::from_seed_unchecked(&[5; 32]).unwrap();
+        let url = "https://localhost/";
+        let feed = Feed {
+            url: https(url)?,
+            key: key.public_key().as_ref().try_into().unwrap(),
+        };
+        let payload = serde_json::to_vec(&json!({
+            "schema":"kova-release-v1","version":"1.2.3","target":target_name(),
+            "expires":now()+3600,"size":zip.metadata()?.len(),"sha256":digest(&zip)?,"url":url
+        }))?;
+        let signed = serde_json::to_vec(&json!({
+            "payload": STANDARD.encode(&payload),
+            "signature": STANDARD.encode(key.sign(&payload))
+        }))?;
+        let release = feed.verify(&signed, now())?;
+        portable::remember_executable();
+        portable::apply(&dir, &root, &release, fs::File::open(zip)?, false)?;
+        assert_ne!(digest(&exe)?, old);
+        assert!(
+            Command::new(&exe)
+                .current_dir(&root)
+                .env("KOVA_STATE_DIR", state)
+                .env("KOVA_CONFIG_DIR", temp.path().join("config"))
+                .env("KOVA_RUNTIME_DIR", temp.path().join("runtime"))
+                .env("KOVA_DATA_DIR", temp.path().join("data"))
+                .args(["update", "rollback"])
+                .status()?
+                .success()
+        );
+        assert_eq!(digest(&exe)?, old);
+        assert!(!root.join("install-tts-engines.py").exists());
+        Ok(())
+    }
+
     #[test]
     fn only_allow_github_release_redirects() {
         let first = https(&format!(

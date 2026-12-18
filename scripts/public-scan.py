@@ -40,17 +40,37 @@ def patterns(args):
     return needles
 
 
+# Public CI directory in the upstream static library and two adjacent
+# accessibility bus object names. Only exempt the generic path marker.
+PUBLIC = {
+    b"/home/": (b"", b"/home/runner/work/sherpa-onnx/sherpa-onnx/"),
+    b"/root/": (b"/org/a11y/atspi/accessible", b"/root/org/a11y/atspi/accessible/"),
+}
+
+
 def scan(stream, needles):
-    overlap = max(map(len, needles)) - 1
+    behind = max(len(left) for left, _ in PUBLIC.values())
+    ahead = max(max(map(len, needles)), max(len(right) for _, right in PUBLIC.values()))
     tail = b""
     offset = 0
-    while chunk := stream.read(2**20):
+    start = 0
+    while True:
+        chunk = stream.read(2**20)
         data = tail + chunk.lower()
+        end = max(start, len(data) - ahead) if chunk else len(data)
         for needle, kind in needles.items():
-            at = data.find(needle)
-            if at >= 0:
+            at = data.find(needle, start)
+            while 0 <= at < end:
+                if kind == "private path" and needle in PUBLIC:
+                    left, right = PUBLIC[needle]
+                    if data.endswith(left, 0, at) and data.startswith(right, at):
+                        at = data.find(needle, at + 1)
+                        continue
                 raise ValueError(f"{kind} at byte {offset - len(tail) + at}")
-        tail = data[-overlap:]
+        if not chunk:
+            break
+        start = min(end, behind)
+        tail = data[end - start:]
         offset += len(chunk)
     if not offset:
         raise ValueError("empty artifact")

@@ -38,6 +38,13 @@ file into place. Rollback checks both the installed digest and the backup digest
 This protects against damaged backups. A local account with write access to
 both the backup and the receipt can also replace the installed binary directly.
 
+On Windows the signed ZIP covers `LICENSE` and `THIRD-PARTY-NOTICES.txt`.
+Kova tracks both as data, verifies installed and backup hashes before rollback,
+and restores the previous files or their absence. Older updaters may reject
+the additional ZIP entries. If that happens, install the full verified ZIP in
+a new folder. On Linux, download both texts alongside the binary from the
+same release. The Linux updater only downloads and verifies the executable.
+
 ## Preparing a signed release
 
 Ship only verified `prod` builds. Each release needs a higher stable workspace
@@ -57,27 +64,52 @@ key or a trusted manual reinstall.
 
 Use Linux x86-64 with Python 3.11+, OpenSSL 3+ and `llvm-readobj`.
 Follow the [isolated build instructions](../scripts/public-build.md) for
-Linux Vulkan and Windows CPU, Vulkan and CUDA. Review [third-party
-notices](third-party.md) for each package. After
-testing all four builds, record their hashes. Set `VERIFIED_SHA` to the full
+Linux Vulkan and Windows CPU, Vulkan and CUDA. Use the initial builds to
+prepare and review the [third-party index and notices](third-party.md) for
+each target. Combine the reviewed index and full required texts into a
+single `THIRD-PARTY-NOTICES.txt` per target. Keep these files outside Git:
+
+```text
+target/notices/linux-vulkan/THIRD-PARTY-NOTICES.txt
+target/notices/windows-cpu/THIRD-PARTY-NOTICES.txt
+target/notices/windows-vulkan/THIRD-PARTY-NOTICES.txt
+target/notices/windows-cuda/THIRD-PARTY-NOTICES.txt
+```
+
+Rebuild each Windows ZIP with its reviewed file in place. The Windows
+packagers include the repository `LICENSE` and pick up the matching notice
+file when present. Development builds may omit notices. Production staging
+requires both files, checks the bundled license against the checkout and
+rejects empty, blank or invalid UTF-8 text. Limits are 64 KiB for `LICENSE`
+and 16 MiB for the notices. Check the final contents against each build's
+dependency list. The scripts cannot verify legal completeness.
+
+Test all four final builds, scan the Linux texts and record six hashes.
+Transfer the builds, Linux notices and trusted checksum list to the signer
+using the same relative paths. Set `VERIFIED_SHA` to the full
 commit you tested, `VERSION` to the workspace version without `v`, and
 `SIGNING_KEY` to your private key file. Run the staging command from a clean
 `prod` checkout at that commit. Add `--private-user` for each additional
 build account whose name the privacy scan should reject.
 
 ```sh
-sha256sum target/public/linux-vulkan/kova \
+python3 scripts/public-scan.py LICENSE target/notices/linux-vulkan/THIRD-PARTY-NOTICES.txt
+sha256sum LICENSE target/notices/linux-vulkan/THIRD-PARTY-NOTICES.txt \
+  target/public/linux-vulkan/kova \
   target/public/windows-{cpu,vulkan,cuda}/kova-windows-x64-*.zip > target/verified.sha256
 python3 scripts/release.py --verified-commit "$VERIFIED_SHA" \
   --version "$VERSION" --checksums target/verified.sha256 --key "$SIGNING_KEY"
 ```
 
-The script runs the trusted Linux binary with `--version`. It creates four
-artifacts and four signed manifests under `target/releases/v$VERSION/`.
+The script runs the trusted Linux binary with `--version`. It stages four
+builds, four signed manifests and the separate Linux `LICENSE` and
+`THIRD-PARTY-NOTICES.txt` under `target/releases/v$VERSION/`. The two Linux
+texts have verified checksums during staging and remain outside the signed
+manifest. The standalone `release-manifest.py` helper rejects the production key.
 Create a draft GitHub release tagged `v$VERSION` on the corresponding public
-source snapshot. Attach all eight files unchanged and any required third-party
-notices. Check the names and hashes before publishing it as the latest stable
-release. The script never tags, uploads or publishes.
+source snapshot. Attach all ten files unchanged. Check the names and hashes
+before publishing it as the latest stable release. The script never tags,
+uploads or publishes.
 
 The signed payload binds the target, version, URL, size, SHA-256 and expiry.
 Manifests expire after 30 days by default. Plan to refresh them before expiry

@@ -19,12 +19,50 @@ normal and build dependencies of `kova-app`. It excludes dev-only edges.
 Cargo can include extra feature dependencies and build tools. The index
 cannot identify everything linked into an executable.
 
-Review `REVIEW` entries, Rune's pinned source and component licenses, and
-any nested notices. Resolve `OR` choices and satisfy every `AND` term.
-For MPL-2.0 components such as `option-ext`, provide the corresponding
-covered source or tell recipients where to obtain it, including any changes.
-Collect required copyright, license and NOTICE texts in `THIRD-PARTY-NOTICES.txt`.
-Preserve upstream attribution. The index alone does not satisfy these terms.
+## Collect Rust license and notice texts
+
+Run `scripts/notices.py` for the same build. It uses the index's offline
+dependency graph, verifies cached `.crate` archives against `Cargo.lock`
+and reads Rune files from the pinned Git commit. It collects conventional
+license, copyright, NOTICE and font files recursively. Identical texts share
+a numbered reference. Some archives include notices for optional code or
+test assets. Check which ones apply to the download.
+
+```sh
+python3 scripts/notices.py linux --draft > target/linux-notices-draft.txt
+```
+
+The default command withholds output if it detects missing texts. `--draft`
+allows a marked copy for review. Both modes scan the complete text with
+`scripts/public-scan.py` before printing. Pass repeated `--forbid` and
+`--build-root` arguments for additional private identifiers and build paths.
+Check the exit status. Shell redirection can leave an empty file on failure.
+
+For each reported gap, put the exact reviewed UTF-8 text in
+`target/notice-inputs/NAME-VERSION.txt`. Include upstream copyright lines.
+The current cache lacks the following files. The links use the repository
+revisions recorded in each crate's `.cargo_vcs_info.json`:
+
+* `taffy-0.15.1.txt`: [Taffy's MIT license](https://github.com/DioxusLabs/taffy/tree/0064bd54cbe38bf1d8bcd6ec6ab0704d45fb048a).
+* `thrift-0.17.0.txt`: [Apache Thrift's NOTICE](https://github.com/apache/thrift/tree/60655d2de79e973b89fab52af82f9628d4843b0f).
+* Linux only, `cookie-factory-0.3.3.txt`: [cookie-factory's MIT license](https://github.com/rust-bakery/cookie-factory/tree/d36b805dbd7dd65f2df947235c5bcc573afe2c76).
+
+```sh
+python3 scripts/notices.py linux --supplements target/notice-inputs > target/THIRD-PARTY-NOTICES.txt
+```
+
+Review all `REVIEW` entries in the index. The collector uses filenames and
+length to flag likely gaps. It cannot validate supplements or identify
+every source header or missing NOTICE. `Standard/Apache-2.0` and
+`Standard/BSL-1.0` reference known copies of those terms by SHA-256 from
+the build graph when a crate omits them. Verify upstream notices separately,
+resolve `OR` choices and satisfy every `AND` term. Check Rune's component
+licenses and assets against the pinned checkout.
+
+For MPL-2.0 components such as `option-ext`, verify that recipients can
+obtain the covered source at the versioned download URL in the notices.
+If the build used changes, provide that exact source and update the link.
+Hold the download until these checks and the native review below are complete.
 
 ## Check the files being distributed
 
@@ -41,6 +79,9 @@ Preserve upstream attribution. The index alone does not satisfy these terms.
 * Keep the Microsoft Visual C++ runtime and GPU drivers as system prerequisites.
   SDK acceptance for building does not grant blanket redistribution rights.
 
+Append required native notices and run
+`python3 scripts/public-scan.py target/THIRD-PARTY-NOTICES.txt target/linux-attribution.md`
+with the matching index and any additional private identifiers.
 Manually include the reviewed index, notices and Kova license before hashing
 the final archive. Check the final contents. Packaging scripts do not add
 these files automatically.

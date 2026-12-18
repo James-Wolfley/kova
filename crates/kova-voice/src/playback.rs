@@ -8,6 +8,9 @@ use std::time::Duration;
 use crate::cue::PLAYBACK_SAMPLE_RATE;
 use crate::error::VoiceError;
 
+#[cfg(any(windows, test))]
+pub(crate) mod recovery;
+
 /// Default queue limit for engines without a known generation bound.
 const MAX_BUFFER_SAMPLES: usize = PLAYBACK_SAMPLE_RATE as usize * 30;
 /// Allow even very slow SNAC generation to finish before draining (under 10 MiB of PCM).
@@ -24,6 +27,8 @@ pub trait AudioSink: Send + Sync {
     /// For producers that emit fixed-size chunks, measure their cadence before playback.
     /// Offline renderers can consume samples immediately.
     fn measure_cadence(&self, _max_samples: usize) {}
+    /// HTTP reads can split one generated burst into many immediate deliveries.
+    fn measure_http_cadence(&self) {}
     /// Push PCM samples; blocks with backpressure if the buffer is full, or returns
     /// `VoiceError::Cancelled` if cancelled.
     fn push_samples(&self, samples: &[f32], cancel: &Arc<AtomicBool>) -> Result<(), VoiceError>;
@@ -34,6 +39,9 @@ pub trait AudioSink: Send + Sync {
 #[derive(Debug)]
 struct SharedQueue {
     samples: VecDeque<f32>,
+    cues: VecDeque<f32>,
+    utterance: u64,
+    started: bool,
     /// True while an utterance is actively being produced (prebuffer gate applies).
     producing: bool,
     /// True once prebuffer threshold is reached (or utterance finished) and audio is flowing.
@@ -53,6 +61,9 @@ impl Default for SharedQueue {
     fn default() -> Self {
         Self {
             samples: VecDeque::with_capacity(PLAYBACK_SAMPLE_RATE as usize * 4),
+            cues: VecDeque::new(),
+            utterance: 0,
+            started: false,
             producing: false,
             draining: false,
             prebuffer_target: PREBUFFER_SAMPLES,
@@ -68,6 +79,7 @@ impl Default for SharedQueue {
 
 #[derive(Debug, Default)]
 struct Cadence {
+    http: Option<HttpCadence>,
     times: Option<(std::time::Instant, std::time::Instant)>,
     first_count: usize,
     produced: usize,
@@ -75,8 +87,50 @@ struct Cadence {
     recent_cost: f64,
 }
 
+/// No generation cap is known for local HTTP helpers. Wait for sustained
+/// real-time delivery, EOF or queue capacity. Ignore startup and the entire
+/// first burst, which can include seconds of server-side prebuffer.
+#[derive(Debug, Default)]
+struct HttpCadence {
+    burst: Option<std::time::Instant>,
+    intervals: VecDeque<(Duration, usize)>,
+}
+
+impl HttpCadence {
+    fn ready(&mut self, now: std::time::Instant, count: usize, buffered: usize) -> bool {
+        let start = self.burst.get_or_insert(now);
+        // Group loopback fragments. Four intervals must span at least
+        // 200 ms even when the server sends very small packets.
+        if now - *start >= Duration::from_millis(60) {
+            if self.intervals.len() == 4 {
+                self.intervals.pop_front();
+            }
+            self.intervals.push_back((now - *start, 0));
+            *start = now;
+        }
+        if let Some((_, samples)) = self.intervals.back_mut() {
+            *samples += count;
+        }
+        if self.intervals.len() < 2 {
+            return false;
+        }
+        let elapsed: Duration = self.intervals.iter().map(|i| i.0).sum();
+        let audio: usize = self.intervals.iter().map(|i| i.1).sum();
+        let gap = self.intervals.iter().map(|i| i.0).max().unwrap();
+        let rate = PLAYBACK_SAMPLE_RATE as f64;
+        // Allow minor scheduling jitter, and retain a whole delivery gap
+        // plus a margin for uneven bursts before letting playback start.
+        audio >= PLAYBACK_SAMPLE_RATE as usize / 5
+            && elapsed.as_secs_f64() * rate <= audio as f64 * 1.02
+            && buffered as f64 >= gap.as_secs_f64() * rate * 1.25
+    }
+}
+
 impl Cadence {
-    fn ready(&mut self, now: std::time::Instant, count: usize) -> bool {
+    fn ready(&mut self, now: std::time::Instant, count: usize, buffered: usize) -> bool {
+        if let Some(http) = &mut self.http {
+            return http.ready(now, count, buffered);
+        }
         // Exclude loading and prefill. Cost is seconds of work per second of PCM.
         self.produced += count;
         let Some((first, previous)) = self.times else {
@@ -102,7 +156,29 @@ impl Cadence {
         // whole delivery interval for discrete chunks. Early EOS opens the gate.
         let remaining = self.max_samples.saturating_sub(self.produced);
         let needed = remaining as f64 * (cost - 1.0) + cost * self.first_count as f64;
-        self.produced as f64 >= needed
+        buffered as f64 >= needed
+    }
+}
+
+impl SharedQueue {
+    fn stop_window(&self) -> Option<u64> {
+        (self.started && (self.producing || !self.samples.is_empty())).then_some(self.utterance)
+    }
+
+    fn observe_delivery(&mut self, now: std::time::Instant, count: usize) {
+        let Some(cadence) = &mut self.cadence else {
+            return;
+        };
+        // Keep measuring during playback. After a slowdown, only unplayed
+        // samples can cover the remaining deficit.
+        let ready = cadence.ready(now, count, self.samples.len() + count);
+        if !self.draining {
+            self.prebuffer_target = match (ready, self.underruns) {
+                (true, 0) => PREBUFFER_SAMPLES,
+                (true, 1) => REBUFFER_SAMPLES,
+                _ => self.queue_limit,
+            };
+        }
     }
 }
 
@@ -133,10 +209,31 @@ impl PlaybackBuffer {
         self.playing.load(Ordering::Relaxed)
     }
 
+    /// A wake word can interrupt loading, but stop phrases only apply once
+    /// the output callback has taken speech from this utterance.
+    pub(crate) fn stop_window(&self) -> Option<u64> {
+        let q = self.inner.0.lock().unwrap_or_else(|e| e.into_inner());
+        q.stop_window()
+    }
+
+    pub(crate) fn epoch(&self) -> u64 {
+        self.epoch.load(Ordering::SeqCst)
+    }
+
     /// Marks the start of a new streaming utterance (enables prebuffering).
     pub fn begin_utterance(&self) {
+        self.begin_if_current(self.epoch(), &AtomicBool::new(false));
+    }
+
+    pub(crate) fn begin_if_current(&self, epoch: u64, cancel: &AtomicBool) -> bool {
         let (lock, _) = &*self.inner;
         let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if self.epoch() != epoch {
+            return false;
+        }
+        cancel.store(false, Ordering::SeqCst);
+        q.utterance = q.utterance.wrapping_add(1);
+        q.started = false;
         q.producing = true;
         q.underruns = 0;
         q.cadence = None;
@@ -146,14 +243,67 @@ impl PlaybackBuffer {
             q.draining = false;
         }
         self.playing.store(true, Ordering::Relaxed);
+        true
     }
 
     /// Immediately cancels and clears queued audio with a 64-sample smooth fade-out.
     pub fn clear_immediately(&self) {
-        self.epoch.fetch_add(1, Ordering::SeqCst);
+        self.clear(None, None);
+    }
+
+    pub(crate) fn interrupt(&self, cancel: &AtomicBool) {
+        self.clear(Some(cancel), None);
+    }
+
+    #[cfg(any(feature = "onnx", test))]
+    pub(crate) fn spoken_stop(
+        &self,
+        window: u64,
+        cancel: &AtomicBool,
+        spoken: &AtomicBool,
+    ) -> bool {
+        self.clear(Some(cancel), Some((window, spoken)))
+    }
+
+    #[cfg(any(windows, test))]
+    pub(crate) fn reset_endpoint(&self) {
+        let mut q = self.inner.0.lock().unwrap_or_else(|e| e.into_inner());
+        q.cues.clear();
+        q.last_sample = 0.0;
+        q.fade_remaining = 0;
+        self.discard_speech(&mut q);
+    }
+
+    fn clear(&self, cancel: Option<&AtomicBool>, stop: Option<(u64, &AtomicBool)>) -> bool {
         let (lock, cvar) = &*self.inner;
         let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
+        // Recognition runs outside this lock and can outlive its utterance.
+        if let Some((window, spoken)) = stop {
+            if q.stop_window() != Some(window) {
+                return false;
+            }
+            spoken.store(true, Ordering::SeqCst);
+        }
+        if let Some(cancel) = cancel {
+            cancel.store(true, Ordering::SeqCst);
+        }
+        self.epoch.fetch_add(1, Ordering::SeqCst);
+        q.cues.clear();
+        self.discard_speech(&mut q);
+        cvar.notify_all();
+        true
+    }
+
+    pub(crate) fn synthesis_failed(&self) {
+        let (lock, cvar) = &*self.inner;
+        let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.discard_speech(&mut q);
+        cvar.notify_all();
+    }
+
+    fn discard_speech(&self, q: &mut SharedQueue) {
         q.samples.clear();
+        q.started = false;
         q.queue_limit = MAX_BUFFER_SAMPLES;
         q.cadence = None;
         q.producing = false;
@@ -164,7 +314,6 @@ impl PlaybackBuffer {
             q.fade_remaining = FADE_SAMPLES;
         }
         self.playing.store(false, Ordering::Relaxed);
-        cvar.notify_all();
     }
 
     /// Enqueues a short non-streaming sound (such as the soft capture cue) immediately.
@@ -174,8 +323,7 @@ impl PlaybackBuffer {
         }
         let (lock, _) = &*self.inner;
         let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
-        q.samples.extend(samples.iter().copied());
-        q.draining = true;
+        q.cues.extend(samples.iter().copied());
     }
 
     /// Waits until all queued audio finishes draining (or `cancel` trips).
@@ -216,9 +364,18 @@ impl PlaybackBuffer {
         }
 
         let mut i = 0;
+        while i < out.len() {
+            let Some(sample) = q.cues.pop_front() else {
+                break;
+            };
+            out[i] = sample.clamp(-1.0, 1.0);
+            q.last_sample = out[i];
+            i += 1;
+        }
         if q.draining {
             while i < out.len() {
                 if let Some(s) = q.samples.pop_front() {
+                    q.started = true;
                     out[i] = s.clamp(-1.0, 1.0);
                     q.last_sample = out[i];
                     i += 1;
@@ -230,7 +387,7 @@ impl PlaybackBuffer {
                         q.underruns = q.underruns.saturating_add(1);
                         // If the first retry also ran dry, wait for the tail or
                         // queue capacity instead of repeating the same pause.
-                        q.prebuffer_target = if q.underruns == 1 {
+                        q.prebuffer_target = if q.underruns == 1 && q.cadence.is_none() {
                             REBUFFER_SAMPLES
                         } else {
                             q.queue_limit
@@ -267,6 +424,16 @@ impl PlaybackBuffer {
 }
 
 impl AudioSink for PlaybackBuffer {
+    fn measure_http_cadence(&self) {
+        let mut q = self.inner.0.lock().unwrap_or_else(|e| e.into_inner());
+        q.cadence = Some(Cadence {
+            http: Some(HttpCadence::default()),
+            ..Default::default()
+        });
+        q.queue_limit = MAX_STREAM_SAMPLES;
+        q.prebuffer_target = q.queue_limit;
+    }
+
     fn measure_cadence(&self, max_samples: usize) {
         let mut q = self.inner.0.lock().unwrap_or_else(|e| e.into_inner());
         q.cadence = Some(Cadence {
@@ -286,10 +453,10 @@ impl AudioSink for PlaybackBuffer {
         let mut offset = 0;
 
         while offset < samples.len() {
-            if cancel.load(Ordering::Relaxed) || self.epoch.load(Ordering::SeqCst) != my_epoch {
+            let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
+            if !q.producing || cancel.load(Ordering::SeqCst) || self.epoch() != my_epoch {
                 return Err(VoiceError::Cancelled);
             }
-            let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
             let room = q.queue_limit.saturating_sub(q.samples.len());
             if room == 0 {
                 let (guard, _) = cvar
@@ -299,17 +466,10 @@ impl AudioSink for PlaybackBuffer {
                 continue;
             }
             let take = room.min(samples.len() - offset);
-            if q.cadence
-                .as_mut()
-                .is_some_and(|c| c.ready(std::time::Instant::now(), take))
-            {
-                q.prebuffer_target = PREBUFFER_SAMPLES;
-                q.cadence = None;
-            }
+            q.observe_delivery(std::time::Instant::now(), take);
             q.samples
                 .extend(samples[offset..offset + take].iter().copied());
             if !q.draining && q.samples.len() >= q.prebuffer_target {
-                q.cadence = None;
                 q.draining = true;
             }
             offset += take;
@@ -331,6 +491,140 @@ impl AudioSink for PlaybackBuffer {
 #[cfg(test)]
 mod cadence_tests {
     use super::*;
+
+    #[test]
+    fn http_fragments_and_slow_bursts_wait_for_eof_without_altering_pcm() {
+        let pb = PlaybackBuffer::new();
+        pb.begin_utterance();
+        pb.measure_http_cadence();
+        let t = std::time::Instant::now();
+        // 2.72 s of PCM arriving in eight bursts, each split across many reads.
+        let pcm: Vec<_> = (0..65_280).map(|i| i as f32 / 65_280.0).collect();
+        for (i, burst) in pcm.chunks(8160).enumerate() {
+            let mut q = pb.inner.0.lock().unwrap();
+            for part in burst.chunks(503) {
+                q.observe_delivery(t + Duration::from_millis(i as u64 * 5500), part.len());
+                q.samples.extend(part);
+                assert!(q.samples.len() < q.prebuffer_target);
+            }
+        }
+        let mut out = vec![0.0; pcm.len()];
+        pb.read_into(&mut out);
+        assert!(out.iter().all(|&s| s == 0.0));
+        pb.finish_utterance();
+        pb.read_into(&mut out);
+        assert_eq!(out, pcm);
+    }
+
+    #[test]
+    fn http_realtime_starts_early_and_rechecks_after_a_stall() {
+        let t = std::time::Instant::now();
+        let mut cadence = HttpCadence::default();
+        let mut ready = false;
+        for i in 0..10 {
+            ready = cadence.ready(t + Duration::from_millis(i * 40), 960, (i as usize + 1) * 960);
+        }
+        assert!(ready);
+        for i in 0..6 {
+            assert!(!cadence.ready(t + Duration::from_millis(1400 + i * 500), 2400, 30000));
+        }
+        for i in 1..=4 {
+            ready = cadence.ready(t + Duration::from_millis(3900 + i * 80), 2400, 30000);
+        }
+        assert!(ready);
+    }
+
+    #[test]
+    fn stop_phrases_require_rendered_speech_but_wake_can_interrupt_loading() {
+        let pb = PlaybackBuffer::new();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let queued = pb.epoch();
+        pb.begin_utterance();
+        assert!(pb.is_playing());
+        assert_eq!(pb.stop_window(), None);
+        pb.interrupt(&cancel);
+        assert!(!pb.begin_if_current(queued, &cancel));
+        assert!(cancel.load(Ordering::SeqCst));
+        assert!(pb.begin_if_current(pb.epoch(), &cancel));
+        pb.push_immediate(&[0.25; 8]);
+        pb.push_samples(&[0.5; 16], &cancel).unwrap();
+        let mut out = [0.0; 8];
+        pb.read_into(&mut out);
+        assert_eq!(out, [0.25; 8]);
+        pb.read_into(&mut out);
+        assert_eq!(out, [0.0; 8]);
+        assert_eq!(pb.stop_window(), None);
+        pb.finish_utterance();
+        assert_eq!(pb.stop_window(), None);
+        pb.read_into(&mut out);
+        assert_eq!(out, [0.5; 8]);
+        let first = pb.stop_window().unwrap();
+        pb.read_into(&mut out);
+        assert_eq!(pb.stop_window(), None);
+        pb.begin_utterance();
+        pb.push_samples(&[0.5; 16], &cancel).unwrap();
+        pb.finish_utterance();
+        pb.read_into(&mut out);
+        let second = pb.stop_window().unwrap();
+        assert_ne!(second, first);
+        let spoken = AtomicBool::new(false);
+        assert!(!pb.spoken_stop(first, &cancel, &spoken));
+        assert!(!cancel.load(Ordering::SeqCst));
+        assert!(pb.spoken_stop(second, &cancel, &spoken));
+        assert!(cancel.load(Ordering::SeqCst) && spoken.load(Ordering::SeqCst));
+        assert_eq!(pb.stop_window(), None);
+    }
+
+    #[test]
+    fn failed_synthesis_discards_partial_audio_and_preserves_next_job() {
+        let pb = PlaybackBuffer::new();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let epoch = pb.epoch();
+        pb.begin_utterance();
+        pb.push_samples(&[0.5; 128], &cancel).unwrap();
+        pb.synthesis_failed();
+        assert!(!pb.is_playing());
+        assert!(pb.begin_if_current(epoch, &cancel));
+        pb.push_samples(&[0.25; 8], &cancel).unwrap();
+        pb.finish_utterance();
+        let mut out = [0.0; 8];
+        pb.read_into(&mut out);
+        assert_eq!(out, [0.25; 8]);
+    }
+
+    #[test]
+    fn slowdown_after_start_rebuilds_lead_then_releases_when_rate_recovers() {
+        let mut q = SharedQueue {
+            cadence: Some(Cadence {
+                max_samples: MAX_BUFFER_SAMPLES,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let t = std::time::Instant::now();
+        let chunk = 8192;
+        for ms in [0, 100] {
+            q.observe_delivery(t + Duration::from_millis(ms), chunk);
+            q.samples.extend([0.5; 8192]);
+        }
+        assert_eq!(q.prebuffer_target, PREBUFFER_SAMPLES);
+        q.draining = true;
+        q.observe_delivery(t + Duration::from_millis(700), chunk);
+        q.samples.clear();
+        q.draining = false;
+        q.underruns = 1;
+        for ms in [1300, 1900, 2500, 3100] {
+            q.observe_delivery(t + Duration::from_millis(ms), chunk);
+            q.samples.extend([0.5; 8192]);
+            assert!(q.samples.len() < q.prebuffer_target);
+        }
+        assert!(q.samples.len() > REBUFFER_SAMPLES);
+        for ms in (3200..=4500).step_by(100) {
+            q.observe_delivery(t + Duration::from_millis(ms), chunk);
+            q.samples.extend([0.5; 8192]);
+        }
+        assert_eq!(q.prebuffer_target, REBUFFER_SAMPLES);
+    }
 
     #[test]
     fn repeated_underruns_hold_the_tail_until_finished() {
@@ -363,9 +657,9 @@ mod cadence_tests {
             max_samples: MAX_BUFFER_SAMPLES,
             ..Default::default()
         };
-        assert!(!cadence.ready(t, 8192));
-        assert!(!cadence.ready(t + Duration::from_millis(400), 8192));
-        assert!(cadence.ready(t + Duration::from_millis(575), 8192));
+        assert!(!cadence.ready(t, 8192, 8192));
+        assert!(!cadence.ready(t + Duration::from_millis(400), 8192, 16384));
+        assert!(cadence.ready(t + Duration::from_millis(575), 8192, 24576));
     }
 
     #[test]
@@ -379,7 +673,9 @@ mod cadence_tests {
                     ..Default::default()
                 };
                 let start = (1..=hops)
-                    .find(|&i| cadence.ready(t + Duration::from_millis(ms * i as u64), 8192))
+                    .find(|&i| {
+                        cadence.ready(t + Duration::from_millis(ms * i as u64), 8192, i * 8192)
+                    })
                     .unwrap_or(hops);
                 for i in start..hops {
                     assert!(i * 8192 >= (i + 1 - start) * ms as usize * 24);

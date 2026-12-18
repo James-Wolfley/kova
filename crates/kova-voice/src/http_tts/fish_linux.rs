@@ -215,17 +215,19 @@ mod tests {
         let engine = super::super::FishS2SidecarTts {
             _sidecar: borrowed,
             listener,
-            client: reqwest::blocking::Client::builder()
+            client: reqwest::Client::builder()
                 .no_proxy()
                 .timeout(std::time::Duration::from_secs(3))
                 .build()
                 .unwrap(),
             base_url: format!("http://127.0.0.1:{port}"),
         };
-        let response = engine
-            .send_generate_cancellable("Test utterance", "{}", None, &Default::default())
-            .unwrap();
-        assert_eq!(response.text().unwrap(), "ok");
+        super::super::run_cancellable(&Default::default(), async {
+            let response = engine.send_generate("Test utterance", "{}", None).await?;
+            assert_eq!(response.text().await.unwrap(), "ok");
+            Ok(())
+        })
+        .unwrap();
         drop(owner);
         assert!(engine.listener.check().is_err());
     }

@@ -98,7 +98,7 @@ pub(super) struct Panel {
     pub back: Option<NavPage>,
     pub library: Library,
     pub system: SystemState,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     pub updates: update_page::State,
     pub notice_due: Option<f64>,
     pub menu: bool,
@@ -124,7 +124,7 @@ impl Panel {
 pub(super) fn navigate(s: &mut UiState, tx: &mut Tx, page: NavPage) {
     s.panel.back = None;
     s.panel.system.clear_confirmation();
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     {
         s.panel.updates.confirm = None;
         if page == Updates && s.ui_handle.is_some() {
@@ -828,10 +828,10 @@ pub(super) fn settings_index(state: &UiState, k: &Kit, page: El) -> El {
             entry(
                 Updates,
                 env!("CARGO_PKG_VERSION"),
-                if cfg!(target_os = "linux") {
+                if cfg!(any(target_os = "linux", windows)) {
                     "Check for releases or roll back"
                 } else {
-                    "Automatic updates are available on Linux only"
+                    "Automatic updates are available on Linux and Windows"
                 },
             ),
             entry(

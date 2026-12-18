@@ -2488,6 +2488,7 @@ dependencies = [
  "kova-core",
  "libc",
  "reqwest",
+ "semver",
  "serde",
  "serde_json",
  "sha2",
@@ -2497,6 +2498,8 @@ dependencies = [
  "tokio",
  "tracing",
  "url",
+ "windows-sys 0.61.2",
+ "zip",
 ]
 
 [[package]]

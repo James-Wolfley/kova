@@ -3,6 +3,7 @@
 import argparse
 import base64
 import json
+import runpy
 import subprocess
 import tempfile
 import unittest
@@ -30,8 +31,10 @@ class ReleaseTests(unittest.TestCase):
         self.pin = r.public_key(self.key)
         for path, text in (
             (r.PIN, self.pin),
+            ("LICENSE", "Kova license"),
             ("Cargo.toml", '[workspace.package]\nversion = "1.2.3"'),
             ("docs/windows.md", "Windows"),
+            ("scripts/install-tts-engines.py", "# installer"),
             (".gitignore", "/target"),
         ):
             file = self.root / path
@@ -49,6 +52,9 @@ class ReleaseTests(unittest.TestCase):
         self.out = self.root / "target/releases/v1.2.3"
         self.binary = self.root / r.INPUTS[r.LINUX]
         self.binary.parent.mkdir(parents=True)
+        self.notices = self.root / r.LINUX_TEXTS[1]
+        self.notices.parent.mkdir(parents=True)
+        self.notices.write_text("Linux license texts")
         subprocess.run(["cc", "-x", "c", "-", "-o", self.binary], text=True, check=True,
                        input=f'#include <stdio.h>\nconst char pin[]="{self.pin}";\n'
                              'int main(){puts("kova 1.2.3");}\n')
@@ -60,16 +66,19 @@ class ReleaseTests(unittest.TestCase):
         path = self.root / r.INPUTS[f"windows-x86_64-{backend}"]
         path.parent.mkdir(parents=True, exist_ok=True)
         files = dict.fromkeys(r.package.RUNTIME, b"dll")
+        files.update({"LICENSE": "Kova license", r.package.NOTICES: f"{backend} notices"})
+        files["install-tts-engines.py"] = "# installer"
         files.update({"windows.md": "Windows", "kova.exe": f"Kova v1.2.3 {self.pin} {backend}"})
         if backend == "cuda":
             files.update({prefix + "12.dll": b"dll" for prefix in r.package.CUDA})
         with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as archive:
             for name, data in (files | (extra or {})).items():
-                archive.writestr(name, data)
+                if data is not None:
+                    archive.writestr(name, data)
 
     def hashes(self):
         self.args.checksums.write_text("".join(
-            f"{r.digest(self.root / path)}  {path}\n" for path in r.INPUTS.values()
+            f"{r.digest(self.root / path)}  {path}\n" for path in (*r.INPUTS.values(), *r.LINUX_TEXTS)
         ))
 
     def verify(self, envelope):
@@ -87,6 +96,12 @@ class ReleaseTests(unittest.TestCase):
             "--binary", self.binary, "--url", "https://localhost/",
         ])
         self.assertEqual(self.verify(json.loads(output))["version"], "1.2.3")
+        with patch("sys.argv", ["release-manifest.py", "--key", str(self.key),
+                                "--binary", str(self.binary), "--url", "https://localhost/"]), \
+                patch("argparse.ArgumentParser.error", side_effect=ValueError), \
+                patch.object(r, "sign") as sign, self.assertRaises(ValueError):
+            runpy.run_path(str(Path(__file__).with_name("release-manifest.py")), run_name="__main__")
+        sign.assert_not_called()
 
     def test_stage(self):
         def imports(file):
@@ -102,7 +117,9 @@ class ReleaseTests(unittest.TestCase):
 
         with patch.object(r.package, "imports", imports), patch("builtins.print"):
             r.stage(self.args)
-        self.assertEqual(len(list(self.out.iterdir())), 8)
+        self.assertEqual(len(list(self.out.iterdir())), 10)
+        for source in r.LINUX_TEXTS:
+            self.assertEqual((self.out / source.name).read_bytes(), (self.root / source).read_bytes())
         for target, path in r.INPUTS.items():
             manifest = self.out / f"kova-{target}.json"
             payload = self.verify(json.loads(manifest.read_bytes()))
@@ -113,6 +130,52 @@ class ReleaseTests(unittest.TestCase):
             self.assertEqual(payload["size"], artifact.stat().st_size)
         with self.assertRaisesRegex(ValueError, "already exists"):
             r.stage(self.args)
+
+    def test_modified_installer(self):
+        self.windows("cpu", {"install-tts-engines.py": "# changed"})
+        self.hashes()
+        with self.assertRaisesRegex(ValueError, "Wrong bundled speech installer"):
+            r.stage(self.args)
+        self.assertFalse(self.out.exists())
+
+    def test_linux_notices_required_before_signing(self):
+        with patch.object(r, "sign") as sign:
+            self.notices.write_text("unreviewed change")
+            with self.assertRaisesRegex(ValueError, "checksum"):
+                r.stage(self.args)
+            self.notices.write_text("PrivateBuilder")
+            self.hashes()
+            with self.assertRaisesRegex(ValueError, "Private path"):
+                r.stage(self.args)
+            self.notices.unlink()
+            with self.assertRaisesRegex(ValueError, "notice file"):
+                r.stage(self.args)
+            self.notices.symlink_to(self.root / "LICENSE")
+            with self.assertRaisesRegex(ValueError, "notice file"):
+                r.stage(self.args)
+            sign.assert_not_called()
+        self.assertFalse(self.out.exists())
+
+    def test_windows_notices_required_before_signing(self):
+        notices = r.package.NOTICES
+        for change, error in (
+            ({"LICENSE": None}, "contents"),
+            ({notices: None}, "contents"),
+            ({"LICENSE": "unrelated"}, "Wrong bundled license"),
+            ({"LICENSE": "x" * 65537}, "Oversized"),
+            ({notices: "x" * (16 * 1024**2 + 1)}, "Oversized"),
+            ({notices: "  \n"}, "UTF-8"),
+            ({notices: b"\x00"}, "UTF-8"),
+            ({notices: "PrivateBuilder"}, "Private path"),
+            ({notices: self.key.read_bytes()}, "Private key"),
+        ):
+            self.windows("cuda", change)
+            self.hashes()
+            with patch.object(r, "sign") as sign, patch.object(r.package, "runtime_files"):
+                with self.assertRaisesRegex(ValueError, error):
+                    r.stage(self.args)
+                sign.assert_not_called()
+            self.assertFalse(self.out.exists())
 
     def test_backend_mismatch(self):
         with patch.object(r.package, "imports", return_value={

@@ -88,6 +88,82 @@ struct Model {
     missing: Vec<&'static str>,
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn sidecar_models_reject_truncated_files() {
+        let dir = tempfile::tempdir().unwrap();
+        for id in ["fish_s2_tokenizer", "qwen3_tokenizer_q8"] {
+            let spec = kova_core::find_model_spec(id).unwrap();
+            let path = spec.target_path(dir.path());
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, b"partial").unwrap();
+            assert!(!spec.is_installed(dir.path()));
+            assert!(!spec.sources[0].url.contains("/main/"));
+        }
+    }
+
+    #[test]
+    fn discovers_relocated_voices_for_both_servers_before_install() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = KovaPaths {
+            config_dir: dir.path().join("cfg"),
+            data_dir: dir.path().join("data"),
+            state_dir: dir.path().join("state"),
+            runtime_dir: dir.path().join("runtime"),
+        };
+        let root = paths.voices_dir();
+        fs::create_dir_all(root.join("presets")).unwrap();
+        for (slug, id) in [
+            ("presets/elena", "preset:elena"),
+            ("first", "first"),
+            ("second", "second"),
+            ("gone", "gone"),
+        ] {
+            let profile = json!({
+                "id": id, "name": id, "transcript": id, "duration_secs": 3.0,
+                "wav_path": dir.path().join("old").join(format!("{slug}.wav"))
+            });
+            fs::write(root.join(format!("{slug}.json")), profile.to_string()).unwrap();
+            if id != "gone" {
+                fs::write(root.join(format!("{slug}.wav")), b"fixture").unwrap();
+            }
+        }
+        let profiles = crate::model_manager::list_cloned_voices(&root);
+        for id in ["fish_s2_q4_k_m", "qwen3_base_q8"] {
+            let action = Action::Voices { model: id.into() };
+            let result = action.execute(&paths).unwrap();
+            let ids: Vec<_> = result["voices"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v["id"].as_str().unwrap())
+                .collect();
+            assert_eq!(ids, ["preset:elena", "first", "second"]);
+            let model = catalog(&paths, &TtsConfig::default())
+                .into_iter()
+                .find(|m| m.id == id)
+                .unwrap();
+            for voice in ["first", "second"] {
+                let clip = Clip {
+                    text: "Test".into(),
+                    output: root.join("test.wav"),
+                    options: Options {
+                        voice: Some(voice.into()),
+                        ..Default::default()
+                    },
+                };
+                let (_, req) = model.request(clip, &profiles).unwrap();
+                assert_eq!(req.reference_text.as_deref(), Some(voice));
+                assert_eq!(req.reference_wav, Some(root.join(format!("{voice}.wav"))));
+            }
+        }
+    }
+}
+
 fn catalog(paths: &KovaPaths, settings: &TtsConfig) -> Vec<Model> {
     let mut models = Vec::new();
     let mut add = |backend, qwen3_mode, fish_quant| {
@@ -351,7 +427,7 @@ impl Action {
             .find(|m| m.id == id)
             .with_context(|| format!("Unknown model {id}. Run `kova tts models`"))?;
         ensure!(
-            model.missing.is_empty(),
+            matches!(self, Self::Voices { .. }) || model.missing.is_empty(),
             "Install {} in Kova Models. Missing: {}",
             id,
             model.missing.join(", ")
@@ -370,7 +446,7 @@ impl Action {
                     .map(|(id, label)| json!({"id":id,"label":label}))
                     .collect();
                 let mut value =
-                    json!({"model":model.id,"controls":model.controls(),"voices":voices});
+                    json!({"model":model.id,"controls":model.controls(),"voices":voices,"missing":model.missing});
                 if model.tts.backend == Backend::RemoteOpenAi {
                     value["default_voice"] = json!(model.tts.remote_voice);
                     value["server_model"] = json!(model.tts.remote_model);

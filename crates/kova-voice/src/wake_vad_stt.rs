@@ -422,10 +422,14 @@ pub struct SherpaKwsDetector {
     compiled_keywords: String,
     cooldown_samples: usize,
     samples_since_reset: usize,
+    quiet_samples: usize,
+    quiet_tail: VecDeque<f32>,
 }
 
 impl SherpaKwsDetector {
     const COOLDOWN_SAMPLES: usize = 7_680; // 480 ms @ 16 kHz
+    const QUIET_PAUSE: usize = 12_800; // 800 ms
+    const PRE_ROLL: usize = 1_920; // 120 ms
 
     pub fn load(
         model_dir: &Path,
@@ -470,6 +474,8 @@ impl SherpaKwsDetector {
             compiled_keywords,
             cooldown_samples: 0,
             samples_since_reset: 0,
+            quiet_samples: 0,
+            quiet_tail: VecDeque::with_capacity(Self::PRE_ROLL),
         })
     }
 
@@ -484,13 +490,40 @@ impl SherpaKwsDetector {
     pub fn reset(&mut self) {
         self.spotter.reset(&self.stream);
         self.samples_since_reset = 0;
+        self.quiet_samples = 0;
+        self.quiet_tail.clear();
     }
 
     /// Feeds 16 kHz mono f32 audio into the streaming keyword spotter.
     /// Returns `Some(keyword)` when a configured wake phrase is spotted.
     pub fn process_samples(&mut self, samples_16k: &[f32]) -> Option<String> {
-        if samples_16k.is_empty() {
-            return None;
+        let mut hit = None;
+        for frame in samples_16k.chunks(160) {
+            hit = hit.or(self.process_frame(frame));
+        }
+        hit
+    }
+
+    fn process_frame(&mut self, samples_16k: &[f32]) -> Option<String> {
+        // Sherpa resets after 1.5 s of decoder blanks. With encoder lookahead
+        // that can discard the first syllable of speech already in flight.
+        // Start fresh on a rise after quiet, replaying the soft onset. Always
+        // decode quiet audio too: this level is not a microphone gate.
+        let energy: f32 = samples_16k.iter().map(|x| x * x).sum();
+        if energy < samples_16k.len() as f32 * 0.003_f32.powi(2) {
+            self.quiet_samples = self.quiet_samples.saturating_add(samples_16k.len());
+            let excess = (self.quiet_tail.len() + samples_16k.len()).saturating_sub(Self::PRE_ROLL);
+            self.quiet_tail.drain(..excess);
+            self.quiet_tail.extend(samples_16k);
+        } else {
+            if self.quiet_samples >= Self::QUIET_PAUSE {
+                self.stream = self.spotter.create_stream();
+                self.stream
+                    .accept_waveform(16_000, self.quiet_tail.make_contiguous());
+                self.samples_since_reset = 0;
+            }
+            self.quiet_samples = 0;
+            self.quiet_tail.clear();
         }
         self.samples_since_reset = self.samples_since_reset.saturating_add(samples_16k.len());
 
@@ -504,8 +537,7 @@ impl SherpaKwsDetector {
                 let kw = res.keyword.trim();
                 if !kw.is_empty() {
                     let hit = kw.replace('_', " ");
-                    self.spotter.reset(&self.stream);
-                    self.samples_since_reset = 0;
+                    self.reset();
                     if self.cooldown_samples > 0 {
                         continue;
                     }
@@ -627,6 +659,43 @@ pub fn cosine_similarity(a: &[f32], b: &[f32]) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn probe_wav(wav: &Path, lead: usize, chunk: usize) -> Result<Vec<String>, String> {
+        let dir = std::env::var_os("KOVA_TEST_KWS_DIR").ok_or("Missing KWS directory")?;
+        let (rate, samples) = crate::read_wav_mono_f32(wav)?;
+        let phrases = crate::ending::wake_keywords("Hey Kova, Hey Cova");
+        let mut detector = SherpaKwsDetector::load(Path::new(&dir), &phrases, 1.5, 0.25)
+            .map_err(|e| e.to_string())?;
+        let mut stream = vec![0.0; lead];
+        stream.extend(crate::resample_linear(&samples, rate, 16000));
+        stream.extend([0.0; 32000]);
+        Ok(stream
+            .chunks(chunk)
+            .filter_map(|frame| detector.process_samples(frame))
+            .collect())
+    }
+
+    #[test]
+    #[ignore = "requires KOVA_TEST_KWS_DIR and KOVA_TEST_WAKE_WAV with a single Hey Kova"]
+    fn wake_phrase_from_wav() -> Result<(), String> {
+        let wav = std::env::var_os("KOVA_TEST_WAKE_WAV").ok_or("Missing wake clip")?;
+        // Include two consecutive Sherpa silence reset boundaries and live chunk sizes.
+        for (lead, chunk) in [(0, 160), (16_000, 160), (41_600, WakeWordDetector::CHUNK_SAMPLES)] {
+            let hits = probe_wav(Path::new(&wav), lead, chunk)?;
+            assert_eq!(hits.len(), 1, "lead={lead}, hits={hits:?}");
+            assert!(matches!(hits[0].as_str(), "Hey Kova" | "Hey Cova"));
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires KOVA_TEST_KWS_DIR and KOVA_TEST_NEGATIVE_WAV without the wake phrase"]
+    fn reject_unrelated_speech_from_wav() -> Result<(), String> {
+        let wav = std::env::var_os("KOVA_TEST_NEGATIVE_WAV").ok_or("Missing negative clip")?;
+        let hits = probe_wav(Path::new(&wav), 16_000, WakeWordDetector::CHUNK_SAMPLES)?;
+        assert!(hits.is_empty(), "unexpected wake hits: {hits:?}");
+        Ok(())
+    }
 
     #[test]
     fn tokenize_hey_kova_and_cova() {

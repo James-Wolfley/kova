@@ -63,15 +63,24 @@ try {
     $bin = Join-Path $env:CARGO_TARGET_DIR 'x86_64-pc-windows-msvc\release'
     $stage = Join-Path $env:CARGO_TARGET_DIR 'kova-x64'
     New-Item -ItemType Directory -Force $stage | Out-Null
-    Copy-Item "$bin\kova.exe", "$env:SHERPA_ONNX_LIB_DIR\*.dll", 'docs\windows.md' $stage -Force
+    $inputs = @("$bin\kova.exe", "$env:SHERPA_ONNX_LIB_DIR\*.dll", 'docs\windows.md', 'scripts\install-tts-engines.py', 'LICENSE')
+    $notices = "target\notices\windows-$($Backend.ToLowerInvariant())\THIRD-PARTY-NOTICES.txt"
+    if (Test-Path -LiteralPath $notices) {
+        $item = Get-Item -LiteralPath $notices
+        if ($item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
+            $item.Length -lt 1 -or $item.Length -gt 16MB) { throw 'Invalid third-party notices' }
+        $inputs += $notices
+    }
     if ($Backend -eq 'Cuda') {
         foreach ($lib in 'cudart', 'cublas', 'cublasLt') {
             $dll = @(Get-ChildItem "$env:CUDA_PATH\bin\${lib}64_*.dll")
             if ($dll.Count -ne 1) { throw "Expected one $lib runtime in CUDA_PATH\bin" }
-            Copy-Item $dll[0].FullName $stage -Force
+            $inputs += $dll[0].FullName
         }
     }
-    Compress-Archive "$stage\*" "$env:CARGO_TARGET_DIR\kova-x64.zip" -Force
+    # Never include stale or locally installed helpers from a previous staging run.
+    $files = @(Copy-Item -Path $inputs -Destination $stage -Force -PassThru | ForEach-Object FullName)
+    Compress-Archive -Path $files -DestinationPath "$env:CARGO_TARGET_DIR\kova-x64.zip" -Force
 } finally {
     Pop-Location
     foreach ($key in $saved.Keys) {

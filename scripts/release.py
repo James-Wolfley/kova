@@ -26,6 +26,7 @@ ROOT = Path(__file__).resolve().parents[1]
 PIN = "crates/kova-app/src/update-key.txt"
 DOWNLOAD = "https://github.com/James-Wolfley/kova/releases/download"
 LINUX = "linux-x86_64"
+LINUX_TEXTS = (Path("LICENSE"), Path("target/notices/linux-vulkan") / package.NOTICES)
 INPUTS = {
     LINUX: Path("target/public/linux-vulkan/kova"),
     **{f"windows-x86_64-{backend}": Path(f"target/public/windows-{backend}/kova-windows-x64-{backend}.zip")
@@ -136,8 +137,14 @@ def private_markers(users):
 
 def check_contents(path, markers, pin=None, version=None):
     with path.open("rb") as src, mmap.mmap(src.fileno(), 0, access=mmap.ACCESS_READ) as data:
-        if any(data.find(marker) >= 0 for marker in markers):
-            raise ValueError(f"Private path or username in {path.name}")
+        for marker in markers:
+            at = data.find(marker)
+            while at >= 0:
+                # Same upstream static library prefix as public-scan.py.
+                prefix = b"/home/runner/work/sherpa-onnx/sherpa-onnx/"
+                if marker != b"/home/" or data[at:at + len(prefix)] != prefix:
+                    raise ValueError(f"Private path or username in {path.name}")
+                at = data.find(marker, at + 1)
         if re.search(rb"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----\s+[A-Za-z0-9+/]{16}", data):
             raise ValueError(f"Private key material in {path.name}")
         if pin and data.find(pin.encode()) < 0:
@@ -148,7 +155,7 @@ def check_contents(path, markers, pin=None, version=None):
 
 
 def check_windows(path, backend, version, pin, markers):
-    required = {"kova.exe", "windows.md", *package.RUNTIME}
+    required = {"kova.exe", "windows.md", "install-tts-engines.py", *package.RUNTIME, *package.TEXT_LIMITS}
     with path.open("rb") as src:
         header = src.read(4)
         src.seek(-22, 2)
@@ -173,14 +180,22 @@ def check_windows(path, backend, version, pin, markers):
                     or stat.S_ISLNK(entry.external_attr >> 16) or not entry.file_size):
                 raise ValueError("Unexpected ZIP member metadata")
             file = root / entry.filename
+            if file.name in package.TEXT_LIMITS and entry.file_size > package.TEXT_LIMITS[file.name]:
+                raise ValueError(f"Oversized notice file: {file.name}")
             with archive.open(entry) as src, file.open("xb") as dest:
                 shutil.copyfileobj(src, dest)
             if file.name == "kova.exe":
                 check_contents(file, markers, pin, version)
             else:
                 check_contents(file, markers)
+                if file.name in package.TEXT_LIMITS:
+                    package.check_text(file)
+                if file.name == "LICENSE" and file.read_bytes() != (ROOT / "LICENSE").read_bytes():
+                    raise ValueError("Wrong bundled license")
                 if file.name == "windows.md" and file.read_bytes() != (ROOT / "docs/windows.md").read_bytes():
                     raise ValueError("Wrong bundled documentation")
+                if file.name == "install-tts-engines.py" and file.read_bytes() != (ROOT / "scripts" / file.name).read_bytes():
+                    raise ValueError("Wrong bundled speech installer")
         package.runtime_files(backend, root, root, root)
 
 
@@ -194,8 +209,8 @@ def stage(args):
         if not re.fullmatch("[0-9a-f]{64}", sha) or name in hashes:
             raise ValueError("Expected unique sha256sum lines")
         hashes[name] = sha
-    if set(hashes) != set(map(str, INPUTS.values())):
-        raise ValueError("Expected checksums for all four release paths")
+    if set(hashes) != set(map(str, (*INPUTS.values(), *LINUX_TEXTS))):
+        raise ValueError("Expected checksums for all four builds and both Linux license files")
     tag = f"v{args.version}"
     out = ROOT / "target" / "releases" / tag
     if out.exists() or out.is_symlink():
@@ -203,6 +218,18 @@ def stage(args):
     out.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=out.parent) as tmp:
         staged = Path(tmp)
+        for source in LINUX_TEXTS:
+            original = ROOT / source
+            package.check_text(original)
+            if original.samefile(key):
+                raise ValueError("Invalid notice source")
+            text = staged / source.name
+            shutil.copyfile(original, text)
+            package.check_text(text)
+            if digest(text) != hashes[str(source)]:
+                raise ValueError(f"Verified checksum mismatch: {source}")
+            check_contents(text, markers)
+        verified = {}
         for target, source in INPUTS.items():
             artifact = staged / (f"kova-{target}" if target == LINUX else source.name)
             original = ROOT / source
@@ -219,11 +246,14 @@ def stage(args):
             else:
                 check_contents(artifact, markers)
                 check_windows(artifact, target.rsplit("-", 1)[1], args.version, pin, markers)
+            verified[target] = artifact, sha
+        # Never use the signing key until every package has passed review checks.
+        for target, (artifact, sha) in verified.items():
             url = f"{DOWNLOAD}/{tag}/{artifact.name}"
             envelope = sign(key, target, args.version, artifact.stat().st_size, sha, url, args.days)
             (staged / f"kova-{target}.json").write_text(envelope + "\n")
         staged.rename(out)
-    print(f"Upload the eight files in {out.relative_to(ROOT)} manually to GitHub release {tag}")
+    print(f"Upload the ten files in {out.relative_to(ROOT)} manually to GitHub release {tag}")
 
 
 def main():

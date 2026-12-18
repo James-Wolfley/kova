@@ -1,6 +1,5 @@
 use std::collections::HashSet;
-use std::io::Read;
-use std::net::TcpStream;
+use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{
@@ -11,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use base64::Engine;
 use kova_core::{FishPlaybackMode, KovaPaths, NativeEngineStatus, Qwen3TtsMode};
-use reqwest::blocking::{Client, multipart};
+use reqwest::{Client, multipart};
 use serde_json::json;
 use tracing::{debug, info, warn};
 
@@ -24,25 +23,57 @@ use crate::tts::{
     ensure_normalized_wav, normalize_speech_output, parse_wav_bytes, resample_linear,
 };
 
-const FISH_S2_PORT: u16 = 4198;
-const QWEN3_TTS_PORT: u16 = 4199;
+// The CLI and daemon can run different checkpoints at the same time.
+// Neither upstream accepts a pre-bound socket, so release it before spawn.
+fn sidecar_port() -> Result<u16, VoiceError> {
+    TcpListener::bind(("127.0.0.1", 0))
+        .and_then(|listener| listener.local_addr())
+        .map(|addr| addr.port())
+        .map_err(|e| VoiceError::Tts(format!("Cannot allocate local speech port: {e}")))
+}
 
 #[cfg(target_os = "linux")]
 mod fish_linux;
 
-/// Locates a native Vulkan helper binary (`s2` or `qwen-tts-server`) in `~/.local/share/kova/bin/`
-/// or `$PATH`.
+fn local_client(timeout: u64) -> Result<Client, VoiceError> {
+    Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        // Limit stalls while allowing long utterances that keep producing.
+        .read_timeout(Duration::from_secs(timeout))
+        .build()
+        .map_err(|e| VoiceError::Tts(e.to_string()))
+}
+
+fn executable(path: &Path) -> bool {
+    let Ok(metadata) = path.metadata() else {
+        return false;
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if metadata.permissions().mode() & 0o111 == 0 {
+            return false;
+        }
+    }
+    metadata.is_file() && metadata.len() > 0
+}
+
+/// Search Kova's per-user bin directory, then absolute PATH entries.
 pub fn find_native_engine(paths: &KovaPaths, name: &str) -> Option<PathBuf> {
     #[cfg(windows)]
     let name = &format!("{name}.exe");
     let managed = paths.engines_bin_dir().join(name);
-    if managed.is_file() {
+    if executable(&managed) {
         return Some(managed);
     }
-    if let Ok(path_env) = std::env::var("PATH") {
+    if let Some(path_env) = std::env::var_os("PATH") {
         for dir in std::env::split_paths(&path_env) {
+            if !dir.is_absolute() {
+                continue;
+            }
             let cand = dir.join(name);
-            if cand.is_file() {
+            if executable(&cand) {
                 return Some(cand);
             }
         }
@@ -51,19 +82,7 @@ pub fn find_native_engine(paths: &KovaPaths, name: &str) -> Option<PathBuf> {
 }
 
 pub fn inspect_native_engines(paths: &KovaPaths) -> NativeEngineStatus {
-    let s2_path = find_native_engine(paths, "s2").filter(|path| {
-        let Ok(metadata) = path.metadata() else {
-            return false;
-        };
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            if metadata.permissions().mode() & 0o111 == 0 {
-                return false;
-            }
-        }
-        metadata.len() > 0
-    });
+    let s2_path = find_native_engine(paths, "s2");
     let qwen_tts_path = find_native_engine(paths, "qwen-tts-server");
     NativeEngineStatus {
         s2_installed: s2_path.is_some(),
@@ -90,6 +109,11 @@ impl ManagedSidecar {
         health_path: Option<&str>,
     ) -> Result<Self, VoiceError> {
         let mut cmd = Command::new(bin);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+        }
         cmd.args(args)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -98,6 +122,7 @@ impl ManagedSidecar {
             cmd.current_dir(dir);
         }
         // Ensure sibling libggml*.so libraries in the binary's directory are always discoverable.
+        #[cfg(unix)]
         if let Some(bin_dir) = bin.parent() {
             let mut ld = bin_dir.to_string_lossy().into_owned();
             if let Ok(existing) = std::env::var("LD_LIBRARY_PATH") {
@@ -124,9 +149,15 @@ impl ManagedSidecar {
         // Wait up to 90s for GPU weight load & loopback listener readiness.
         let deadline = Instant::now() + Duration::from_secs(90);
         let probe_client = health_path
-            .map(|_| Client::builder().timeout(Duration::from_secs(2)).build())
-            .transpose()
-            .map_err(|e| VoiceError::Tts(e.to_string()))?;
+            .map(|_| {
+                reqwest::blocking::Client::builder()
+                    .no_proxy()
+                    .redirect(reqwest::redirect::Policy::none())
+                    .timeout(Duration::from_secs(2))
+                    .build()
+                    .map_err(|e| VoiceError::Tts(e.to_string()))
+            })
+            .transpose()?;
 
         while Instant::now() < deadline {
             if let Some(ch) = sidecar.child.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
@@ -170,37 +201,127 @@ impl Drop for ManagedSidecar {
     }
 }
 
-fn stream_http_audio(
-    mut resp: reqwest::blocking::Response,
+// Both the daemon's blocking worker and the standalone CLI use this API.
+// Dropping the future interrupts even a stalled request or body read.
+fn run_cancellable(
+    cancel: &AtomicBool,
+    request: impl std::future::Future<Output = Result<(), VoiceError>>,
+) -> Result<(), VoiceError> {
+    let run = async {
+        let cancelled = async {
+            while !cancel.load(Ordering::SeqCst) {
+                tokio::time::sleep(Duration::from_millis(40)).await;
+            }
+        };
+        tokio::select! {
+            biased;
+            _ = cancelled => Err(VoiceError::Cancelled),
+            result = request => result,
+        }
+    };
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        return handle.block_on(run);
+    }
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| VoiceError::Tts(format!("TTS runtime failed: {e}")))?
+        .block_on(run)
+}
+
+async fn stream_http_audio(
+    mut resp: reqwest::Response,
     default_rate: u32,
     normalize_output: bool,
     sink: &dyn AudioSink,
     cancel: &Arc<AtomicBool>,
 ) -> Result<(), VoiceError> {
-    let mut decoder = StreamingAudioDecoder::new(default_rate);
+    let mut decoder = StreamingAudioDecoder::new(header_sample_rate(&resp).unwrap_or(default_rate));
+    if normalize_output {
+        decoder.align_blocks();
+    }
     let mut agc = StreamingOutputNormalizer::default();
-    let mut buf = [0u8; 4096];
+    sink.measure_http_cadence();
     loop {
-        if cancel.load(Ordering::SeqCst) {
-            return Ok(());
-        }
-        let n = resp
-            .read(&mut buf)
+        let chunk = resp
+            .chunk()
+            .await
             .map_err(|e| VoiceError::Tts(format!("TTS audio stream read failed: {e}")))?;
-        if n == 0 {
-            break;
+        if cancel.load(Ordering::SeqCst) {
+            return Err(VoiceError::Cancelled);
         }
-        let mut samples = decoder
-            .push(&buf[..n])
-            .map_err(|e| VoiceError::Tts(format!("TTS audio decode failed: {e}")))?;
+        let mut samples = match &chunk {
+            Some(bytes) => decoder.push(bytes),
+            None => decoder.finish(),
+        }
+        .map_err(|e| VoiceError::Tts(format!("TTS audio decode failed: {e}")))?;
         if !samples.is_empty() {
             if normalize_output {
-                agc.process(&mut samples);
+                for block in samples.chunks_mut(PLAYBACK_SAMPLE_RATE as usize / 25) {
+                    agc.process(block);
+                }
             }
             sink.push_samples(&samples, cancel)?;
         }
+        if chunk.is_none() {
+            return Ok(());
+        }
     }
-    Ok(())
+}
+
+#[cfg(test)]
+mod helper_tests {
+    use super::*;
+    use std::io::{Read, Write};
+
+    #[derive(Default)]
+    struct Output {
+        pcm: Mutex<Vec<f32>>,
+    }
+
+    impl AudioSink for Output {
+        fn push_samples(&self, samples: &[f32], cancel: &Arc<AtomicBool>) -> Result<(), VoiceError> {
+            self.pcm.lock().unwrap().extend_from_slice(samples);
+            cancel.store(true, Ordering::SeqCst);
+            Ok(())
+        }
+
+        fn finish_utterance(&self) {}
+    }
+
+    #[test]
+    fn local_pcm_reaches_offline_sink_before_eof_and_cancel_interrupts_stalled_read() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            let mut request = Vec::new();
+            while !request.ends_with(b"\r\n\r\n") {
+                let mut byte = [0];
+                stream.read_exact(&mut byte).unwrap();
+                request.push(byte[0]);
+            }
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4096\r\n\r\n\x00\x40\x00\xc0")
+                .unwrap();
+            // No EOF until the client drops the request.
+            match stream.read(&mut [0]) {
+                Ok(0) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => {}
+                result => panic!("expected client disconnect, got {result:?}"),
+            }
+        });
+        let cancel = Arc::new(AtomicBool::new(false));
+        let sink = Output::default();
+        let result = run_cancellable(&cancel, async {
+            let response = local_client(3)?.get(url).send().await.unwrap();
+            stream_http_audio(response, PLAYBACK_SAMPLE_RATE, false, &sink, &cancel).await
+        });
+        assert!(matches!(result, Err(VoiceError::Cancelled)));
+        assert_eq!(*sink.pcm.lock().unwrap(), [0.5, -0.5]);
+        server.join().unwrap();
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -230,11 +351,15 @@ impl Qwen3SidecarTts {
         }
         let bin = find_native_engine(paths, "qwen-tts-server").ok_or_else(|| {
             VoiceError::Tts(
-                "Qwen3-TTS native engine (`qwen-tts-server`) not installed. Run ./scripts/build-tts-engines.sh qwen."
-                    .into(),
+                if cfg!(windows) {
+                    "Missing qwen-tts-server.exe. See windows.md and run python install-tts-engines.py qwen."
+                } else {
+                    "Qwen3-TTS native engine (`qwen-tts-server`) not installed. Run ./scripts/build-tts-engines.sh qwen."
+                }.into(),
             )
         })?;
 
+        let port = sidecar_port()?;
         let args = vec![
             "--model".into(),
             talker_gguf.to_string_lossy().into_owned(),
@@ -243,7 +368,7 @@ impl Qwen3SidecarTts {
             "--host".into(),
             "127.0.0.1".into(),
             "--port".into(),
-            QWEN3_TTS_PORT.to_string(),
+            port.to_string(),
         ];
         let sidecar = ManagedSidecar::spawn(
             "qwen-tts-server",
@@ -251,24 +376,21 @@ impl Qwen3SidecarTts {
             &args,
             None,
             &[],
-            QWEN3_TTS_PORT,
+            port,
             Some("/health"),
         )?;
-        let client = Client::builder()
-            .timeout(Duration::from_secs(120))
-            .build()
-            .map_err(|e| VoiceError::Tts(e.to_string()))?;
+        let client = local_client(120)?;
 
         Ok(Self {
             _sidecar: sidecar,
-            base_url: format!("http://127.0.0.1:{QWEN3_TTS_PORT}"),
+            base_url: format!("http://127.0.0.1:{port}"),
             mode,
             client,
             registered_voices: Mutex::new(HashSet::new()),
         })
     }
 
-    fn ensure_cloned_voice_registered(
+    async fn ensure_cloned_voice_registered(
         &self,
         voice_id: &str,
         wav_path: &Path,
@@ -297,10 +419,11 @@ impl Qwen3SidecarTts {
             .post(format!("{}/v1/audio/voices", self.base_url))
             .json(&body)
             .send()
+            .await
             .map_err(|e| VoiceError::Tts(format!("Qwen3-TTS voice register failed: {e}")))?;
         if !resp.status().is_success() {
             let status = resp.status();
-            let detail = resp.text().unwrap_or_default();
+            let detail = resp.text().await.unwrap_or_default();
             return Err(VoiceError::Tts(format!(
                 "Qwen3-TTS voice register HTTP {status}: {detail}"
             )));
@@ -325,17 +448,34 @@ impl TtsEngine for Qwen3SidecarTts {
         sink: &dyn AudioSink,
         cancel: &Arc<AtomicBool>,
     ) -> Result<(), VoiceError> {
+        run_cancellable(cancel, self.stream_speech(req, sink, cancel))
+    }
+}
+
+impl Qwen3SidecarTts {
+    async fn stream_speech(
+        &self,
+        req: &SpeakRequest,
+        sink: &dyn AudioSink,
+        cancel: &Arc<AtomicBool>,
+    ) -> Result<(), VoiceError> {
         let cleaned = prepare_for_speech(&req.text, false);
         if cleaned.is_empty() {
             return Ok(());
         }
-        let mut voice_name = req.voice.trim().to_string();
+        // Only CustomVoice accepts a built-in speaker. VoiceDesign rejects
+        // speaker IDs, and Base requires registration before using a name.
+        let mut voice_name = String::new();
+        if self.mode == Qwen3TtsMode::CustomVoice {
+            voice_name = req.voice.trim().to_string();
+        }
         if self.mode == Qwen3TtsMode::Base {
             if let (Some(ref_id), Some(wav_path)) =
                 (req.reference_id.as_deref(), req.reference_wav.as_deref())
             {
                 let ref_text = req.reference_text.as_deref().unwrap_or("");
-                self.ensure_cloned_voice_registered(ref_id, wav_path, ref_text)?;
+                self.ensure_cloned_voice_registered(ref_id, wav_path, ref_text)
+                    .await?;
                 voice_name = ref_id.to_string();
             }
         }
@@ -362,16 +502,17 @@ impl TtsEngine for Qwen3SidecarTts {
             .post(format!("{}/v1/audio/speech", self.base_url))
             .json(&body)
             .send()
+            .await
             .map_err(|e| VoiceError::Tts(format!("Qwen3-TTS request failed: {e}")))?;
         if !resp.status().is_success() {
             let status = resp.status();
-            let detail = resp.text().unwrap_or_default();
+            let detail = resp.text().await.unwrap_or_default();
             return Err(VoiceError::Tts(format!(
                 "Qwen3-TTS HTTP {status}: {detail}"
             )));
         }
 
-        stream_http_audio(resp, PLAYBACK_SAMPLE_RATE, false, sink, cancel)?;
+        stream_http_audio(resp, PLAYBACK_SAMPLE_RATE, false, sink, cancel).await?;
         debug!(
             elapsed_ms = started.elapsed().as_millis(),
             mode = ?self.mode,
@@ -418,11 +559,19 @@ impl FishS2SidecarTts {
         }
         let bin = find_native_engine(paths, "s2").ok_or_else(|| {
             VoiceError::Tts(
-                "Fish S2 Pro native engine (`s2`) not installed. Run ./scripts/build-tts-engines.sh s2."
-                    .into(),
+                if cfg!(windows) {
+                    "Missing s2.exe. See windows.md for licensing and installation."
+                } else {
+                    "Fish S2 Pro native engine (`s2`) not installed. Run ./scripts/build-tts-engines.sh s2."
+                }.into(),
             )
         })?;
 
+        // Linux checks listener ownership before reusing the resident helper.
+        #[cfg(target_os = "linux")]
+        let port: u16 = 4198;
+        #[cfg(not(target_os = "linux"))]
+        let port = sidecar_port()?;
         let args = vec![
             "-m".into(),
             gguf_path.to_string_lossy().into_owned(),
@@ -436,11 +585,11 @@ impl FishS2SidecarTts {
             "--host".into(),
             "127.0.0.1".into(),
             "--port".into(),
-            FISH_S2_PORT.to_string(),
+            port.to_string(),
         ];
         #[cfg(target_os = "linux")]
         let (sidecar, listener) = fish_linux::start(
-            &bin, &args, gguf_path, tokenizer_path, FISH_S2_PORT, _render,
+            &bin, &args, gguf_path, tokenizer_path, port, _render,
         )?;
         #[cfg(not(target_os = "linux"))]
         let sidecar = Some(ManagedSidecar::spawn(
@@ -449,21 +598,16 @@ impl FishS2SidecarTts {
             &args,
             tokenizer_path.parent(),
             &[],
-            FISH_S2_PORT,
+            port,
             None,
         )?);
-        let client = Client::builder()
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(Duration::from_secs(180))
-            .build()
-            .map_err(|e| VoiceError::Tts(e.to_string()))?;
+        let client = local_client(180)?;
 
         Ok(Self {
             _sidecar: sidecar,
             #[cfg(target_os = "linux")]
             listener,
-            base_url: format!("http://127.0.0.1:{FISH_S2_PORT}"),
+            base_url: format!("http://127.0.0.1:{port}"),
             client,
         })
     }
@@ -490,64 +634,36 @@ impl FishS2SidecarTts {
         Ok(form)
     }
 
-    /// Sends a Fish S2 `/generate` POST while polling `cancel` every 40 ms so barge-in or
-    /// `Stop Kova` never blocks waiting on a slow GPU synthesis, and retries briefly on 503 busy.
-    fn send_generate_cancellable(
+    async fn send_generate(
         &self,
         cleaned: &str,
         params_json: &str,
         ref_payload: Option<&(Vec<u8>, String, String)>,
-        cancel: &Arc<AtomicBool>,
-    ) -> Result<reqwest::blocking::Response, VoiceError> {
+    ) -> Result<reqwest::Response, VoiceError> {
         let busy_deadline = Instant::now() + Duration::from_secs(20);
         loop {
-            if cancel.load(Ordering::SeqCst) {
-                return Err(VoiceError::Cancelled);
-            }
             #[cfg(target_os = "linux")]
             self.listener.check()?;
             let form = Self::build_form(cleaned, params_json, ref_payload)?;
-            let client = self.client.clone();
             let url = format!("{}/generate", self.base_url);
-            let (tx, rx) = std::sync::mpsc::channel();
-            std::thread::spawn(move || {
-                let res = client.post(url).multipart(form).send();
-                let _ = tx.send(res);
-            });
-
-            let resp = loop {
-                if cancel.load(Ordering::SeqCst) {
-                    return Err(VoiceError::Cancelled);
-                }
-                match rx.recv_timeout(Duration::from_millis(40)) {
-                    Ok(Ok(r)) => break r,
-                    Ok(Err(e)) => {
-                        return Err(VoiceError::Tts(format!("Fish S2 Pro request failed: {e}")));
-                    }
-                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
-                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                        return Err(VoiceError::Tts(
-                            "Fish S2 Pro HTTP worker exited unexpectedly".into(),
-                        ));
-                    }
-                }
-            };
+            let resp = self.client
+                .post(url)
+                .multipart(form)
+                .send()
+                .await
+                .map_err(|e| VoiceError::Tts(format!("Fish S2 Pro request failed: {e}")))?;
 
             if resp.status() == reqwest::StatusCode::SERVICE_UNAVAILABLE
                 && Instant::now() < busy_deadline
             {
                 debug!("Fish S2 Pro busy finishing prior utterance; waiting briefly before retry");
-                for _ in 0..5 {
-                    if cancel.load(Ordering::SeqCst) {
-                        return Err(VoiceError::Cancelled);
-                    }
-                    std::thread::sleep(Duration::from_millis(50));
-                }
+                drop(resp);
+                tokio::time::sleep(Duration::from_millis(250)).await;
                 continue;
             }
             if !resp.status().is_success() {
                 let status = resp.status();
-                let detail = resp.text().unwrap_or_default();
+                let detail = resp.text().await.unwrap_or_default();
                 return Err(VoiceError::Tts(format!(
                     "Fish S2 Pro HTTP {status}: {detail}"
                 )));
@@ -568,6 +684,17 @@ impl TtsEngine for FishS2SidecarTts {
         sink: &dyn AudioSink,
         cancel: &Arc<AtomicBool>,
     ) -> Result<(), VoiceError> {
+        run_cancellable(cancel, self.stream_speech(req, sink, cancel))
+    }
+}
+
+impl FishS2SidecarTts {
+    async fn stream_speech(
+        &self,
+        req: &SpeakRequest,
+        sink: &dyn AudioSink,
+        cancel: &Arc<AtomicBool>,
+    ) -> Result<(), VoiceError> {
         let cleaned = prepare_for_fish_s2(&req.text, req.expressive);
         if cleaned.is_empty() {
             return Ok(());
@@ -576,6 +703,8 @@ impl TtsEngine for FishS2SidecarTts {
         let temp = req.temperature.unwrap_or(0.60).clamp(0.2, 1.2);
         let top_p = req.top_p.unwrap_or(0.70).clamp(0.3, 1.0);
         let top_k = req.top_k.unwrap_or(20).clamp(5, 100);
+        // Let the playback queue see actual generation gaps. A second
+        // startup buffer in s2 would hide the first few seconds of cadence.
         let params_json = match req.playback_mode {
             FishPlaybackMode::FullUtterance => json!({
                 "stream": false,
@@ -589,7 +718,7 @@ impl TtsEngine for FishS2SidecarTts {
                 "chunked": true,
                 "segment_sentences": true,
                 "sentence_pause_ms": 140,
-                "stream_start_buffer_ms": 1500,
+                "stream_start_buffer_ms": 0,
                 "temperature": temp,
                 "top_p": top_p,
                 "top_k": top_k
@@ -597,7 +726,7 @@ impl TtsEngine for FishS2SidecarTts {
             FishPlaybackMode::LiveStream => json!({
                 "stream": true,
                 "chunked": true,
-                "stream_start_buffer_ms": 3000,
+                "stream_start_buffer_ms": 0,
                 "temperature": temp,
                 "top_p": top_p,
                 "top_k": top_k
@@ -635,12 +764,14 @@ impl TtsEngine for FishS2SidecarTts {
         }
 
         let started = Instant::now();
-        let resp =
-            self.send_generate_cancellable(&cleaned, &params_json, ref_payload.as_ref(), cancel)?;
+        let resp = self
+            .send_generate(&cleaned, &params_json, ref_payload.as_ref())
+            .await?;
 
         if req.playback_mode == FishPlaybackMode::FullUtterance {
             let wav_bytes = resp
                 .bytes()
+                .await
                 .map_err(|e| VoiceError::Tts(format!("Fish S2 Pro WAV read failed: {e}")))?;
             if cancel.load(Ordering::SeqCst) {
                 return Err(VoiceError::Cancelled);
@@ -662,7 +793,7 @@ impl TtsEngine for FishS2SidecarTts {
             );
             sink.push_samples(&samples, cancel)?;
         } else {
-            stream_http_audio(resp, 44_100, true, sink, cancel)?;
+            stream_http_audio(resp, 44_100, true, sink, cancel).await?;
             debug!(
                 elapsed_ms = started.elapsed().as_millis(),
                 mode = req.playback_mode.as_str(),
@@ -823,28 +954,7 @@ impl TtsEngine for RemoteOpenAiTts {
         sink: &dyn AudioSink,
         cancel: &Arc<AtomicBool>,
     ) -> Result<(), VoiceError> {
-        // Both the daemon's blocking worker and the standalone CLI use this API.
-        // Drop the request on cancellation, even while awaiting headers or a body chunk.
-        let run = async {
-            let cancelled = async {
-                while !cancel.load(Ordering::SeqCst) {
-                    tokio::time::sleep(Duration::from_millis(40)).await;
-                }
-            };
-            tokio::select! {
-                biased;
-                _ = cancelled => Err(VoiceError::Cancelled),
-                result = self.stream_speech(req, sink, cancel) => result,
-            }
-        };
-        if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            return handle.block_on(run);
-        }
-        tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .map_err(|e| VoiceError::Tts(format!("Remote TTS runtime failed: {e}")))?
-            .block_on(run)
+        run_cancellable(cancel, self.stream_speech(req, sink, cancel))
     }
 }
 

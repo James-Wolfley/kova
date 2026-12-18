@@ -1,16 +1,25 @@
 # Kova's OpenCode Brain and worker sessions
 
-Design and implementation plan. The following notes distinguish the Linux implementation from the remaining roadmap.
+Design and implementation plan. The runtime section describes the implementation. The remaining sections include proposed work.
 
-## Linux runtime
+## Managed runtime on Linux and Windows
 
-Kova pins the official OpenCode 2.6.0 Linux x86-64 glibc release. The installer checks the archive and executable against compiled-in SHA-256 digests. For offline setup, select the original archive or the extracted executable. Kova verifies the private copy again before every start.
+Kova pins [OpenCode 2.6.0](https://github.com/anomalyco/opencode/releases/tag/v2.6.0). Linux x86-64 with glibc uses `opencode-linux-x64.tar.gz`. Windows x64 uses `opencode-windows-x64-baseline.zip`, which requires SSE4.2 and POPCNT. The installer checks the archive and executable against compiled-in SHA-256 digests. For offline setup, select the original archive or the extracted executable. Kova verifies the private copy again before every start.
 
 The managed server listens on an ephemeral loopback port. Kova checks authentication, process identity, version and temporary directory before attaching. It allows four launch attempts and resets the retry count after two healthy minutes. A failed launch leaves a previously paired Brain selected. If an already selected managed server fails on restart, Kova waits for recovery or an explicit switch back.
 
-Managed and paired modes retain separate Brain sessions, model choices and local notebooks. The visible Kova Chat log, worker attachments and other Kova preferences remain shared. Switching does not migrate a transcript or authorize access to the other server's provider accounts. Managed mode uses its own home and XDG directories and rejects inherited configuration at startup. Tools and plugins still run with your Linux user permissions. Only install extensions you trust.
+Managed and paired modes retain separate Brain sessions, model choices and local notebooks. The visible Kova Chat log, worker attachments and other Kova preferences remain shared. Switching does not migrate a transcript or authorize access to the other server's provider accounts. Managed mode uses its own home and XDG directories and rejects inherited configuration at startup. Tools and plugins still run with your user permissions. Only install extensions you trust.
 
-Run `python3 scripts/kova-worker-smoke.py target/release/kova --managed /path/to/opencode` to exercise switching in a disposable Bubblewrap environment without network access or provider credentials.
+On Linux, run `python3 scripts/kova-worker-smoke.py target/release/kova --managed /path/to/opencode` to exercise switching in a disposable Bubblewrap environment without network access or provider credentials.
+
+### Windows verification
+
+Use a disposable standard account on NTFS. Leave provider sign-in empty. Kova stores the private executable under `%LOCALAPPDATA%\kova\runtime\opencode` and the private profile under `%LOCALAPPDATA%\kova\managed`. A junction in either path, an inherited OpenCode project or machine policy can block startup. Use pairing if the machine requires that policy.
+
+1. Run the Windows `kova-opencode` test binary. Set `KOVA_TEST_WINDOWS_ZIP` to the full path of the official baseline archive and `KOVA_TEST_OPENCODE` to its extracted `opencode.exe`. Run the binary again with `--ignored verified_windows_archive private_servers_coexist_and_restart`. This checks the pin, concurrent servers, separate credentials, restart and database location.
+2. In Brain settings, try a modified copy of the ZIP. Verify that setup rejects it and keeps the current Brain selected. Then confirm **Download and install**. Check that the assistant folder belongs to the private profile and the provider list loads without importing accounts.
+3. End only the private `opencode.exe` identified by its full path. Confirm that Kova starts a new process. End the Kova daemon and verify that the private process exits. An independently running OpenCode service should stay up.
+4. Restart Kova, return to paired mode, then resume the managed Brain. Verify the private profile survives. With Kova stopped, rename the private executable. Restart and use **Use local file** to restore it from the official ZIP. Verify that the same assistant folder opens.
 
 ## Product decision
 

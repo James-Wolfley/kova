@@ -10,10 +10,13 @@ struct Status {
     project: String,
     error: Option<String>,
     download: bool,
+    #[serde(default)]
+    upgrade_available: bool,
 }
 
 pub(super) enum Choice {
     Install(Option<String>),
+    Upgrade,
     Start,
     Stop,
     Server(String),
@@ -60,6 +63,7 @@ impl UiState {
     fn confirm_switch(&mut self) {
         match self.setup.confirm.take() {
             Some(Choice::Install(source)) => self.request_managed("install", source),
+            Some(Choice::Upgrade) => self.request_managed("upgrade", None),
             Some(Choice::Start) => self.request_managed("start", None),
             Some(Choice::Stop) => self.request_managed("stop", None),
             Some(Choice::Server(id)) if !self.managed_selected() => {
@@ -133,6 +137,7 @@ fn confirmation(state: &UiState, choice: &Choice, k: &Kit) -> El {
             state.server_name(id),
             project.display()
         ),
+        Choice::Upgrade => "Download the tested OpenCode update? Kova will stop the idle managed Brain, back up its private data and restart it. If validation fails, Kova will restore the previous version and data.".into(),
         Choice::Stop => "Stop managed OpenCode and return to your saved paired Brain and conversation? If you have no paired Brain, connect a server next.".into(),
         other => {
             let verb = match other {
@@ -166,7 +171,7 @@ fn install(state: &UiState, status: &Status, k: &Kit) -> El {
                     .key("brain-download"),
             )
             .child(
-                Button::new("Use local executable")
+                Button::new("Use local file")
                     .on_press(|s: &mut UiState| s.setup.local = true)
                     .build(k)
                     .key("brain-local"),
@@ -175,7 +180,11 @@ fn install(state: &UiState, status: &Status, k: &Kit) -> El {
     controls = controls
         .child(
             TextInput::new(&state.setup.path)
-                .placeholder("Absolute path to the OpenCode executable")
+                .placeholder(if cfg!(windows) {
+                    "OpenCode 2.6.0 x64 baseline ZIP or EXE (full path)"
+                } else {
+                    "OpenCode 2.6.0 executable or tar.gz (full path)"
+                })
                 .on_edit(|s: &mut UiState| &mut s.setup.path)
                 .build(k)
                 .grow(1.)
@@ -200,19 +209,40 @@ fn install(state: &UiState, status: &Status, k: &Kit) -> El {
     controls
 }
 
+#[cfg(windows)]
+fn show_directory(folder: &Path) -> bool {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL};
+    let wide: Vec<u16> = folder.as_os_str().encode_wide().chain([0]).collect();
+    // SAFETY: the checked directory path is NUL terminated and lives through the call.
+    let result = unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            windows_sys::w!("open"),
+            wide.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    result as isize > 32
+}
+
+#[cfg(not(windows))]
+fn show_directory(folder: &Path) -> bool {
+    std::process::Command::new("xdg-open")
+        .arg(folder)
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
 fn open_folder(state: &mut UiState) {
     let folder = state.snapshot.config.brain.project_dir.clone();
     let Some(handle) = state.ui_handle.clone() else {
         return;
     };
     std::thread::spawn(move || {
-        if !folder.is_absolute()
-            || !folder.is_dir()
-            || !std::process::Command::new(if cfg!(windows) { "explorer.exe" } else { "xdg-open" })
-                .arg(&folder)
-                .status()
-                .is_ok_and(|s| s.success())
-        {
+        if !folder.is_absolute() || !folder.is_dir() || !show_directory(&folder) {
             handle.update(move |s, _| {
                 s.notice = Some((
                     format!("Could not open {} locally.", folder.display()),
@@ -245,6 +275,7 @@ pub(super) fn card(state: &UiState, k: &Kit) -> El {
     }
     let description = match setup.pending {
         Some("install") => "Installing and verifying OpenCode…",
+        Some("upgrade") => "Updating managed OpenCode and checking history…",
         Some("start") => "Starting managed OpenCode…",
         Some("stop") => "Returning to paired OpenCode…",
         Some(_) => "Checking managed OpenCode…",
@@ -302,6 +333,14 @@ pub(super) fn card(state: &UiState, k: &Kit) -> El {
                         .key("brain-resume"),
                 );
             }
+            if managed && status.running && status.upgrade_available {
+                runtime = runtime.child(
+                    Button::new("Update managed OpenCode")
+                        .on_press(|s: &mut UiState| s.setup.confirm = Some(Choice::Upgrade))
+                        .build(k)
+                        .key("brain-upgrade"),
+                );
+            }
             if managed {
                 runtime = runtime.child(
                     Button::new("Return to paired OpenCode")
@@ -312,7 +351,7 @@ pub(super) fn card(state: &UiState, k: &Kit) -> El {
             }
         }
     }
-    if cfg!(target_os = "linux") {
+    if cfg!(any(target_os = "linux", all(windows, target_arch = "x86_64"))) {
         rows.push(runtime);
     }
     if !managed && !setup.switching() {
@@ -344,7 +383,7 @@ pub(super) fn card(state: &UiState, k: &Kit) -> El {
     section_card("OpenCode setup", rows, k)
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(all(test, any(target_os = "linux", all(windows, target_arch = "x86_64"))))]
 mod tests {
     use super::*;
 
@@ -363,6 +402,7 @@ mod tests {
             project: "/private/assistant".into(),
             error: None,
             download: true,
+            upgrade_available: false,
         }
     }
 
@@ -379,7 +419,8 @@ mod tests {
                     download,
                     ..status(false, false)
                 });
-                state.setup.path = TextEdit::new("/opt/opencode");
+                let local = if cfg!(windows) { r"C:\Downloads\OpenCode CLI.zip" } else { "/opt/opencode" };
+                state.setup.path = TextEdit::new(local);
                 let mut rt =
                     rune::Runtime::new(state, view, (890., 530.), rune::Env::new(dark, 1.));
                 rt.frame(0.);
@@ -397,9 +438,38 @@ mod tests {
                 click(&mut rt, "brain-confirm");
                 assert!(
                     matches!(rx.try_recv(), Ok((ControlRequest::ManagedBrain { action, source }, _))
-                    if action == "install" && source.as_deref() == (!download).then_some("/opt/opencode"))
+                    if action == "install" && source.as_deref() == (!download).then_some(local))
                 );
                 assert!(rt.find(key).is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn managed_upgrade_requires_confirmation_and_a_private_server() {
+        for managed in [false, true] {
+            let mut state = preview_state(NavPage::Brain);
+            if managed {
+                state.snapshot.config.brain.connection_id = Some(MANAGED.into());
+            }
+            let (tx, rx) = std_mpsc::channel();
+            state.cmd_tx = Some(tx);
+            state.setup.status = Some(Status {
+                upgrade_available: true,
+                running: true,
+                ..status(true, managed)
+            });
+            let mut rt = rune::Runtime::new(state, view, (980., 760.), rune::Env::new(true, 1.));
+            rt.frame(0.);
+            assert_eq!(rt.find("brain-upgrade").is_some(), managed);
+            if managed {
+                click(&mut rt, "brain-upgrade");
+                assert!(rx.try_recv().is_err());
+                click(&mut rt, "brain-confirm");
+                assert!(
+                    matches!(rx.try_recv(), Ok((ControlRequest::ManagedBrain { action, source: None }, _))
+                    if action == "upgrade")
+                );
             }
         }
     }

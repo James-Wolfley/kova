@@ -363,7 +363,7 @@ pub struct DaemonCore {
     ambient_ring: Mutex<AmbientRingBuffer>,
     gate_session: Mutex<()>,
     brain_send: Mutex<()>,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", all(windows, target_arch = "x86_64")))]
     managed: Mutex<managed::Supervisor>,
     worker_send: Mutex<()>,
     attachment_lock: Mutex<()>,
@@ -382,7 +382,7 @@ impl DaemonCore {
         std::fs::create_dir_all(&paths.state_dir)?;
         managed::validate(&config, &paths)?;
         let memory = managed::notebook(&paths, managed::selected(&config))?;
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         crate::updates::start_scheduler(paths.clone());
         config.autostart = service::is_enabled();
 
@@ -528,7 +528,7 @@ impl DaemonCore {
             ambient_ring: Mutex::new(AmbientRingBuffer::default()),
             gate_session: Mutex::new(()),
             brain_send: Mutex::new(()),
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", all(windows, target_arch = "x86_64")))]
             managed: Mutex::default(),
             worker_send: Mutex::new(()),
             attachment_lock: Mutex::new(()),
@@ -562,7 +562,7 @@ impl DaemonCore {
         for conn in &config.connections {
             core.attach_connection(conn).await;
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", all(windows, target_arch = "x86_64")))]
         let monitor = tokio::spawn(core.clone().supervise_managed());
         core.sync_memory().await;
         core.publish_snapshot().await;
@@ -709,7 +709,7 @@ impl DaemonCore {
             }
         }
 
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", all(windows, target_arch = "x86_64")))]
         monitor.abort();
         core.shutdown().await;
         Ok(())
@@ -717,7 +717,7 @@ impl DaemonCore {
 
     async fn shutdown(&self) {
         // An unfinished download must not prevent the daemon from exiting.
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", all(windows, target_arch = "x86_64")))]
         let _ = tokio::time::timeout(Duration::from_secs(6), async {
             self.managed.lock().await.shutdown().await;
         }).await;
@@ -839,6 +839,7 @@ impl DaemonCore {
             }
         };
         let inv = client.fetch_inventory(&conn_id, dir.as_deref()).await;
+        let compatible = inv.connected;
         {
             let mut inner = self.inner.write().await;
             if inner.config.brain.connection_id.as_deref() == Some(&conn_id) {
@@ -853,6 +854,9 @@ impl DaemonCore {
                 };
             }
             inner.inventories.insert(conn_id.clone(), inv);
+        }
+        if !compatible {
+            return;
         }
         // Clean up any leftover legacy `[Kova Gatekeeper]` sessions from older builds now that
         // the Gatekeeper uses OpenCode's stateless `/api/experimental/generate/text` endpoint.

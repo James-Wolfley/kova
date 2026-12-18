@@ -16,6 +16,17 @@ RUNTIME = (
     "sherpa-onnx-cxx-api.dll",
 )
 CUDA = ("cudart64_", "cublas64_", "cublaslt64_")
+NOTICES = "THIRD-PARTY-NOTICES.txt"
+TEXT_LIMITS = {"LICENSE": 64 * 1024, NOTICES: 16 * 1024**2}
+
+
+def check_text(path):
+    if (path.is_symlink() or not path.is_file()
+            or not 0 < path.stat().st_size <= TEXT_LIMITS[path.name]):
+        raise ValueError(f"Invalid notice file or size: {path.name}")
+    text = path.read_text(encoding="utf-8-sig")
+    if not text.strip() or "\0" in text:
+        raise ValueError(f"Expected nonempty UTF-8 text: {path.name}")
 
 
 def imports(path):
@@ -64,12 +75,18 @@ def main():
         parser.add_argument(f"--{name}", type=Path, required=True)
     args = parser.parse_args()
     files = runtime_files(args.backend, args.bin, args.dll_dir, os.getenv("CROSS_CUDA_BIN"))
+    notices = ROOT / "target/notices" / f"windows-{args.backend}" / NOTICES
+    for path in (ROOT / "LICENSE", notices):
+        if path == notices and not path.exists() and not path.is_symlink():
+            continue
+        check_text(path)
+        files.append(path)
     args.out.mkdir(parents=True, exist_ok=True)
     dest = args.out / f"kova-windows-x64-{args.backend}.zip"
     with tempfile.TemporaryDirectory(dir=args.out) as tmp:
         staged = Path(tmp) / dest.name
         with zipfile.ZipFile(staged, "w", zipfile.ZIP_DEFLATED, compresslevel=3) as archive:
-            for path in [*files, ROOT / "docs/windows.md"]:
+            for path in [*files, ROOT / "docs/windows.md", ROOT / "scripts/install-tts-engines.py"]:
                 archive.write(path, path.name)
         with zipfile.ZipFile(staged) as archive:
             if bad := archive.testzip():

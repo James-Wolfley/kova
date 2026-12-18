@@ -130,7 +130,7 @@ fn canonical_base(url: &Url) -> Result<Url, OpenCodeError> {
 }
 
 /// Redeems an `opencode pair` link (or verifies a direct unauthenticated server URL) and checks
-/// `GET /api/project` before returning.
+/// the V2 version, projects and session list before returning.
 pub async fn redeem_and_verify(pair_input: &str) -> Result<PairedServer, OpenCodeError> {
     let candidates = parse_pair_candidates(pair_input)?;
     let http = reqwest::Client::builder()
@@ -178,30 +178,30 @@ pub async fn redeem_and_verify(pair_input: &str) -> Result<PairedServer, OpenCod
             None
         };
 
-        // Verify with GET /api/project
-        let verify_url = format!("{base_str}/api/project");
-        let mut req = http.get(&verify_url);
-        if let Some(ref tok) = token {
-            req = req.basic_auth("opencode", Some(tok));
-        }
-        match req.send().await {
-            Ok(resp) if resp.status().is_success() => {
-                // Ensure response is valid JSON array (bare array per OpenCode V2).
-                let _: serde_json::Value = resp.json().await.map_err(|e| {
-                    OpenCodeError::Protocol(format!("invalid /api/project JSON: {e}"))
-                })?;
+        let client = crate::OpenCodeClient::new(&base_str, token.clone())?;
+        match tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            client.check_compatibility().await?;
+            client.list_projects().await.map_err(|_| {
+                OpenCodeError::Protocol("Expected OpenCode V2 projects from /api/project".into())
+            })?;
+            client.list_sessions(None).await.map_err(|_| {
+                OpenCodeError::Protocol("Expected OpenCode V2 history from /api/session".into())
+            })?;
+            Ok(())
+        })
+        .await
+        {
+            Ok(Ok(())) => {
                 return Ok(PairedServer {
                     base_url: base_str,
                     token,
                 });
             }
-            Ok(resp) => {
-                let status = resp.status().as_u16();
-                let detail = resp.text().await.unwrap_or_default();
-                last_err = Some(OpenCodeError::Status { status, detail });
-            }
-            Err(e) => {
-                last_err = Some(OpenCodeError::Http(e));
+            Ok(Err(err)) => last_err = Some(err),
+            Err(_) => {
+                last_err = Some(OpenCodeError::Protocol(
+                    "OpenCode compatibility check timed out".into(),
+                ))
             }
         }
     }

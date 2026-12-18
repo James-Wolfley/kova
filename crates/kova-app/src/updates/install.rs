@@ -1,9 +1,8 @@
-use super::feed::{MAX_SIZE, Release};
+use super::{copy_hash, digest, feed::Release};
 use anyhow::{Context, Result, ensure};
-use ring::digest::{Context as Hash, SHA256};
 use std::{
     fs::{self, File, Permissions},
-    io::{Read, Write},
+    io::Read,
     os::unix::fs::{FileExt, MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
 };
@@ -58,35 +57,6 @@ fn verify_target(file: &File) -> Result<()> {
         "Expected a native ELF executable"
     );
     Ok(())
-}
-
-fn copy_hash(input: impl Read, mut output: impl Write, size: u64) -> Result<String> {
-    ensure!((1..=MAX_SIZE).contains(&size), "Invalid file size");
-    let mut hash = Hash::new(&SHA256);
-    let mut input = input.take(size + 1);
-    let mut buf = [0; 65536];
-    let mut total = 0;
-    loop {
-        let n = input.read(&mut buf)?;
-        if n == 0 {
-            break;
-        }
-        total += n as u64;
-        hash.update(&buf[..n]);
-        output.write_all(&buf[..n])?;
-    }
-    ensure!(total == size, "Binary length mismatch");
-    Ok(hash
-        .finish()
-        .as_ref()
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect())
-}
-
-fn digest(path: &Path) -> Result<String> {
-    let file = File::open(path)?;
-    copy_hash(&file, std::io::sink(), file.metadata()?.len())
 }
 
 fn replace(file: NamedTempFile, path: &Path) -> Result<()> {

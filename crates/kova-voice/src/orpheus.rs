@@ -13,7 +13,7 @@ use llama_cpp_2::model::params::LlamaModelParams;
 use llama_cpp_2::token::LlamaToken;
 use llama_cpp_2::token::{data::LlamaTokenData, data_array::LlamaTokenDataArray};
 use ort::session::Session;
-use ort::value::Tensor;
+use ort::value::{DynValue, TensorRef};
 use tracing::info;
 
 use crate::error::VoiceError;
@@ -44,6 +44,7 @@ const SAMPLES_PER_FRAME: usize = 2048;
 const LEFT_CTX: usize = 2;
 const HOP_FRAMES: usize = 4;
 const RIGHT_CTX: usize = 1;
+const WINDOW_FRAMES: usize = LEFT_CTX + HOP_FRAMES + RIGHT_CTX;
 
 // Each SNAC position has a disjoint vocabulary. Sampling the entire text
 // vocabulary here also lets an invalid code discard a whole frame of speech.
@@ -88,7 +89,7 @@ fn llama_backend() -> Result<&'static LlamaBackend, VoiceError> {
     res.as_ref().map_err(|e| VoiceError::Tts(e.clone()))
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Default)]
 struct SnacFrame {
     c0: i64,
     c1: [i64; 2],
@@ -138,6 +139,82 @@ fn sampler_limits_each_position_to_its_codebook_and_stops() {
         }
     }
     assert!(fill_candidates(&mut candidates, &[], 0, &[]).is_err());
+}
+
+#[test]
+#[ignore = "CPU context benchmark, requires KOVA_SNAC_GGUF"]
+fn benchmark_snac_context_reset() {
+    use std::time::{Duration, Instant};
+
+    let backend = llama_backend().unwrap();
+    let path = std::env::var_os("KOVA_SNAC_GGUF").unwrap();
+    let params = LlamaModelParams::default().with_n_gpu_layers(0);
+    let model = LlamaModel::load_from_file(backend, Path::new(&path), &params).unwrap();
+    let create = || {
+        model
+            .new_context(
+                backend,
+                LlamaContextParams::default()
+                    .with_n_ctx(NonZeroU32::new(2048))
+                    .with_n_batch(512)
+                    .with_n_threads(2)
+                    .with_n_threads_batch(2)
+                    .with_offload_kqv(false)
+                    .with_op_offload(false),
+            )
+            .unwrap()
+    };
+    let mut batch = LlamaBatch::new(512, 1);
+    let mut ctx = create();
+    let mut fresh = Duration::ZERO;
+    let mut reset = Duration::ZERO;
+    for text in [42, 81, 42] {
+        batch.clear();
+        for id in [
+            TOKEN_START_OF_HUMAN,
+            TOKEN_BOS,
+            text,
+            TOKEN_EOT,
+            TOKEN_END_OF_HUMAN,
+            TOKEN_START_OF_AI,
+            TOKEN_START_OF_SPEECH,
+        ] {
+            batch
+                .add(
+                    LlamaToken(id),
+                    batch.n_tokens(),
+                    &[0],
+                    id == TOKEN_START_OF_SPEECH,
+                )
+                .unwrap();
+        }
+        let start = Instant::now();
+        let mut reference = create();
+        fresh += start.elapsed();
+        let start = Instant::now();
+        ctx.synchronize();
+        ctx.clear_kv_cache();
+        reset += start.elapsed();
+        let mut expected = SnacSampler::new(&[TOKEN_EOT, TOKEN_END_OF_SPEECH]);
+        let mut actual = SnacSampler::new(&[TOKEN_EOT, TOKEN_END_OF_SPEECH]);
+        for slot in 0..TOKENS_PER_FRAME {
+            reference.decode(&mut batch).unwrap();
+            ctx.decode(&mut batch).unwrap();
+            assert!(
+                reference
+                    .get_logits()
+                    .iter()
+                    .zip(ctx.get_logits())
+                    .all(|(a, b)| a.to_bits() == b.to_bits())
+            );
+            let token = expected.next(reference.get_logits(), slot).unwrap();
+            assert_eq!(actual.next(ctx.get_logits(), slot).unwrap(), token);
+            let Some(token) = token else { break };
+            batch.clear();
+            batch.add(token, 7 + slot as i32, &[0], true).unwrap();
+        }
+    }
+    eprintln!("3 contexts: fresh={fresh:?} reset={reset:?}");
 }
 
 // Separate processes let llama.cpp initialize each graph from scratch.
@@ -254,6 +331,7 @@ fn benchmark_snac_projection() {
 /// 3. Decoded PCM pushes into the prebuffered PipeWire playback ring with backpressure.
 pub struct OrpheusTts {
     model: Arc<LlamaModel>,
+    context_init: Mutex<()>,
     stops: Vec<i32>,
     snac: Arc<Mutex<Session>>,
     model_path: PathBuf,
@@ -338,6 +416,7 @@ impl OrpheusTts {
         info!(path = %gguf_path.display(), flavor = ?flavor, "{label} + SNAC loaded");
         Ok(Self {
             model: Arc::new(model),
+            context_init: Mutex::new(()),
             stops,
             snac: Arc::new(Mutex::new(snac)),
             model_path: gguf_path.to_path_buf(),
@@ -384,6 +463,9 @@ impl TtsEngine for OrpheusTts {
         };
         if cleaned.is_empty() {
             return Ok(());
+        }
+        if cancel.load(Ordering::Relaxed) {
+            return Err(VoiceError::Cancelled);
         }
 
         let started = std::time::Instant::now();
@@ -435,6 +517,9 @@ impl TtsEngine for OrpheusTts {
                 .with_n_ctx(NonZeroU32::new(n_ctx))
                 .with_n_batch(512)
         };
+        // llama-cpp-2 warns that concurrent context constructors can mutate
+        // model metadata. Serialize both attempts, never playback or decoding.
+        let init = self.context_init.lock().unwrap_or_else(|e| e.into_inner());
         let mut ctx = self
             .model
             .new_context(backend, ctx_params())
@@ -448,6 +533,7 @@ impl TtsEngine for OrpheusTts {
                 )
             })
             .map_err(|e| VoiceError::Tts(format!("failed to create llama context: {e}")))?;
+        drop(init);
 
         // Prefill prompt.
         let mut batch = LlamaBatch::new(512, 1);
@@ -457,6 +543,9 @@ impl TtsEngine for OrpheusTts {
                 .add(tok, idx as i32, &[0], is_last)
                 .map_err(|e| VoiceError::Tts(e.to_string()))?;
             if batch.n_tokens() == 512 || is_last {
+                if cancel.load(Ordering::Relaxed) {
+                    return Err(VoiceError::Cancelled);
+                }
                 ctx.decode(&mut batch)
                     .map_err(|e| VoiceError::Tts(format!("prefill decode failed: {e}")))?;
                 batch.clear();
@@ -481,7 +570,7 @@ impl TtsEngine for OrpheusTts {
             let mut slot_idx = 0usize;
             let mut generated_frames = 0usize;
 
-            for _ in 0..max_gen_tokens {
+            for step in 0..max_gen_tokens {
                 if cancel.load(Ordering::Relaxed) {
                     break;
                 }
@@ -504,6 +593,10 @@ impl TtsEngine for OrpheusTts {
                     }
                 }
 
+                // No subsequent sample consumes logits from the final token.
+                if step + 1 == max_gen_tokens || cancel.load(Ordering::Relaxed) {
+                    break;
+                }
                 batch.clear();
                 batch
                     .add(next_tok, n_cur, &[0], true)
@@ -551,79 +644,194 @@ fn run_snac_worker(
     sink: &dyn AudioSink,
     cancel: &Arc<AtomicBool>,
 ) -> Result<usize, VoiceError> {
-    let mut frames: Vec<SnacFrame> = Vec::with_capacity(64);
+    stream_windows(rx, cancel, |frames, skip, take| {
+        push_snac_window(&snac, frames, skip, take, sink, cancel)
+    })
+}
+
+fn stream_windows(
+    input: impl IntoIterator<Item = SnacFrame>,
+    cancel: &AtomicBool,
+    mut emit: impl FnMut(&[SnacFrame], usize, Option<usize>) -> Result<usize, VoiceError>,
+) -> Result<usize, VoiceError> {
+    let mut frames = [SnacFrame::default(); WINDOW_FRAMES];
+    let mut len = 0;
     let mut emitted_frames = 0usize;
     let mut total_samples = 0usize;
 
-    while let Ok(frame) = rx.recv() {
+    for frame in input {
         if cancel.load(Ordering::Relaxed) {
             return Err(VoiceError::Cancelled);
         }
-        frames.push(frame);
+        frames[len] = frame;
+        len += 1;
 
         // Once we have enough new frames + right lookahead, decode a seamless interior slice.
-        let unemitted = frames.len().saturating_sub(emitted_frames);
-        if unemitted >= HOP_FRAMES + RIGHT_CTX {
-            let emit_count = unemitted - RIGHT_CTX;
-            let win_start = emitted_frames.saturating_sub(LEFT_CTX);
-            let win_end = frames.len();
-            let pcm = decode_snac_window(&snac, &frames[win_start..win_end])?;
-            let skip_left = (emitted_frames - win_start) * SAMPLES_PER_FRAME;
-            let take = emit_count * SAMPLES_PER_FRAME;
-            if skip_left + take <= pcm.len() {
-                let slice = &pcm[skip_left..skip_left + take];
-                sink.push_samples(slice, cancel)?;
-                total_samples += slice.len();
-            }
-            emitted_frames += emit_count;
-
-            // Compact old history beyond LEFT_CTX so memory stays bounded.
-            if emitted_frames > LEFT_CTX + 16 {
-                let drop_n = emitted_frames - LEFT_CTX;
-                frames.drain(..drop_n);
-                emitted_frames -= drop_n;
-            }
+        if len == emitted_frames + HOP_FRAMES + RIGHT_CTX {
+            total_samples += emit(&frames[..len], emitted_frames, Some(HOP_FRAMES))?;
+            let emitted = emitted_frames + HOP_FRAMES;
+            emitted_frames = emitted.min(LEFT_CTX);
+            frames.copy_within(emitted - emitted_frames..len, 0);
+            len = emitted_frames + RIGHT_CTX;
         }
     }
 
     // Flush remaining tail frames (if not cancelled).
-    if !cancel.load(Ordering::Relaxed) && emitted_frames < frames.len() {
-        let win_start = emitted_frames.saturating_sub(LEFT_CTX);
-        let pcm = decode_snac_window(&snac, &frames[win_start..])?;
-        let skip_left = (emitted_frames - win_start) * SAMPLES_PER_FRAME;
-        if skip_left < pcm.len() {
-            let slice = &pcm[skip_left..];
-            sink.push_samples(slice, cancel)?;
-            total_samples += slice.len();
-        }
+    if !cancel.load(Ordering::Relaxed) && emitted_frames < len {
+        total_samples += emit(&frames[..len], emitted_frames, None)?;
     }
 
     Ok(total_samples)
 }
 
-fn decode_snac_window(snac: &Mutex<Session>, window: &[SnacFrame]) -> Result<Vec<f32>, VoiceError> {
+#[test]
+fn sliding_windows_keep_exact_context_and_flush_each_tail_once() {
+    let cancel = AtomicBool::new(false);
+    for n in 0..=128 {
+        let frames = (0..n).map(|i| SnacFrame {
+            c0: i as i64,
+            ..Default::default()
+        });
+        let mut next = 0usize;
+        let count = stream_windows(frames, &cancel, |window, skip, take| {
+            let start = next.saturating_sub(LEFT_CTX);
+            let end = n.min(next + HOP_FRAMES + RIGHT_CTX);
+            assert!(window.iter().map(|f| f.c0 as usize).eq(start..end));
+            assert_eq!(skip, next - start);
+            let emitted = take.unwrap_or(window.len() - skip);
+            assert_eq!(emitted, HOP_FRAMES.min(n - next));
+            next += emitted;
+            Ok(emitted * SAMPLES_PER_FRAME)
+        })
+        .unwrap();
+        assert_eq!(count, n * SAMPLES_PER_FRAME);
+    }
+}
+
+fn push_snac_window(
+    snac: &Mutex<Session>,
+    window: &[SnacFrame],
+    skip: usize,
+    take: Option<usize>,
+    sink: &dyn AudioSink,
+    cancel: &Arc<AtomicBool>,
+) -> Result<usize, VoiceError> {
+    // The output owns its storage. Release the session before sink backpressure.
+    let output = decode_snac_window(snac, window)?;
+    let (_, audio) = output
+        .try_extract_tensor::<f32>()
+        .map_err(|e| VoiceError::Onnx(e.to_string()))?;
+    let start = skip * SAMPLES_PER_FRAME;
+    let end = take.map_or(audio.len(), |n| start + n * SAMPLES_PER_FRAME);
+    let Some(slice) = audio.get(start..end).filter(|s| !s.is_empty()) else {
+        return Ok(0);
+    };
+    sink.push_samples(slice, cancel)?;
+    Ok(slice.len())
+}
+
+fn decode_snac_window(snac: &Mutex<Session>, window: &[SnacFrame]) -> Result<DynValue, VoiceError> {
     let n = window.len();
-    let mut c0 = Vec::with_capacity(n);
-    let mut c1 = Vec::with_capacity(n * 2);
-    let mut c2 = Vec::with_capacity(n * 4);
-    for f in window {
-        c0.push(f.c0);
-        c1.extend_from_slice(&f.c1);
-        c2.extend_from_slice(&f.c2);
+    let mut c0 = [0; WINDOW_FRAMES];
+    let mut c1 = [[0; 2]; WINDOW_FRAMES];
+    let mut c2 = [[0; 4]; WINDOW_FRAMES];
+    for (i, f) in window.iter().enumerate() {
+        c0[i] = f.c0;
+        c1[i] = f.c1;
+        c2[i] = f.c2;
     }
 
-    let t0 = Tensor::from_array(([1usize, n], c0)).map_err(|e| VoiceError::Onnx(e.to_string()))?;
-    let t1 =
-        Tensor::from_array(([1usize, n * 2], c1)).map_err(|e| VoiceError::Onnx(e.to_string()))?;
-    let t2 =
-        Tensor::from_array(([1usize, n * 4], c2)).map_err(|e| VoiceError::Onnx(e.to_string()))?;
+    let t0 = TensorRef::from_array_view(([1usize, n], &c0[..n]))
+        .map_err(|e| VoiceError::Onnx(e.to_string()))?;
+    let t1 = TensorRef::from_array_view(([1usize, n * 2], c1[..n].as_flattened()))
+        .map_err(|e| VoiceError::Onnx(e.to_string()))?;
+    let t2 = TensorRef::from_array_view(([1usize, n * 4], c2[..n].as_flattened()))
+        .map_err(|e| VoiceError::Onnx(e.to_string()))?;
 
     let mut session = snac.lock().unwrap_or_else(|e| e.into_inner());
     let outputs = session
         .run(ort::inputs![t0, t1, t2])
         .map_err(|e| VoiceError::Onnx(format!("SNAC decode failed: {e}")))?;
-    let (_, audio) = outputs[0]
-        .try_extract_tensor::<f32>()
-        .map_err(|e| VoiceError::Onnx(e.to_string()))?;
-    Ok(audio.to_vec())
+    outputs
+        .into_iter()
+        .next()
+        .map(|(_, value)| value)
+        .ok_or_else(|| VoiceError::Onnx("SNAC decoder returned no audio".into()))
+}
+
+#[test]
+#[ignore = "CPU streaming parity check, requires KOVA_SNAC_ONNX"]
+fn snac_stream_matches_owned_tensors_and_full_history() {
+    use ort::value::Tensor;
+    struct Sink<'a> {
+        session: &'a Mutex<Session>,
+        chunks: Mutex<Vec<Vec<f32>>>,
+    }
+    impl AudioSink for Sink<'_> {
+        fn push_samples(&self, samples: &[f32], _: &Arc<AtomicBool>) -> Result<(), VoiceError> {
+            assert!(self.session.try_lock().is_ok());
+            self.chunks.lock().unwrap().push(samples.to_vec());
+            Ok(())
+        }
+        fn finish_utterance(&self) {}
+    }
+    let path = std::env::var_os("KOVA_SNAC_ONNX").unwrap();
+    // SNAC has RandomNormalLike nodes. Run both paths in lockstep on fresh
+    // sessions so they consume the same noise sequence for each window.
+    let snac = Arc::new(Mutex::new(build_cpu_session(Path::new(&path), 2).unwrap()));
+    let mut reference = build_cpu_session(Path::new(&path), 2).unwrap();
+    let cancel = Arc::new(AtomicBool::new(false));
+    for n in [1, 4, 5, 10, 23] {
+        let frames: Vec<_> = (0..n)
+            .map(|i| {
+                let base = i * 7;
+                SnacFrame {
+                    c0: base,
+                    c1: [base + 1, base + 4],
+                    c2: [base + 2, base + 3, base + 5, base + 6],
+                }
+            })
+            .collect();
+        let sink = Sink {
+            session: &snac,
+            chunks: Mutex::default(),
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        for &frame in &frames {
+            tx.send(frame).unwrap();
+        }
+        drop(tx);
+        let total = run_snac_worker(snac.clone(), rx, &sink, &cancel).unwrap();
+        assert_eq!(total, frames.len() * SAMPLES_PER_FRAME);
+        let chunks = sink.chunks.into_inner().unwrap();
+        let mut expected = Vec::new();
+        for i in (0..frames.len()).step_by(HOP_FRAMES) {
+            let start = i.saturating_sub(LEFT_CTX);
+            let end = frames.len().min(i + HOP_FRAMES + RIGHT_CTX);
+            let window = &frames[start..end];
+            let tensor = |data: Vec<i64>| Tensor::from_array(([1, data.len()], data)).unwrap();
+            let outputs = reference
+                .run(ort::inputs![
+                    tensor(window.iter().map(|f| f.c0).collect()),
+                    tensor(window.iter().flat_map(|f| f.c1).collect()),
+                    tensor(window.iter().flat_map(|f| f.c2).collect()),
+                ])
+                .unwrap();
+            let (_, audio) = outputs[0].try_extract_tensor::<f32>().unwrap();
+            let left = (i - start) * SAMPLES_PER_FRAME;
+            let take = HOP_FRAMES.min(frames.len() - i) * SAMPLES_PER_FRAME;
+            expected.push(audio[left..left + take].to_vec());
+        }
+        assert_eq!(chunks.len(), expected.len());
+        for (chunk, (a, b)) in chunks.iter().zip(expected).enumerate() {
+            assert_eq!(a.len(), b.len());
+            for (sample, (&v, w)) in a.iter().zip(b).enumerate() {
+                assert_eq!(
+                    v.to_bits(),
+                    w.to_bits(),
+                    "{n} frames, chunk {chunk}, sample {sample}: {v} vs {w}"
+                );
+            }
+        }
+    }
 }

@@ -15,6 +15,7 @@ def main():
     parser.add_argument("archive", type=Path)
     parser.add_argument("sha256")
     parser.add_argument("models", nargs="+")
+    parser.add_argument("--reference", action="append", default=[], help="Saved voice ID, repeat to alternate")
     parser.add_argument("--data", type=Path, default=Path(os.environ["LOCALAPPDATA"]) / "kova")
     args = parser.parse_args()
     if not (args.data / "models").is_dir():
@@ -35,7 +36,8 @@ def main():
                    KOVA_RUNTIME_DIR=str(root / "runtime"), KOVA_STATE_DIR=str(root / "state"),
                    PATH=str(Path(env["SYSTEMROOT"]) / "System32"))
         subprocess.run([sys.executable, str(bench), "--binary", str(root / "kova.exe"),
-                        "--repeats", "1", *args.models], cwd=root, env=env, check=True)
+                        "--repeats", "1", *args.models, *(f"--reference={v}" for v in args.reference)],
+                       cwd=root, env=env, check=True)
 
 
 if __name__ == "__main__":

@@ -11,7 +11,7 @@ mod model_manager;
 mod service;
 mod tts_cli;
 mod voice_preview;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 mod updates;
 
 #[cfg(feature = "ui")]
@@ -39,7 +39,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     /// Check, install or roll back signed Kova releases.
     Update {
         #[command(subcommand)]
@@ -166,6 +166,8 @@ enum OverlayCtlAction {
 }
 
 fn main() -> Result<()> {
+    #[cfg(windows)]
+    updates::remember_executable();
     let cli = Cli::parse();
     let rendering = matches!(cli.command, Some(Command::Tts(_)));
     tracing_subscriber::fmt()
@@ -180,7 +182,7 @@ fn main() -> Result<()> {
     let paths = KovaPaths::resolve();
 
     match cli.command {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         Some(Command::Update { action }) => {
             println!("{}", updates::run(&paths, action)?);
             Ok(())

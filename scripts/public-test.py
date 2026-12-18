@@ -40,6 +40,20 @@ class Privacy(unittest.TestCase):
                 self.assertIn("at byte", error)
                 self.assertNotIn(value.decode(), error)
 
+    def test_upstream_strings(self):
+        path = self.root / "fixture"
+        scan = (sys.executable, SCRIPTS / "public-scan.py", path)
+        for prefix, marker in [(b"", b"/home/runner/work/sherpa-onnx/sherpa-onnx/"),
+                               (b"/org/a11y/atspi/accessible", b"/root/org/a11y/atspi/accessible/")]:
+            value = b"\0" * (2**20 - len(prefix) - 8) + prefix + marker
+            path.write_bytes(value)
+            self.run_command(*scan)
+            for bad in [value[:-1], value + b"/home/private", value + b"/root/private"]:
+                path.write_bytes(bad)
+                self.run_command(*scan, success=False)
+            path.write_bytes(value)
+            self.run_command(*scan, "--forbid", marker.decode(), success=False)
+
     def test_archive(self):
         path = self.root / "payload.zip"
         with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as archive:
@@ -64,6 +78,8 @@ clang++ $CXXFLAGS /src/main.cpp -o target/release/kova
         (scripts / "cross-windows.sh").write_text("""#!/bin/bash
 set -eu
 [[ $CROSS_BACKEND == cuda && $PWD == /src ]]
+[[ $(cat target/notices/windows-cuda/THIRD-PARTY-NOTICES.txt) == reviewed ]]
+[[ ! -e target/notices/windows-cuda/private ]]
 mkdir -p target/packages
 python3 - <<'PY'
 import zipfile
@@ -87,6 +103,10 @@ PY
         self.run_command(build, "linux", "cuda")
         binary = out / "linux-cuda/kova"
         self.assertIn(subprocess.check_output([binary]).strip(), (b"main.cpp", b"./main.cpp"))
+        notices = self.root / "target/notices/windows-cuda"
+        notices.mkdir(parents=True)
+        (notices / "THIRD-PARTY-NOTICES.txt").write_text("reviewed")
+        (notices / "private").write_text("unrelated")
         self.run_command(build, "windows", "cuda")
         self.assertTrue(zipfile.is_zipfile(out / "windows-cuda/kova-windows-x64-cuda.zip"))
 

@@ -13,6 +13,7 @@ pub mod tts;
 // Read the voice crate's actual features, including features enabled by downstream builds.
 pub const HAS_KOKORO: bool = cfg!(feature = "onnx");
 pub const HAS_ORPHEUS: bool = cfg!(feature = "orpheus");
+pub const HAS_ORPHEUS_CUDA: bool = cfg!(feature = "orpheus-cuda");
 
 /// Prefer CUDA on dual-backend builds. Never pool memory across devices or APIs.
 #[cfg(feature = "orpheus")]

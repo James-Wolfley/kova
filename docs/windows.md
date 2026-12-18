@@ -2,10 +2,11 @@
 
 Extract the entire archive to a permanent folder. Keep the DLLs beside `kova.exe`.
 Install Microsoft's Visual C++ 2015–2022 x64 Redistributable if the runtime is missing.
-Run `kova.exe` to open the control panel. Pair an OpenCode server and use the
-model installer for local recognition and Kokoro speech. Windows requires a
-paired server. Kova can install and supervise OpenCode only on Linux. Allow desktop apps
-microphone access in Windows privacy settings.
+Run `kova.exe` to open the control panel. In Brain settings, choose **Managed by Kova**
+to install a private copy of OpenCode or pair an existing server. For offline setup,
+choose **Use local file** and supply the [pinned baseline ZIP or EXE](opencode-brain-and-workers.md#managed-runtime-on-linux-and-windows).
+Use the model installer for local recognition and Kokoro speech. Allow desktop
+apps microphone access in Windows privacy settings.
 
 ```powershell
 .\kova.exe chat
@@ -47,8 +48,92 @@ keeping it in system memory. These retries keep your selected model.
 VRAM helps estimate which models fit. To check playback speed, try a few
 sentences on your device. If synthesis struggles to keep up, Kova may buffer
 more audio before speaking to reduce pauses. Try Kokoro on CPU if the wait
-is too long. External Fish and Qwen helpers require separate compatible
-Windows binaries.
+is too long.
+
+## Optional Qwen3 and Fish S2 engines
+
+All Windows editions can launch separate Vulkan helpers. Neither upstream
+offers GitHub release binaries. The ZIP includes `install-tts-engines.py`.
+It downloads source only when invoked, checks each pinned Git commit and
+its ggml submodule, builds with static ggml, and probes the x64 EXE's help
+output with only System32 on PATH before replacing the installed helper.
+The printed SHA256 identifies your local build. A successful probe confirms
+startup and required options. Test inference separately below.
+
+Install Git for Windows, Python 3.10+, CMake, Ninja, Visual Studio 2022 C++
+Build Tools with the Windows SDK, a recent Vulkan SDK with `glslc`, and a
+Vulkan graphics driver. Open an x64 VS developer PowerShell in the extracted
+folder. Stop Kova before installing. Use a short writable TEMP path if MSVC
+reports long paths.
+
+```powershell
+.\kova.exe service stop
+python .\install-tts-engines.py qwen
+```
+
+[qwentts.cpp](https://github.com/ServeurpersoCom/qwentts.cpp/blob/f7e9ad57e01b2fb6a3f55785d683e09a19cc0153/LICENSE)
+uses MIT. The [Qwen GGUF repository](https://huggingface.co/Serveurperso/Qwen3-TTS-GGUF)
+lists Apache 2.0. In Models install the Qwen 12 Hz codec and each desired
+1.7B talker. CustomVoice uses built-in speakers. VoiceDesign takes an
+instruction. Base uses a saved reference.
+
+### Optional Fish integration: Built with Fish Audio
+
+Review the [Fish Audio Research License](https://github.com/rodrigomatta/s2.cpp/blob/2c33261938da1a41d713768b1b391b4d368d7d2c/LICENSE.md)
+before downloading either [s2.cpp](https://github.com/rodrigomatta/s2.cpp#license)
+or the [weights and tokenizer](https://huggingface.co/rodrigomt/s2-pro-gguf/blob/main/LICENSE.md).
+It covers the engine source too. Commercial use requires a separate written
+license. Review section IV before distributing anything that uses Fish,
+including the license-copy, Notice and attribution requirements.
+Kova's MIT license does not extend to these files. Keep the helpers,
+weights, tokenizer and voice recordings out of Kova release archives.
+Only if you accept the terms, run:
+
+```powershell
+python .\install-tts-engines.py s2 --accept-fish-license
+```
+
+Install the Fish tokenizer and a matching quantization in Models.
+The following example uses Q4_K_M. Both engines use the user data folder
+`%LOCALAPPDATA%\kova` or `KOVA_DATA_DIR` if set. Kova checks `bin\s2.exe`
+and `bin\qwen-tts-server.exe` before absolute PATH entries. The Model catalog
+checks pinned file lengths under `models\fish-s2` and `models\qwen3-tts`.
+Length checks detect truncation but cannot authenticate copied weights.
+
+### Verify on Windows hardware
+
+1. Restart Kova. Save two distinct authorized reference clips with accurate
+   transcripts in Voice. To move saved voices, copy each JSON and matching
+   same-stem WAV together under `voices` or `voices\presets`.
+2. Stop Kova to free GPU memory. Check that the desired models report
+   `installed: true` and `missing: []`. Check both reference IDs appear
+   in both lists. Voice listing also works before model installation.
+
+```powershell
+.\kova.exe service stop
+.\kova.exe tts models --json
+.\kova.exe tts voices --model qwen3_base_q8 --json
+.\kova.exe tts voices --model fish_s2_q4_k_m --json
+$a = Read-Host "First saved voice ID"
+$b = Read-Host "Second saved voice ID"
+.\kova.exe tts generate --model qwen3_base_q8 --voice $a --text "The train arrives at noon." --output first.wav
+.\kova.exe tts generate --model fish_s2_q4_k_m --voice $b --text "The train arrives at noon." --output second.wav
+```
+
+3. Listen to both WAVs. With the smoke scripts described below, use the
+   original ZIP and its trusted digest. Omit any uninstalled models.
+
+```powershell
+$digest = Read-Host "ZIP SHA256 from the build host"
+python scripts\cross\smoke.py kova-windows-x64-vulkan.zip $digest qwen3_customvoice_q8 qwen3_voicedesign_q8 qwen3_base_q8 fish_s2_q4_k_m --reference $a --reference $b
+```
+
+4. Expect three non-silent 24 kHz mono WAV renders per model, alternating
+   A/B/A for Base and Fish. Check GPU activity and dedicated memory in Task
+   Manager during synthesis. Confirm both helper processes exit afterward.
+   Restart Kova and use Test voice with each reference on the chosen output
+   device. The automated check measures timing and format. Verify speaker
+   identity and audible playback by ear.
 
 ## Build
 

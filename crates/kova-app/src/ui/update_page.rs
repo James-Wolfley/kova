@@ -65,8 +65,13 @@ pub(super) fn view_updates(state: &UiState, k: &Kit, page: El) -> El {
     } else {
         &panel.status.message
     };
+    let install = if cfg!(windows) {
+        "Update kova.exe and its DLLs in this writable folder. Restart Kova and its service afterward."
+    } else {
+        "Check again and replace ~/.local/bin/kova if a newer release is available."
+    };
     page.child(section_card("Kova updates", vec![
-        setting_row(&format!("Running Kova {}", env!("CARGO_PKG_VERSION")), info,
+        setting_row(&format!("Running Kova {} · {}", env!("CARGO_PKG_VERSION"), updates::target()), info,
             action("Check now", Action::Check, ready, false), k),
         setting_row("Daily checks", "Check while the background service runs. Turning this off also stops automatic installs.",
             action(if mode == Mode::Off { "Enable" } else { "Disable" },
@@ -76,9 +81,9 @@ pub(super) fn view_updates(state: &UiState, k: &Kit, page: El) -> El {
             action(if mode == Mode::Install { "Stop installs" } else { "Enable installs" },
                 Action::Schedule { mode: if mode == Mode::Install { Mode::Check } else { Mode::Install } },
                 ready && mode != Mode::Off, mode != Mode::Install), k),
-        setting_row("Install latest", "Check again and replace ~/.local/bin/kova if a newer release is available.",
+        setting_row("Install latest", install,
             action("Install", Action::Apply, ready, true), k),
-        setting_row("Previous version", "Restore the saved binary and disable daily checks. Restart Kova and its service after rollback.",
+        setting_row("Previous version", "Restore the saved release and disable daily checks. Restart Kova and its service after rollback.",
             action("Roll back", Action::Rollback, true, true), k),
     ], k))
 }

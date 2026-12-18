@@ -1,25 +1,36 @@
-//! Private Linux OpenCode server. The executable and managed project are trusted:
+//! Private OpenCode server. The executable and managed project are trusted:
 //! separate settings and credentials do not sandbox plugins or tools.
+#[cfg(unix)]
 use std::{
-    fs::{DirBuilder, File, OpenOptions},
-    io::{self, Write},
+    fs::DirBuilder,
     os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
+};
+use std::{
+    fs::{File, OpenOptions},
+    io::{self, Write},
     path::Path,
     process::Stdio,
+    sync::Arc,
     time::Duration,
 };
+#[cfg(unix)]
+use tokio::process::Child;
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+use windows::Server;
 
 use anyhow::{Context, Result, ensure};
 use tokio::{
     io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, BufReader},
-    process::{Child, Command},
+    process::Command,
     sync::mpsc,
     time::{sleep, timeout},
 };
 
 use crate::OpenCodeClient;
 
-const VERSION: &str = "2.6.0";
+use crate::compatibility::RECOMMENDED as VERSION;
 const DIRS: &[(&str, &str)] = &[
     ("HOME", "home"),
     ("TMPDIR", "tmp"),
@@ -28,8 +39,24 @@ const DIRS: &[(&str, &str)] = &[
     ("XDG_CACHE_HOME", "cache"),
     ("XDG_STATE_HOME", "state"),
     ("XDG_RUNTIME_DIR", "runtime"),
+    #[cfg(windows)]
+    ("USERPROFILE", "home"),
+    #[cfg(windows)]
+    ("APPDATA", "roaming"),
+    #[cfg(windows)]
+    ("LOCALAPPDATA", "local"),
+    #[cfg(windows)]
+    ("TEMP", "tmp"),
+    #[cfg(windows)]
+    ("TMP", "tmp"),
 ];
 
+#[cfg(windows)]
+fn private_dir(path: &Path) -> Result<()> {
+    crate::windows::private_dir(path, true)
+}
+
+#[cfg(unix)]
 fn private_dir(path: &Path) -> Result<()> {
     DirBuilder::new().recursive(true).mode(0o700).create(path)?;
     let meta = path.symlink_metadata()?;
@@ -49,17 +76,43 @@ fn reject_inherited(path: &Path) -> Result<()> {
     }
 }
 
-fn prepare(root: &Path) -> Result<File> {
+pub(crate) fn lock_root(root: &Path) -> Result<File> {
     private_dir(root)?;
+    #[cfg(unix)]
     ensure!(
         root.canonicalize()? == root,
         "Expected canonical managed root"
     );
+    #[cfg(unix)]
     let lock = File::open(root)?;
+    #[cfg(windows)]
+    let lock = crate::windows::lock_file(root)?;
     lock.try_lock()
         .context("Cannot lock managed OpenCode root")?;
+    Ok(lock)
+}
+
+fn prepare(root: &Path) -> Result<File> {
+    let lock = lock_root(root)?;
+    configure(root)?;
+    Ok(lock)
+}
+
+fn configure(root: &Path) -> Result<()> {
+    #[cfg(unix)]
     reject_inherited(Path::new("/etc/opencode"))?;
+    #[cfg(windows)]
+    windows::check_policy()?;
     for dir in root.ancestors() {
+        #[cfg(windows)]
+        for name in [
+            ".agents/skills",
+            ".claude/skills",
+            ".claude/agents",
+            ".claude/commands",
+        ] {
+            reject_inherited(&dir.join(name))?;
+        }
         for name in ["opencode.json", "opencode.jsonc", "AGENTS.md", "CLAUDE.md"] {
             reject_inherited(&dir.join(name))?;
         }
@@ -70,6 +123,8 @@ fn prepare(root: &Path) -> Result<File> {
             Err(e) => return Err(e.into()),
             Ok(m) => ensure!(m.is_dir(), "Unexpected {}", dot.display()),
         }
+        #[cfg(windows)]
+        crate::windows::plain(&dot)?;
         for entry in dot.read_dir()? {
             let entry = entry?;
             ensure!(
@@ -94,17 +149,21 @@ fn prepare(root: &Path) -> Result<File> {
         private_dir(&root.join(name))?;
     }
     private_dir(&root.join("assistant"))?;
-    let config = root.join("config/opencode");
+    let config = root.join("config").join("opencode");
     private_dir(&config)?;
+    #[cfg(windows)]
+    for name in ["tmp", "data", "state", "cache"] {
+        private_dir(&root.join(name).join("opencode"))?;
+    }
     let path = config.join("opencode.json");
-    match OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&path)
-    {
+    let mut options = OpenOptions::new();
+    #[cfg(unix)]
+    options.mode(0o600);
+    match options.write(true).create_new(true).open(&path) {
         Ok(mut f) => f.write_all(b"{\"update\":\"disable\"}\n")?,
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+            #[cfg(windows)]
+            crate::windows::plain(&path)?;
             ensure!(
                 path.symlink_metadata()?.is_file(),
                 "Invalid managed configuration"
@@ -117,7 +176,7 @@ fn prepare(root: &Path) -> Result<File> {
         }
         Err(e) => return Err(e.into()),
     }
-    Ok(lock)
+    Ok(())
 }
 
 enum Announcement {
@@ -163,6 +222,7 @@ async fn connect(
     mut rx: mpsc::Receiver<Announcement>,
     pid: u32,
     root: &Path,
+    version: &str,
 ) -> Result<OpenCodeClient> {
     let (mut port, mut password) = (None, None);
     while port.is_none() || password.is_none() {
@@ -187,21 +247,30 @@ async fn connect(
     ensure!(response.status() == 200, "OpenCode authentication failed");
     let info: serde_json::Value = response.json().await?;
     ensure!(info["pid"] == pid, "Unexpected OpenCode server PID");
-    ensure!(info["version"] == VERSION, "Expected OpenCode {VERSION}");
+    ensure!(info["version"] == version, "Expected OpenCode {version}");
+    let tmp = info["paths"]["tmp"]
+        .as_str()
+        .map(Path::new)
+        .context("Missing OpenCode temporary directory")?;
+    #[cfg(unix)]
+    let private = tmp == root.join("tmp/opencode");
+    #[cfg(windows)]
+    let private =
+        tmp.is_absolute() && tmp.canonicalize()? == root.join("tmp/opencode").canonicalize()?;
     ensure!(
-        info["urls"] == serde_json::json!([client.base_url()])
-            && info["paths"]["tmp"].as_str().map(Path::new)
-                == Some(root.join("tmp/opencode").as_path()),
+        info["urls"] == serde_json::json!([client.base_url()]) && private,
         "Unexpected OpenCode listener or temporary directory"
     );
     Ok(client)
 }
 
+#[cfg(unix)]
 struct Server {
     child: Child,
-    _lock: File,
+    _lock: Arc<File>,
 }
 
+#[cfg(unix)]
 impl Server {
     // Leave the leader unreaped until the last group signal. This keeps its PID
     // reserved even if it crashes while a descendant still holds the pipes.
@@ -229,6 +298,7 @@ impl Server {
     }
 }
 
+#[cfg(unix)]
 impl Drop for Server {
     fn drop(&mut self) {
         self.signal(libc::SIGKILL);
@@ -250,48 +320,77 @@ impl ManagedRuntime {
             "Expected absolute managed paths"
         );
         let lock = prepare(root)?;
+        Self::spawn(binary, root, Arc::new(lock), VERSION).await
+    }
+
+    pub(crate) async fn start_locked(
+        binary: &Path,
+        root: &Path,
+        lock: Arc<File>,
+        version: &str,
+    ) -> Result<Self> {
+        configure(root)?;
+        Self::spawn(binary, root, lock, version).await
+    }
+
+    async fn spawn(binary: &Path, root: &Path, lock: Arc<File>, version: &str) -> Result<Self> {
         let mut command = Command::new(binary);
         command
             .args(["serve", "--hostname", "127.0.0.1", "--port", "0"])
             .current_dir(root.join("assistant"))
             .env_clear()
-            .env("PATH", "/usr/bin:/bin")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .process_group(0)
             .kill_on_drop(true);
         for (key, name) in DIRS {
             command.env(key, root.join(name));
         }
-        let parent = std::process::id();
-        // SAFETY: only async-signal-safe operations between fork and exec.
-        unsafe {
-            command.pre_exec(move || {
-                libc::umask(0o077);
-                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL, 0, 0, 0) != 0 {
-                    return Err(io::Error::last_os_error());
-                }
-                if libc::getppid() != parent as i32 {
-                    return Err(io::Error::from_raw_os_error(libc::ESRCH));
-                }
-                Ok(())
-            });
-        }
-        let mut server = Server {
-            child: command.spawn().context("Launching managed OpenCode")?,
-            _lock: lock,
-        };
         let (tx, rx) = mpsc::channel(4);
-        tokio::spawn(drain(server.child.stdout.take().unwrap(), tx.clone()));
-        tokio::spawn(drain(server.child.stderr.take().unwrap(), tx));
-        let client = timeout(
-            Duration::from_secs(20),
-            connect(rx, server.child.id().unwrap(), root),
-        )
-        .await
-        .context("Managed OpenCode startup timed out")??;
-        ensure!(server.running(), "Managed OpenCode exited during startup");
+        #[cfg(windows)]
+        let (server, pid) = windows::launch(command, lock, tx)?;
+        #[cfg(unix)]
+        let (server, pid) = {
+            command.env("PATH", "/usr/bin:/bin").process_group(0);
+            let parent = std::process::id();
+            // SAFETY: only async-signal-safe operations between fork and exec.
+            unsafe {
+                command.pre_exec(move || {
+                    libc::umask(0o077);
+                    if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL, 0, 0, 0) != 0 {
+                        return Err(io::Error::last_os_error());
+                    }
+                    if libc::getppid() != parent as i32 {
+                        return Err(io::Error::from_raw_os_error(libc::ESRCH));
+                    }
+                    Ok(())
+                });
+            }
+            let mut server = Server {
+                child: command.spawn().context("Launching managed OpenCode")?,
+                _lock: lock,
+            };
+            tokio::spawn(drain(server.child.stdout.take().unwrap(), tx.clone()));
+            tokio::spawn(drain(server.child.stderr.take().unwrap(), tx));
+            let pid = server.child.id().unwrap();
+            (server, pid)
+        };
+        let connected = timeout(Duration::from_secs(20), connect(rx, pid, root, version))
+            .await
+            .context("Managed OpenCode startup timed out")
+            .and_then(|result| result)
+            .and_then(|client| {
+                ensure!(server.running(), "Managed OpenCode exited during startup");
+                Ok(client)
+            });
+        let client = match connected {
+            Ok(client) => client,
+            Err(error) => {
+                // Migration may immediately restore the database on this error.
+                Self::stop_server(server).await;
+                return Err(error);
+            }
+        };
         Ok(Self {
             server: Some(server),
             client,
@@ -307,18 +406,26 @@ impl ManagedRuntime {
     }
 
     pub async fn shutdown(&mut self) {
-        let Some(mut server) = self.server.take() else {
-            return;
-        };
-        server.signal(libc::SIGTERM);
-        let _ = timeout(Duration::from_secs(3), async {
-            while server.running() {
-                sleep(Duration::from_millis(30)).await;
-            }
-        })
-        .await;
-        server.signal(libc::SIGKILL);
-        let _ = timeout(Duration::from_secs(2), server.child.wait()).await;
+        if let Some(server) = self.server.take() {
+            Self::stop_server(server).await;
+        }
+    }
+
+    async fn stop_server(mut server: Server) {
+        #[cfg(windows)]
+        server.shutdown().await;
+        #[cfg(unix)]
+        {
+            server.signal(libc::SIGTERM);
+            let _ = timeout(Duration::from_secs(3), async {
+                while server.running() {
+                    sleep(Duration::from_millis(30)).await;
+                }
+            })
+            .await;
+            server.signal(libc::SIGKILL);
+            let _ = timeout(Duration::from_secs(2), server.child.wait()).await;
+        }
     }
 }
 
@@ -326,6 +433,7 @@ impl ManagedRuntime {
 mod tests {
     use super::*;
     use std::fs;
+    #[cfg(unix)]
     use std::os::unix::fs::{PermissionsExt, symlink};
 
     #[test]
@@ -340,7 +448,10 @@ mod tests {
         fs::write(&config, "{}")?;
         assert!(prepare(&root).is_err());
         fs::remove_file(config)?;
+        #[cfg(unix)]
         symlink(temp.path(), root.join("data"))?;
+        #[cfg(windows)]
+        fs::write(root.join("data"), b"invalid")?;
         assert!(prepare(&root).is_err());
         Ok(())
     }
@@ -351,6 +462,7 @@ mod tests {
         let root = temp.path().join("managed");
         let lock = prepare(&root)?;
         assert!(prepare(&root).is_err());
+        #[cfg(unix)]
         for (_, dir) in DIRS {
             assert_eq!(root.join(dir).metadata()?.mode() & 0o777, 0o700);
         }
@@ -371,6 +483,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn cancelled_start_kills_child_and_releases_lock() -> Result<()> {
         let temp = tempfile::tempdir()?;
@@ -425,7 +538,10 @@ exec sleep 60
             anyhow::bail!("Expected a provider catalog");
         };
         ensure!(catalog.accounts.is_some_and(|a| a.is_empty()));
-        ensure!(catalog.integrations.iter().any(|i| !i.methods.is_empty()), "No sign-in methods");
+        ensure!(
+            catalog.integrations.iter().any(|i| !i.methods.is_empty()),
+            "No sign-in methods"
+        );
         Ok(())
     }
 
