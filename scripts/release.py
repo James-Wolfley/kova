@@ -22,6 +22,7 @@ from urllib.parse import urlsplit
 
 sys.dont_write_bytecode = True
 from cross import package
+from native_inputs import inventory
 
 ROOT = Path(__file__).resolve().parents[1]
 PIN = "crates/kova-app/src/update-key.txt"
@@ -194,6 +195,10 @@ def check_windows(path, version, pin, markers):
                     raise ValueError("Wrong bundled documentation")
                 if file.name == "install-tts-engines.py" and file.read_bytes() != (ROOT / "scripts" / file.name).read_bytes():
                     raise ValueError("Wrong bundled speech installer")
+        pins = inventory("windows", ROOT / "target/native/windows/SHA256SUMS")
+        for name in package.RUNTIME:
+            if digest(root / name) != pins[name]:
+                raise ValueError(f"Unreviewed Windows DLL: {name}")
         package.runtime_files("vulkan", root, root, None)
 
 

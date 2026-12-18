@@ -118,6 +118,8 @@ Recheck pins against upstream sources after dependency or collector changes.
 The ZIP name selects the expected variant. For development ZIPs made
 with the upstream DLLs, omit `--native-checksums` to check their pinned
 hashes. Check the executable and build flags separately.
+Keep `target/native/windows/SHA256SUMS` with the build records. Release
+staging checks each packaged DLL against this inventory before signing.
 
 Keep candidates out of `target/notices` until review is complete. Resolve
 the index flags, reconcile the native inventory, supply any additional

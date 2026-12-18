@@ -68,6 +68,10 @@ class ReleaseTests(unittest.TestCase):
                        input=f'#include <stdio.h>\nconst char pin[]="{self.pin}";\n'
                              f'const char feed[]="{r.FEED}/kova-{r.LINUX}.json";\n'
                              'int main(){puts("kova 1.2.3");}\n')
+        from native_inputs import WINDOWS
+        pins = self.root / "target/native/windows/SHA256SUMS"
+        pins.parent.mkdir(parents=True)
+        pins.write_text("".join(f"{hashlib.sha256(b'dll').hexdigest()}  {name}\n" for name in sorted(WINDOWS)))
         self.windows()
         self.hashes()
 
@@ -88,6 +92,15 @@ class ReleaseTests(unittest.TestCase):
         self.hashes()
         with patch.object(r, "sign") as sign, patch.object(r.package, "runtime_files"):
             with self.assertRaisesRegex(ValueError, "Unexpected MPL source tree"):
+                r.stage(self.args)
+            sign.assert_not_called()
+        self.assertFalse(self.out.exists())
+
+    def test_changed_dll_with_updated_zip_hash(self):
+        self.windows({"onnxruntime.dll": b"other build"})
+        self.hashes()
+        with patch.object(r, "sign") as sign, patch.object(r.package, "runtime_files"):
+            with self.assertRaisesRegex(ValueError, "Unreviewed Windows DLL"):
                 r.stage(self.args)
             sign.assert_not_called()
         self.assertFalse(self.out.exists())
