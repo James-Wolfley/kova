@@ -29,6 +29,8 @@ kova ctl overlay toggle
 kova ctl new-conversation
 kova ctl unmute
 kova ctl speak "Hello from Kova"
+kova ctl read-clipboard
+kova transcribe recording.wav
 kova ctl unload
 kova ctl quit
 ```
@@ -140,7 +142,7 @@ New installations open setup automatically. Reopen it under **System → Prefere
 - **Chat** holds the conversation and its handoff menu. **Tasks** shows approvals, questions, workers and recent activity.
 - **Memory** lets you edit temporary notes and restore earlier revisions. Turning it off keeps the local notebook, removes its active Brain instructions and blocks memory tools. Earlier conversation history can still contain facts the Brain has seen.
 - **Automatic housekeeping** is optional and starts off. By default the current Brain reviews notes after eight completed user turns and 60 quiet seconds. You can change both thresholds and turn off the extra review before Kova requests compaction. OpenCode can also compact independently. Reviews use model tokens without posting a message or speaking. Kova discards stale or invalid edits and records accepted changes in revision history. Restarting Kova or changing the schedule resets the turn count.
-- **Listening** controls wake phrases, follow-ups and the ambient Gatekeeper. **Voice** controls speech engines, speakers and voice profiles.
+- **Listening** controls live text, wake phrases, follow-ups and the ambient Gatekeeper. **Voice** controls speech engines and voice profiles. Choose a microphone and speaker in **System → Audio devices**.
 - **OpenCode** manages connections, the Brain and project defaults.
 - **System** includes settings search, appearance, model downloads, diagnostics and backups. Settings exports omit credentials and connections. Vocabulary and enabled personal skills are optional.
 - **Privacy** controls context access, training data and local history.

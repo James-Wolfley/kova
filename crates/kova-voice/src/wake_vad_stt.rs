@@ -345,6 +345,12 @@ pub fn tokenize_kws_phrases_from_tokens(
             if cleaned.is_empty() {
                 continue;
             }
+            // The bundled Sherpa BPE model merges ATION before TA. Greedy
+            // longest-prefix matching would incorrectly produce TA TION.
+            if cleaned == "DICTATION" && ["▁DI", "C", "T", "ATION"].iter().all(|t| tokens.contains(*t)) {
+                pieces.extend(["▁DI", "C", "T", "ATION"].map(String::from));
+                continue;
+            }
             let prefixed = format!("\u{2581}{cleaned}");
             let mut rest = prefixed.as_str();
             while !rest.is_empty() {
@@ -727,6 +733,14 @@ mod tests {
         let hits = probe_wav(Path::new(&wav), 16_000, WakeWordDetector::CHUNK_SAMPLES)?;
         assert!(hits.is_empty(), "unexpected wake hits: {hits:?}");
         Ok(())
+    }
+
+    #[test]
+    fn start_dictation_matches_sherpa_bpe() {
+        let tokens = ["▁START", "▁DI", "C", "T", "ATION", "TA", "TION"]
+            .into_iter().map(String::from).collect();
+        assert_eq!(tokenize_kws_phrases_from_tokens("start dictation", &tokens).unwrap(),
+            "▁START ▁DI C T ATION @start_dictation");
     }
 
     #[test]

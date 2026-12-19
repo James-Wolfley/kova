@@ -1,6 +1,7 @@
-# Kova 0.1.0 Alpha 1
+# Install Kova on the Dev channel
 
-This first public test covers OpenCode setup, voice conversations and signed updates.
+For [local dictation](../README.md#dictate-without-an-account), choose **Dictation only** in setup. You can skip the conversation steps below.
+For the OpenCode assistant, choose **Assistant** or **Both**.
 Use a test project and review requests for permission before approving them.
 Provider usage may cost money.
 
@@ -38,8 +39,8 @@ Switching to **Release** waits for a newer stable version. To undo an update, us
 ## Troubleshooting
 
 - **No AI models listed?** Check your sign-in and choose **Refresh models**. To reconnect, open **System → Preferences → Run setup**.
-- **Kova can't hear you?** Check **Mute** and the input device in **Listening**. On Windows, open **Settings → Privacy & security → Microphone** and check access for desktop apps.
-- **No sound?** Check your speaker in **Voice**, then select **Test voice**. If the preview plays but replies are silent, check whether you selected **Chat Only**.
+- **Kova can't hear you?** Check **Mute** and the microphone in **System → Audio devices**. On Windows, open **Settings → Privacy & security → Microphone** and check access for desktop apps.
+- **No sound?** Check your speaker in **System → Audio devices**, then select **Test voice** in **Voice**. If the preview plays but replies are silent, check whether you selected **Chat Only**.
 - **Test speed unavailable?** Choose Kokoro or Orpheus, select **Install models** and wait for the download to finish. Remote voices don't have a speed test.
 
 ## Report a problem

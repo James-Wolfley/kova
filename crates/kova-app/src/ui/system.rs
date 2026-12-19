@@ -1,4 +1,5 @@
 use super::*;
+use kova_core::dictation::Mode;
 use kova_core::{KovaConfig, config::PanelPreferences};
 use serde_json::{Value, json};
 use std::{
@@ -16,6 +17,14 @@ struct Backup {
 }
 // Paths, server URLs, pairing state, secrets and session IDs stay on the original device.
 const PORTABLE: &[(&str, &[&str])] = &[
+    (
+        "dictation",
+        &[
+            "mode", "destination", "continuous", "wake", "formatting", "symbols",
+            "fillers", "history_days", "stop_phrase", "live_text",
+            "signature", "signature_text", "signature_same_line", "keep_clipboard", "send_phrase",
+        ],
+    ),
     (
         "panel",
         &[
@@ -357,12 +366,16 @@ pub(super) struct SystemState {
     checking_hardware: bool,
     loading_logs: bool,
 }
-const KEYS: [(&str, &str); 5] = [
+const KEYS: [(&str, &str); 9] = [
     ("mute", "Mute or unmute"),
     ("overlay", "Toggle overlay"),
     ("listen", "Listen now"),
     ("stop", "Stop responding"),
     ("new", "New conversation"),
+    ("dictate", "Start or stop dictation"),
+    ("dictate-raw", "Dictate raw text"),
+    ("dictate-cancel", "Cancel dictation"),
+    ("copy-last", "Copy last dictation"),
 ];
 impl SystemState {
     pub fn clear_confirmation(&mut self) {
@@ -656,15 +669,29 @@ impl Hardware {
     }
 }
 
+// Step IDs are shared with the setup, audio and voice controls.
+fn setup_route(mode: Mode) -> &'static [usize] {
+    match mode {
+        Mode::Dictation => &[0, 3, 7, 6],
+        Mode::Assistant => &[0, 1, 2, 3, 4, 5, 6],
+        Mode::Both => &[0, 1, 2, 3, 4, 7, 5, 6],
+    }
+}
+
 pub(super) fn wizard(state: &UiState, step: usize, k: &Kit, overlays: &mut Vec<El>) -> El {
+    let mode = state.snapshot.config.dictation.mode;
+    let route = setup_route(mode);
+    let position = route.iter().position(|&id| id == step).unwrap_or(0);
+    let step = route[position];
     let names = [
-        "Check your system",
+        "How will you use Kova?",
         "Connect OpenCode",
         "Choose your Brain",
         "Audio devices",
         "Listening mode",
-        "Choose a voice",
+        "Choose a voice (optional)",
         "Test Kova",
+        "Set up dictation",
     ];
     let mut content = col()
         .w_full()
@@ -675,11 +702,18 @@ pub(super) fn wizard(state: &UiState, step: usize, k: &Kit, overlays: &mut Vec<E
         .grow(1.)
         .min_h(0.);
     content = match step {
-        0 => content.child(health(state, k)).child(
-            Button::new("Check again")
-                .on_press(|s: &mut UiState| s.check_system(false))
-                .build(k),
-        ),
+        0 => {
+            let content = content.child(section_card("", vec![dictation::mode_row(state, k, overlays)], k));
+            if mode == Mode::Dictation {
+                content.child(hint("You only need a microphone and the local listening models. You can add a voice later in Voice.", k))
+            } else {
+                content.child(health(state, k)).child(
+                    Button::new("Check again")
+                        .on_press(|s: &mut UiState| s.check_system(false))
+                        .build(k),
+                )
+            }
+        }
         1 => {
             let content = content.child(setup::card(state, k));
             if state.setup.pair && !state.setup.switching() && state.setup.confirm.is_none() {
@@ -689,8 +723,14 @@ pub(super) fn wizard(state: &UiState, step: usize, k: &Kit, overlays: &mut Vec<E
             }
         }
         2 => brain_page(state, k, overlays, content),
-        3 | 4 => ambient_page(state, k, overlays, content),
+        3 if mode == Mode::Dictation => content
+            .child(audio_devices(state, k, overlays))
+            .child(voice_installer(state, k)),
+        3 => content.child(audio_devices(state, k, overlays)),
+        4 => ambient_page(state, k, overlays, content),
         5 => voice_page(state, k, overlays, content),
+        7 => content.child(dictation::output(state, k, overlays, false)).child(dictation::recording(state, k)),
+        6 if mode == Mode::Dictation => content.child(dictation::test(state, k)),
         _ => content
             .child(health(state, k))
             .child(setting_row(
@@ -741,13 +781,16 @@ pub(super) fn wizard(state: &UiState, step: usize, k: &Kit, overlays: &mut Vec<E
                 k,
             )),
     };
+    if step == 6 && mode == Mode::Both {
+        content = content.child(dictation::test(state, k));
+    }
     let mut actions = row().gap(8.).px(18.).py(12.);
     for (label, next) in [
         ("Skip setup", None),
-        ("Back", step.checked_sub(1)),
+        ("Back", position.checked_sub(1).map(|i| route[i])),
         (
             if step == 6 { "Finish" } else { "Next" },
-            (step < 6).then_some(step + 1),
+            route.get(position + 1).copied(),
         ),
     ] {
         if label == "Back" && step == 0 {
@@ -766,12 +809,18 @@ pub(super) fn wizard(state: &UiState, step: usize, k: &Kit, overlays: &mut Vec<E
                     if next == Some(1) {
                         s.refresh_managed();
                     }
+                    if next == Some(6) && mode != Mode::Assistant {
+                        s.refresh_dictations();
+                    }
                     s.notice = None;
                     tx.scroll_to_instant("setup", 0., 0.);
                     if next.is_none() {
                         let mut config = s.snapshot.config.clone();
                         config.panel.setup_pending = false;
                         s.send(ControlRequest::UpdateConfig { config });
+                        if mode == Mode::Dictation {
+                            navigate(s, tx, NavPage::Dictation);
+                        }
                     }
                 })
                 .build(k)
@@ -783,7 +832,7 @@ pub(super) fn wizard(state: &UiState, step: usize, k: &Kit, overlays: &mut Vec<E
         .min_h(0.)
         .child(
             row().px(20.).py(14.).child(
-                text(format!("Setup  ·  {} of 7    {}", step + 1, names[step]))
+                text(format!("Setup  ·  {} of {}    {}", position + 1, route.len(), names[step]))
                     .font(k.ty.body_medium)
                     .color(k.c.text_base),
             ),
@@ -926,7 +975,7 @@ pub(super) fn shortcuts_page(state: &UiState, k: &Kit, page: El) -> El {
         Button::new("Restore defaults")
             .on_press(|s: &mut UiState| {
                 let mut config = s.snapshot.config.clone();
-                config.panel.shortcuts.clear();
+                config.panel.shortcuts = PanelPreferences::default().shortcuts;
                 config.overlay.toggle_hotkey = None;
                 s.send(ControlRequest::UpdateConfig { config });
             })

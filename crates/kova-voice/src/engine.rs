@@ -3,6 +3,8 @@ use crate::{capture::PipeWireCapture as Capture, playback::PipeWirePlayback as P
 #[cfg(windows)]
 use crate::wasapi::{Capture, Playback};
 use std::path::PathBuf;
+use kova_core::dictation::{Mode, Action};
+use crate::dictation::Capture as Dictation;
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicBool, Ordering},
@@ -36,6 +38,10 @@ pub struct SpeakerEnrollmentReport {
 
 #[derive(Debug, Clone)]
 pub enum VoiceEvent {
+    Dictating { test: bool },
+    DictationPreview(String),
+    AssistantPreview(String),
+    DictationDone(Result<(String, bool), &'static str>),
     TranscriptionTime(u64),
     PhaseChanged(VoicePhase),
     Transcript(String),
@@ -79,6 +85,7 @@ pub fn voiceprint_sample_count(path: &std::path::Path) -> usize {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SpeechPurpose {
+    LocalRead,
     Reply,
     Notice,
     Preview,
@@ -86,7 +93,7 @@ enum SpeechPurpose {
 
 impl SpeechPurpose {
     fn temporary_engine(self, cfg: &KovaConfig) -> Option<Box<KovaConfig>> {
-        (self == Self::Preview && !cfg.output_mode.speaks_aloud())
+        (matches!(self, Self::Preview | Self::LocalRead) && !cfg.output_mode.speaks_aloud())
             .then(|| Box::new(cfg.clone()))
     }
 }
@@ -109,9 +116,12 @@ fn only_chat_only_previews_request_a_private_engine() {
 }
 
 enum VoiceCmd {
+    #[cfg(all(test, feature="onnx", not(any(windows,feature="pipewire"))))]
+    Fixture(Vec<f32>),
     SetListening(bool),
     SetMuted(bool),
     ListenNow,
+    Dictation(Action),
     Speak {
         epoch: u64,
         text: String,
@@ -187,6 +197,10 @@ impl VoiceHandle {
         let _ = self.tx.send(VoiceCmd::ListenNow).await;
     }
 
+    pub async fn dictate(&self, action: Action) {
+        let _ = self.tx.send(VoiceCmd::Dictation(action)).await;
+    }
+
     pub async fn update_config(&self, config: KovaConfig) {
         let _ = self.tx.send(VoiceCmd::UpdateConfig(config)).await;
     }
@@ -258,6 +272,10 @@ impl VoiceHandle {
 
     pub async fn preview(&self, text: String) -> Result<(), String> {
         self.play_speech(text, false, SpeechPurpose::Preview).await
+    }
+
+    pub async fn read_local(&self, text: String) -> Result<(), String> {
+        self.play_speech(text, false, SpeechPurpose::LocalRead).await
     }
 
     async fn play_speech(
@@ -613,7 +631,7 @@ impl NativeVoiceRuntime {
                 self.wake_detector = None;
                 match crate::wake_vad_stt::SherpaKwsDetector::load(
                     &cfg.voice.kws_model_dir,
-                    &crate::ending::wake_keywords(&cfg.voice.wake_phrases),
+                    &wake_keywords(cfg),
                     cfg.voice.kws_score,
                     cfg.voice.kws_threshold,
                 ) {
@@ -846,6 +864,195 @@ async fn capture_expires_even_when_no_microphone_frames_arrive() {
     handle.tx.send(VoiceCmd::Shutdown).await.unwrap();
 }
 
+#[cfg(feature = "onnx")]
+fn wake_keywords(cfg: &KovaConfig) -> String {
+    let mut phrases = crate::ending::wake_keywords(&cfg.voice.wake_phrases);
+    if cfg.dictation.start_by_voice && !cfg.ambient.mode.is_ambient() {
+        for phrase in cfg.dictation.starts() {
+            phrases.push_str(", ");
+            phrases.push_str(&phrase);
+        }
+    }
+    phrases
+}
+
+fn local_config(cfg: &mut KovaConfig) {
+    if cfg.dictation.mode == Mode::Dictation {
+        cfg.ambient.mode = ListeningMode::WakeWord;
+        cfg.output_mode = kova_core::OutputMode::ChatOnly;
+    }
+}
+
+#[cfg(all(test, feature="onnx", not(any(windows,feature="pipewire"))))]
+#[tokio::test]
+#[ignore = "requires KOVA_START_FIXTURE and KOVA_DICTATION_FIXTURE"]
+async fn audio_direct_dictation_bypasses_assistant() {
+    let mut samples = Vec::new();
+    for name in ["KOVA_START_FIXTURE", "KOVA_DICTATION_FIXTURE"] {
+        let path = PathBuf::from(std::env::var_os(name).unwrap());
+        let (rate, pcm) = read_wav_mono_f32(&path).unwrap();
+        samples.extend(resample_linear(&pcm, rate, 16000));
+        samples.resize(samples.len() + 24000, 0.);
+    }
+    for mode in [Mode::Assistant, Mode::Both] {
+        let mut cfg = KovaConfig::default();
+        cfg.dictation.mode = mode;
+        cfg.dictation.start_by_voice = true;
+        cfg.voice.wake_engine = WakeWordEngine::SherpaKws;
+        cfg.ambient.mode = ListeningMode::WakeWord;
+        cfg.output_mode = kova_core::OutputMode::ChatOnly;
+        let (tx, mut rx) = mpsc::channel(64);
+        let voice = VoiceHandle::spawn(cfg, tx);
+        voice.tx.send(VoiceCmd::Fixture(samples.clone())).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(15 + samples.len() as u64 / 16000), async {
+            let mut started = false;
+            let mut previous = String::new();
+            let mut stats = kova_core::dictation::PreviewStats::default();
+            while let Some(event) = rx.recv().await {
+                match event {
+                    VoiceEvent::Dictating { test: false } => started = true,
+                    VoiceEvent::DictationPreview(text) => {
+                        if text != previous {
+                            stats.record(&previous, &text);
+                            previous = text;
+                        }
+                    }
+                    VoiceEvent::DictationDone(result) => {
+                        let (text, send) = result.unwrap();
+                        eprintln!("{mode:?}: {stats:?}");
+                        assert!(stats.updates > 0);
+                        assert!(started && !send && text.to_lowercase().contains("meeting"));
+                        assert!(!text.to_lowercase().contains("dictation"));
+                        return;
+                    }
+                    VoiceEvent::AssistantPreview(_) | VoiceEvent::Transcript(_) | VoiceEvent::AmbientUtterance{..} => panic!("escaped dictation"),
+                    _ => {}
+                }
+            }
+            panic!("closed");
+        }).await.unwrap();
+        voice.shutdown().await;
+    }
+}
+
+#[cfg(all(test, feature="onnx", not(any(windows,feature="pipewire"))))]
+#[tokio::test]
+#[ignore = "requires installed speech models and KOVA_DICTATION_FIXTURE ending in stop dictation"]
+async fn dictation_audio_stays_local() {
+    let path = PathBuf::from(std::env::var_os("KOVA_DICTATION_FIXTURE").unwrap());
+    let (rate, pcm) = read_wav_mono_f32(&path).unwrap();
+    let mut samples = resample_linear(&pcm, rate, 16000);
+    samples.resize(samples.len()+48000,0.);
+    let mut cfg = KovaConfig::default();
+    cfg.dictation.mode = Mode::Both;
+    cfg.ambient.mode = ListeningMode::AmbientLive;
+    cfg.output_mode = kova_core::OutputMode::ChatOnly;
+    cfg.dictation.signature = true;
+    let (tx, mut rx) = mpsc::channel(64);
+    let voice = VoiceHandle::spawn(cfg, tx);
+    voice.dictate(Action::Toggle).await;
+    voice.tx.send(VoiceCmd::Fixture(samples)).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(35), async {
+        let mut preview = false;
+        while let Some(event) = rx.recv().await {
+            match event {
+                VoiceEvent::DictationPreview(t) => preview |= !t.is_empty(),
+                VoiceEvent::DictationDone(result) => {
+                    let (text,send) = result.unwrap();
+                    assert!(preview && !send);
+                    assert!(text.ends_with("Dictated with Kova"));
+                    assert!(!text.to_lowercase().contains("stop dictation"));
+                    return;
+                }
+                VoiceEvent::AssistantPreview(_) | VoiceEvent::Transcript(_) | VoiceEvent::AmbientUtterance{..} => panic!("escaped dictation"),
+                _ => {}
+            }
+        }
+        panic!("voice actor closed");
+    }).await.unwrap();
+    voice.shutdown().await;
+}
+
+#[cfg(all(test, feature="onnx", not(any(windows,feature="pipewire"))))]
+#[tokio::test]
+#[ignore = "requires installed speech models and KOVA_DICTATION_FIXTURE"]
+async fn assistant_audio_previews_before_transcript() {
+    let path = PathBuf::from(std::env::var_os("KOVA_DICTATION_FIXTURE").unwrap());
+    let (rate, pcm) = read_wav_mono_f32(&path).unwrap();
+    let mut samples = resample_linear(&pcm, rate, 16000);
+    samples.resize(samples.len() + 48000, 0.);
+    let (tx, mut rx) = mpsc::channel(64);
+    let voice = VoiceHandle::spawn(KovaConfig::default(), tx);
+    voice.listen_now().await;
+    voice.tx.send(VoiceCmd::Fixture(samples)).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(35), async {
+        let mut preview = false;
+        while let Some(event) = rx.recv().await {
+            match event {
+                VoiceEvent::AssistantPreview(t) => preview |= !t.trim().is_empty(),
+                VoiceEvent::Transcript(t) => {
+                    assert!(preview && t.to_lowercase().contains("meeting"));
+                    return;
+                }
+                VoiceEvent::DictationPreview(_) | VoiceEvent::DictationDone(_) => panic!("unexpected dictation"),
+                _ => {}
+            }
+        }
+        panic!("voice actor closed");
+    }).await.unwrap();
+    voice.shutdown().await;
+}
+
+fn dictation_ready(_rt: &NativeVoiceRuntime) -> bool {
+    #[cfg(feature = "onnx")]
+    return _rt.vad.is_some() && _rt.stt.is_some();
+    #[cfg(not(feature = "onnx"))]
+    false
+}
+
+async fn finish_segment(
+    capture: &mut Option<Dictation>,
+    audio: &mut Vec<f32>,
+    rt: &mut NativeVoiceRuntime,
+    cfg: &KovaConfig,
+    events: &mpsc::Sender<VoiceEvent>,
+    finish: bool,
+    automatic_limit: bool,
+) -> bool {
+    use kova_core::dictation_text::Command;
+    let samples = std::mem::take(audio);
+    let result = if samples.is_empty() {
+        Some(String::new())
+    } else {
+        #[cfg(feature = "onnx")]
+        {
+            let stt = rt.stt.clone();
+            tokio::task::spawn_blocking(move || stt?.transcribe(&samples).ok()).await.ok().flatten()
+        }
+        #[cfg(not(feature = "onnx"))]
+        None
+    };
+    let d = capture.as_mut().unwrap();
+    let outcome = match result {
+        None => Err("Transcription failed. Check the speech model."),
+        Some(text) => match d.append(&text, cfg) {
+            Some(Command::Cancel) => Err("Dictation canceled."),
+            Some(Command::Stop) => Ok(std::mem::take(&mut d.text)),
+            _ if finish => Ok(std::mem::take(&mut d.text)),
+            _ => {
+                if cfg.dictation.live_text {
+                    let _ = events.send(VoiceEvent::DictationPreview(d.text.clone())).await;
+                }
+                return false;
+            }
+        }
+    };
+    let outcome = outcome.map(|text| (d.sign(text, cfg), !automatic_limit && (d.send || (cfg.dictation.yolo && !d.raw))));
+    *capture = None;
+    let _ = events.send(VoiceEvent::DictationDone(outcome)).await;
+    true
+}
+
 async fn run_voice_actor(
     mut config: KovaConfig,
     mut rx: mpsc::Receiver<VoiceCmd>,
@@ -854,6 +1061,7 @@ async fn run_voice_actor(
     tts_cancel: Arc<AtomicBool>,
     mut muted: bool,
 ) {
+    local_config(&mut config);
     let mut listening = true;
     let mic_busy = Arc::new(AtomicBool::new(false));
     let tts_engine: Arc<Mutex<Option<Arc<dyn TtsEngine>>>> = Arc::new(Mutex::new(None));
@@ -1039,6 +1247,11 @@ async fn run_voice_actor(
     let mut stop_window = None;
     let mut vad_pcm: Vec<f32> = Vec::with_capacity(1024);
     let mut capturing = false;
+    let mut dictation: Option<Dictation> = None;
+    let mut partial: Option<oneshot::Receiver<Option<String>>> = None;
+    let mut next_preview: usize = 12000;
+    let mut preview_start = 0;
+    let mut preview_prefix = String::new();
     let mut capture_grace_ms: u64 = config.voice.wake_grace_ms;
     let mut capture_started_at = Instant::now();
     let mut speech_seen = false;
@@ -1079,10 +1292,26 @@ async fn run_voice_actor(
     let mut voice_sample_audio: Vec<f32> = Vec::new();
 
     loop {
+        if !capturing && dictation.take().is_some() {
+            let _ = events.send(VoiceEvent::DictationDone(Err("Dictation canceled."))).await;
+            pre_roll.clear();
+            vad_pcm.clear();
+        }
+        if !capturing {
+            partial = None;
+            next_preview = 12000;
+            preview_start = 0;
+            preview_prefix.clear();
+        }
         tokio::select! {
             _ = async {
                 tokio::time::sleep_until((capture_started_at + Duration::from_millis(capture_grace_ms)).into()).await
             }, if capturing && !speech_seen => {
+                if dictation.as_ref().is_some_and(|d| !d.text.is_empty()) {
+                    finish_segment(&mut dictation, &mut command_audio, &mut rt, &config, &events, true, true).await;
+                    pre_roll.clear();
+                    vad_pcm.clear();
+                }
                 capturing = false;
                 command_audio.clear();
                 let _ = events.send(VoiceEvent::PhaseChanged(VoicePhase::Listening)).await;
@@ -1093,6 +1322,7 @@ async fn run_voice_actor(
                     && !capturing
                     && enrolling_speaker.is_none()
                     && recording_voice_sample.is_none()
+                    && config.dictation.mode != Mode::Dictation
                     && config.ambient.mode == ListeningMode::WakeWordFollowUp
                 {
                     // Arm follow-up capture after a 400 ms echo-settle delay.
@@ -1104,6 +1334,16 @@ async fn run_voice_actor(
             }
             Some(cmd) = rx.recv() => {
                 match cmd {
+                    #[cfg(all(test, feature="onnx", not(any(windows,feature="pipewire"))))]
+                    VoiceCmd::Fixture(samples) => {
+                        let tx = _cap_tx.clone();
+                        tokio::spawn(async move {
+                            for frame in samples.chunks(512) {
+                                if tx.send(frame.to_vec()).await.is_err() { break; }
+                                tokio::time::sleep(Duration::from_millis(20)).await;
+                            }
+                        });
+                    }
                     VoiceCmd::SetListening(en) => {
                         listening = en;
                         follow_up_arm_at = None;
@@ -1166,7 +1406,43 @@ async fn run_voice_actor(
                             let _ = events.send(VoiceEvent::PhaseChanged(phase)).await;
                         }
                     }
-                    VoiceCmd::ListenNow => {
+                    VoiceCmd::Dictation(_) | VoiceCmd::ListenNow => {
+                        let local = config.dictation.mode == Mode::Dictation;
+                        let action = match cmd {
+                            VoiceCmd::Dictation(a) => Some(a),
+                            _ if local => Some(Action::Toggle),
+                            _ => None,
+                        };
+                        if dictation.is_some() {
+                            if action == Some(Action::Test) { continue; }
+                            if let Some(a) = action {
+                                if a != Action::Cancel {
+                                    finish_segment(&mut dictation, &mut command_audio, &mut rt, &config, &events, true, false).await;
+                                }
+                                capturing = false;
+                                command_audio.clear();
+                                pre_roll.clear();
+                                vad_pcm.clear();
+                                let _ = events.send(VoiceEvent::PhaseChanged(VoicePhase::Listening)).await;
+                            }
+                            continue;
+                        }
+                        if let Some(a) = action {
+                            if !matches!(a, Action::Raw | Action::Toggle | Action::Test) { continue; }
+                            if muted || !listening || config.dictation.mode == Mode::Assistant
+                                || enrolling_speaker.is_some() || recording_voice_sample.is_some() || !dictation_ready(&rt) {
+                                let _ = events.send(VoiceEvent::DictationDone(Err("Check microphone, dictation mode and speech models."))).await;
+                                continue;
+                            }
+                            dictation = Some(Dictation { raw: a == Action::Raw, ..Default::default() });
+                            pre_roll.clear();
+                            vad_pcm.clear();
+                            spk_audio.clear();
+                            spk_pre_roll.clear();
+                            spk_recording = false;
+                            ending_probe = None;
+                            let _ = events.send(VoiceEvent::Dictating { test: a == Action::Test }).await;
+                        }
                         if !muted && listening {
                             playback.interrupt(&tts_cancel);
                             if config.voice.cue_enabled {
@@ -1175,8 +1451,12 @@ async fn run_voice_actor(
                                     config.voice.cue_volume,
                                 ));
                             }
+                            partial = None;
+                            next_preview = 12000;
+                            preview_start = 0;
+                            preview_prefix.clear();
                             capturing = true;
-                            capture_grace_ms = config.voice.wake_grace_ms;
+                            capture_grace_ms = if dictation.is_some() { 15000 } else { config.voice.wake_grace_ms };
                             follow_up_arm_at = None;
                             ambient_recording = false;
                             ambient_audio.clear();
@@ -1192,7 +1472,11 @@ async fn run_voice_actor(
                         }
                     }
                     VoiceCmd::Speak { epoch, text, polite, purpose, done } => {
-                        if muted || epoch != playback.epoch() {
+                        if purpose == SpeechPurpose::LocalRead && (config.tts.backend == TtsBackendKind::RemoteOpenAi || muted || dictation.is_some()) {
+                            if let Some(d) = done { let _ = d.send(Err("Choose a local voice, unmute and finish dictation first.".into())); }
+                            continue;
+                        }
+                        if muted || dictation.is_some() || epoch != playback.epoch() {
                             if let Some(d) = done {
                                 let _ = d.send(Ok(()));
                             }
@@ -1208,7 +1492,7 @@ async fn run_voice_actor(
                             #[cfg(windows)]
                             let output = rt.audio_playback.as_ref().map(Playback::ticket);
                             #[cfg(any(windows, feature = "pipewire"))]
-                            if purpose == SpeechPurpose::Preview && rt.audio_playback.is_none() {
+                            if matches!(purpose, SpeechPurpose::Preview | SpeechPurpose::LocalRead) && rt.audio_playback.is_none() {
                                 if let Some(d) = done {
                                     let _ = d.send(Err("Audio output is unavailable".into()));
                                 }
@@ -1237,8 +1521,24 @@ async fn run_voice_actor(
                                 .await;
                         }
                     }
-                    VoiceCmd::UpdateConfig(new_cfg) => {
+                    VoiceCmd::UpdateConfig(mut new_cfg) => {
+                        local_config(&mut new_cfg);
+                        if new_cfg.dictation.mode != config.dictation.mode || (dictation.is_some() && (new_cfg.dictation != config.dictation || new_cfg.voice.input_device != config.voice.input_device)) {
+                            capturing = false;
+                            command_audio.clear();
+                            pre_roll.clear();
+                            vad_pcm.clear();
+                            ambient_audio.clear();
+                            ambient_recording = false;
+                            follow_up_arm_at = None;
+                            if listening && !muted {
+                                let _ = events.send(VoiceEvent::PhaseChanged(VoicePhase::Listening)).await;
+                            }
+                        }
                         let wake_changed = new_cfg.voice.wake_engine != config.voice.wake_engine
+                            || new_cfg.dictation.start_by_voice != config.dictation.start_by_voice
+                            || new_cfg.dictation.start_phrases != config.dictation.start_phrases
+                            || new_cfg.ambient.mode.is_ambient() != config.ambient.mode.is_ambient()
                             || new_cfg.voice.wake_phrases != config.voice.wake_phrases
                             || new_cfg.voice.kws_model_dir != config.voice.kws_model_dir
                             || (new_cfg.voice.kws_score - config.voice.kws_score).abs() > f32::EPSILON
@@ -1702,7 +2002,8 @@ async fn run_voice_actor(
                 //   barge-in), and NEVER hijack capture or play wake-word chimes while listening!
                 let ambient_mode = config.ambient.mode.is_ambient();
                 let run_wake_detector =
-                    !recording_any_sample && (!ambient_mode || playback.is_playing());
+                    dictation.is_none() && (config.dictation.mode != Mode::Dictation || config.dictation.wake || config.dictation.start_by_voice)
+                    && !recording_any_sample && (!ambient_mode || playback.is_playing());
                 if run_wake_detector {
                     wake_pcm.extend_from_slice(&samples);
                 } else if !wake_pcm.is_empty() {
@@ -1731,6 +2032,11 @@ async fn run_voice_actor(
                             info!(wake = %hit, "Preserving active capture across repeated wake");
                             continue;
                         }
+                        let direct = config.dictation.start_by_voice
+                            && config.dictation.starts().any(|phrase| hit.eq_ignore_ascii_case(&phrase));
+                        if config.dictation.mode == Mode::Dictation && !config.dictation.wake && !direct {
+                            continue;
+                        }
                         if ambient_mode {
                             // Ambient barge-in only: silently stop TTS so the user's speech
                             // flows directly into the rolling ambient stream without clipping.
@@ -1748,6 +2054,15 @@ async fn run_voice_actor(
                             break;
                         }
                         info!(wake = %hit, "Wake word detected");
+                        if direct || config.dictation.mode == Mode::Dictation {
+                            if !dictation_ready(&rt) { break; }
+                            dictation = Some(Dictation::default());
+                            pre_roll.clear();
+                            vad_pcm.clear();
+                            wake_pcm.clear();
+                            ending_probe = None;
+                            let _ = events.send(VoiceEvent::Dictating { test: false }).await;
+                        }
                         let was_speaking = playback.is_playing();
                         // Instant wake-word barge-in!
                         playback.interrupt(&tts_cancel);
@@ -1758,7 +2073,7 @@ async fn run_voice_actor(
                             ));
                         }
                         capturing = true;
-                        capture_grace_ms = config.voice.wake_grace_ms;
+                        capture_grace_ms = if dictation.is_some() { 15000 } else { config.voice.wake_grace_ms };
                         follow_up_arm_at = None;
                         ambient_recording = false;
                         ambient_audio.clear();
@@ -1960,6 +2275,68 @@ async fn run_voice_actor(
                         }
 
                         let now = Instant::now();
+                        if config.dictation.live_text {
+                            if let Some(rx) = partial.as_mut() {
+                                match rx.try_recv() {
+                                    Ok(Some(text)) => {
+                                        partial = None;
+                                        if !text.trim().is_empty() {
+                                            if let Some(d) = &dictation {
+                                                // Hold back the unfinished last word until more audio arrives.
+                                                if let Some((complete, _)) = text.trim().rsplit_once(char::is_whitespace) {
+                                                    let _ = events.try_send(VoiceEvent::DictationPreview(format!("{} {}", d.text, complete).trim().to_owned()));
+                                                }
+                                            } else {
+                                                let draft = format!("{} {}", preview_prefix, text).trim().to_owned();
+                                                if next_preview.saturating_sub(12000 + preview_start) >= 16_000 * 15 {
+                                                    preview_prefix = draft.clone();
+                                                    preview_start = next_preview - 12000;
+                                                }
+                                                let _ = events.try_send(VoiceEvent::AssistantPreview(draft));
+                                            }
+                                        }
+                                    }
+                                    Err(oneshot::error::TryRecvError::Empty) => {}
+                                    _ => partial = None,
+                                }
+                            }
+                            if partial.is_none() && command_audio.len() >= next_preview
+                                && quiet_samples < 3200 && let Some(stt) = rt.stt.clone() {
+                                // Dictation segments end on a pause or at 25s. Keep their
+                                // left edge fixed so earlier words don't disappear mid-sentence.
+                                let start = if dictation.is_some() { 0 } else { preview_start.min(command_audio.len()) };
+                                let audio = command_audio[start..].to_vec();
+                                let (tx, rx) = oneshot::channel();
+                                partial = Some(rx);
+                                next_preview = command_audio.len() + 12000;
+                                tokio::task::spawn_blocking(move || {
+                                    let _ = tx.send(stt.transcribe(&audio).ok());
+                                });
+                            }
+                        }
+                        if let Some(d) = &mut dictation {
+                            d.samples += hop.len();
+                            let limit = d.samples >= 16_000 * 60 * 30;
+                            let pause = quiet_samples >= config.voice.end_silence_ms.clamp(550, 3000) as usize * 16;
+                            if limit || (speech_seen && (pause || command_audio.len() >= 16_000 * 25)) {
+                                partial = None;
+                                next_preview = 12000;
+                                let done = finish_segment(&mut dictation, &mut command_audio, &mut rt, &config, &events,
+                                    limit || (pause && !config.dictation.continuous), limit).await;
+                                speech_seen = false;
+                                quiet_samples = 0;
+                                capture_started_at = now;
+                                capture_grace_ms = 120_000;
+                                pre_roll.clear();
+                                if done {
+                                    capturing = false;
+                                    vad_pcm.clear();
+                                    let _ = events.send(VoiceEvent::PhaseChanged(VoicePhase::Listening)).await;
+                                    break;
+                                }
+                            }
+                            continue;
+                        }
                         // Check only the last four seconds once per short pause.
                         // The final transcript always comes from the complete buffer.
                         // Scheduling stalls aren't silence in the microphone stream.
@@ -2139,6 +2516,7 @@ async fn run_voice_actor(
             }
             Some(spk_samples) = spk_cap_rx.recv() => {
                 if muted
+                    || dictation.is_some()
                     || !listening
                     || !config.ambient.mode.is_ambient()
                     || !config.ambient.capture_speaker_context

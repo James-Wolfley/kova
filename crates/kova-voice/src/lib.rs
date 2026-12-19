@@ -55,3 +55,4 @@ pub use tts::{
     ensure_normalized_wav, normalize_voice_reference, parse_wav_bytes, read_wav_mono_f32,
     resample_linear, write_wav_mono_f32,
 };
+mod dictation;

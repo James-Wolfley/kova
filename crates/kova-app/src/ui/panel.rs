@@ -9,6 +9,7 @@ pub enum NavPage {
     System,
     Chat,
     Tasks,
+    Dictation,
     Ambient,
     Voice,
     Vocabulary,
@@ -28,7 +29,7 @@ pub enum NavPage {
     Advanced,
 }
 use NavPage::*;
-pub const SIDEBAR: &[NavPage] = &[General, Chat, Tasks, Ambient, Voice, OpenCode, System];
+pub const SIDEBAR: &[NavPage] = &[General, Chat, Tasks, Dictation, Ambient, Voice, OpenCode, System];
 impl NavPage {
     pub fn label(self) -> &'static str {
         match self {
@@ -38,6 +39,7 @@ impl NavPage {
             Updates => "Updates",
             Chat => "Chat",
             Tasks => "Tasks",
+            Dictation => "Dictation",
             Ambient => "Listening",
             Voice => "Voice",
             Vocabulary => "Vocabulary",
@@ -72,6 +74,7 @@ impl NavPage {
             General | Advanced | Preferences => &icons::GENERAL,
             Chat => &icons::CHAT,
             Tasks => &icons::TASKS,
+            Dictation => &icons::KEYBOARD,
             Ambient => &icons::LISTENING,
             Voice => &icons::VOICE,
             OpenCode | Brain => &icons::OPENCODE,
@@ -110,6 +113,16 @@ pub(super) struct Panel {
     pub expanded: std::collections::HashSet<String>,
     pub slider: Option<(&'static str, f32)>,
     pub wizard: Option<usize>,
+    pub stop_phrase: TextEdit,
+    pub start_phrases: TextEdit,
+    pub cancel_phrases: TextEdit,
+    pub delete_phrases: TextEdit,
+    pub dictation_mode: SelectState,
+    pub destination: SelectState,
+    pub send_mode: SelectState,
+    pub retention: SelectState,
+    pub clear_dictations: bool,
+    pub history_limit: usize,
     pub worker_refresh: Option<Instant>,
 }
 impl Panel {
@@ -124,6 +137,8 @@ impl Panel {
 pub(super) fn navigate(s: &mut UiState, tx: &mut Tx, page: NavPage) {
     s.panel.back = None;
     s.panel.system.clear_confirmation();
+    s.panel.clear_dictations = false;
+    s.panel.history_limit = 10;
     #[cfg(any(target_os = "linux", windows))]
     {
         s.panel.updates.confirm = None;
@@ -156,6 +171,9 @@ pub(super) fn navigate(s: &mut UiState, tx: &mut Tx, page: NavPage) {
     }
     if page == Memory {
         s.load_memory(None);
+    }
+    if page == Dictation {
+        s.refresh_dictations();
     }
     if page == Tasks {
         s.refresh_attachments();
@@ -290,7 +308,14 @@ fn header(state: &UiState, k: &Kit) -> El {
 }
 // Targets use the same names as the visible setting or section. Include common search aliases.
 const SEARCH: &[(NavPage, &str, &str)] = &[
-    (Ambient, "Input device", "microphone mic audio"),
+    (Dictation, "Kova mode", "assistant both dictation only local setup dictate test raw"),
+    (Dictation, "Destination", "clipboard paste scratchpad keep in kova yolo enter send phrase"),
+    (Dictation, "Signature", "attribution sent by same line"),
+    (Dictation, "Recording", "continuous pause start dictation by voice stop cancel discard delete last sentence shortcut phrases wake word preview diagnostics revisions"),
+    (Dictation, "Formatting", "punctuation symbols fillers"),
+    (Dictation, "History", "transcripts retention clear delete copy"),
+    (Ambient, "Live text", "dictation assistant brain chat preview pill"),
+    (System, "Input device", "microphone mic audio devices"),
     #[cfg(unix)]
     (Ambient, "Echo cancellation", "aec noise"),
     (Ambient, "Listening mode", "wake word ambient"),
@@ -302,7 +327,7 @@ const SEARCH: &[(NavPage, &str, &str)] = &[
         "ambient response threshold model buffer transcript processing cleaned verbatim",
     ),
     (Ambient, "Speaker recognition", "voiceprint sample"),
-    (Voice, "Speaker", "audio playback output"),
+    (System, "Speaker", "audio playback output headphones"),
     (Voice, "Speech engine", "tts voice model"),
     (Voice, "Personality", "persona expressive speech"),
     (Voice, "Voice preview", "test"),
@@ -343,7 +368,7 @@ const SEARCH: &[(NavPage, &str, &str)] = &[
     (
         Shortcuts,
         "Global shortcuts",
-        "hotkey mute listen stop new chat overlay",
+        "hotkey mute listen stop new chat overlay dictate dictation raw cancel copy last",
     ),
     (Diagnostics, "System health", "performance latency"),
     (Diagnostics, "Logs", "export report"),
@@ -353,11 +378,6 @@ const SEARCH: &[(NavPage, &str, &str)] = &[
 ];
 pub(super) fn panel_body(state: &UiState, k: &Kit, overlays: &mut Vec<El>, width: f32) -> El {
     let mut body = col().grow(1.).min_w(0.).h_full();
-    if let Some((message, error)) = &state.notice {
-        if state.page != Chat || state.panel.wizard.is_some() {
-            body = body.child(notice_banner(message, *error, k));
-        }
-    }
     if let Some(step) = state.panel.wizard {
         return body.child(wizard(state, step, k, overlays));
     }
@@ -621,6 +641,8 @@ pub(super) fn home_page(state: &UiState, k: &Kit, overlays: &mut Vec<El>, mut pa
             snap.health.voice.detail.as_str(),
             k.c.warning.icon,
         )
+    } else if cfg.dictation.mode == kova_core::dictation::Mode::Dictation {
+        ("Dictation only", snap.dictation.status.as_str(), k.c.icon_accent)
     } else if !snap.health.brain.ok {
         (
             "Check OpenCode",
@@ -721,7 +743,6 @@ pub(super) fn home_page(state: &UiState, k: &Kit, overlays: &mut Vec<El>, mut pa
         "",
         vec![
             setting_row("Listening mode", detail, mode, k),
-            setting_row("Microphone", "", microphone_select(state, k, overlays), k),
             setting_row("Reply mode", "", output, k),
             link(General, Voice, "Speaking voice", &voice_name(snap), "", k),
             link(General, Brain, "Brain", &brain_name(snap), "", k),
@@ -760,7 +781,7 @@ pub(super) fn home_page(state: &UiState, k: &Kit, overlays: &mut Vec<El>, mut pa
                 General,
                 Shortcuts,
                 "Shortcuts",
-                "5 actions",
+                "10 actions",
                 "Mute, listen now, stop responding and more",
                 k,
             ),
@@ -782,7 +803,7 @@ pub(super) fn home_page(state: &UiState, k: &Kit, overlays: &mut Vec<El>, mut pa
         k,
     ))
 }
-pub(super) fn settings_index(state: &UiState, k: &Kit, page: El) -> El {
+pub(super) fn settings_index(state: &UiState, k: &Kit, overlays: &mut Vec<El>, page: El) -> El {
     let snap = &state.snapshot;
     let cfg = &snap.config;
     let entry =
@@ -815,7 +836,7 @@ pub(super) fn settings_index(state: &UiState, k: &Kit, page: El) -> El {
     }
     let health = &snap.health;
     let ready = health.voice.ok && health.tts.ok && health.brain.ok && health.mcp.ok;
-    page.child(section_card(
+    page.child(audio_devices(state, k, overlays)).child(section_card(
         "",
         vec![
             entry(Preferences, "", "Chat, startup, setup and backups"),
@@ -838,7 +859,7 @@ pub(super) fn settings_index(state: &UiState, k: &Kit, page: El) -> El {
                 &human_bytes(snap.models.iter().filter_map(|m| m.size_bytes).sum()),
                 "Download models and manage memory",
             ),
-            entry(Shortcuts, "5 actions", ""),
+            entry(Shortcuts, "9 actions", ""),
             entry(
                 Diagnostics,
                 if ready { "Ready" } else { "Check status" },

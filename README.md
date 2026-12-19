@@ -1,6 +1,6 @@
 # Kova
 
-Talk to OpenCode on Windows or Linux. Ask a question aloud, read the answer in Chat or have Kova read it to you. When a task needs your permission, Kova brings the question back to you.
+Dictate locally on Windows or Linux, or connect OpenCode to ask questions and run tasks. Kova can read text aloud and bring permission requests back to you.
 
 [Download Kova](https://github.com/James-Wolfley/kova/releases) · [Installation help](docs/alpha.md) · [Report a problem](https://github.com/James-Wolfley/kova/issues)
 
@@ -14,6 +14,26 @@ Open the [downloads page](https://github.com/James-Wolfley/kova/releases) and lo
 | Linux 64-bit | `kova-linux-x86_64` | Follow the [file manager steps](docs/alpha.md#linux-x64). This build requires glibc 2.44 or newer. |
 
 Windows may show an unknown publisher warning. [Check your download](docs/alpha.md#windows-x64) before opening it. Leave your security settings on.
+
+## Dictate without an account
+
+Choose **Dictation only** in setup, pick your microphone and install the listening models. Choose **Both** to keep the wake word for your assistant and use a shortcut for dictation.
+
+1. In **Dictation**, record a shortcut that another app isn't using. Press it once to start. In Dictation only, you can also say your wake word. With Sherpa KWS and wake word listening, turn on **Recording → Start dictation by voice** in any mode. Say "start typing", "take a note", "start dictation" or "begin dictation" and wait for the pill. This skips the assistant.
+2. Speak naturally. Say "new paragraph" for a break, "stop dictation" to finish or "cancel dictation" to discard. **Dictate raw** skips cleanup and signatures.
+3. Paste the result from your clipboard or choose **Keep in Kova** to leave your clipboard unchanged. **Paste** sends a paste shortcut to the original window on Windows, Hyprland and supported X11 desktops. Start with the field focused. If you switch windows, dictate multiple lines or use a recognized terminal, paste manually.
+
+**YOLO mode** controls when Kova presses Enter after a paste. It defaults to **Never**. Choose **Only with send phrase** to finish by saying "paste and send" or "YOLO". Edit **Send phrases** to add or remove phrases, separated by commas. A matching stop phrase takes priority and finishes without sending. Choose **Always** to send after every normal paste. Kova checks window focus but can't confirm which field is active or whether it accepted the paste. Choose **Never** anywhere Enter could run a command or send something sensitive.
+
+Change your microphone or speaker in **System → Audio devices**. **Test dictation** keeps the result in Kova even when you normally paste into another app.
+
+The pill shows up to three lines and scrolls as you speak. Turn on **Dictation → Recording → Preview diagnostics** to see how often live text changes earlier words. Counts reset with each recording. The diagnostic log excludes your words and audio.
+
+In **Dictation → Recording**, edit the lists for starting, stopping, canceling and deleting the last sentence. Separate phrases with commas and select **Save** beside each list. For example, use "stop dictation, finish dictation, stop typing" to finish. Say "scratch that" between pauses to delete the last sentence. Choose distinct start phrases that don't include your assistant wake word.
+
+**Listening → Live text** shows your words in the dictation pill and opens the chat overlay with a draft when you speak to the assistant. Use **Copy** beside the latest dictation or any history entry to put it on the clipboard.
+
+The latest dictation stays in memory by default. You can opt into local history. The system clipboard may have its own history or sync settings. Turning off **Keep on clipboard** restores previous plain text after a paste when available. Images and formatting can be lost.
 
 ## Have your first conversation
 

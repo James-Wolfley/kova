@@ -351,6 +351,10 @@ pub struct Timings {
 /// Complete immutable snapshot shared between the daemon, UI, tray, and `kova ctl`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct RuntimeSnapshot {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub assistant_preview: String,
+    #[serde(default)]
+    pub dictation: crate::dictation::Status,
     #[serde(default)]
     pub memory_version: u64,
     #[serde(default)]
@@ -425,6 +429,15 @@ pub struct RuntimeSnapshot {
 }
 
 impl RuntimeSnapshot {
+    pub fn live_message(&self) -> Option<&str> {
+        (self.config.dictation.live_text
+            && self.config.dictation.mode != crate::dictation::Mode::Dictation
+            && self.phase == VoicePhase::Capturing
+            && self.listening && !self.muted && !self.dictation.active
+            && !self.assistant_preview.is_empty())
+            .then_some(&self.assistant_preview)
+    }
+
     /// Compact 1-line context header injected before every voice transcript sent to OpenCode.
     pub fn context_header(&self) -> String {
         let t = &self.config.target;
@@ -501,6 +514,9 @@ pub enum ControlRequest {
     },
     ToggleMute,
     ListenNow,
+    Dictation { action: crate::dictation::Action },
+    GetDictations,
+    ReadLocal { text: String },
     SetExpressive { enabled: bool },
     SetTarget { target: ActiveTarget },
     UpdateConfig { config: KovaConfig },
@@ -580,6 +596,7 @@ pub enum ControlRequest {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ControlResponse {
+    Dictations { entries: Vec<crate::dictation::Entry> },
     Provider {
         reply: crate::providers::Reply,
         models: Option<Vec<InventoryModel>>,

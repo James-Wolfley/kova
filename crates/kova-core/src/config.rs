@@ -1173,6 +1173,7 @@ impl Default for PanelPreferences {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct KovaConfig {
+    pub dictation: crate::dictation::Settings,
     pub panel: PanelPreferences,
     pub connections: Vec<ServerConnection>,
     pub brain: BrainConfig,
@@ -1193,6 +1194,7 @@ pub struct KovaConfig {
 impl Default for KovaConfig {
     fn default() -> Self {
         Self {
+            dictation: Default::default(),
             connections: Vec::new(),
             panel: PanelPreferences::default(),
             brain: BrainConfig::default(),

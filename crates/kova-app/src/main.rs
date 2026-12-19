@@ -3,6 +3,7 @@
 mod brain_project;
 mod context_capture;
 mod daemon;
+mod dictation_output;
 mod dataset;
 mod gatekeeper;
 mod ipc;
@@ -50,6 +51,8 @@ enum Command {
     },
     /// Discover installed voices and render speech to WAV without playback.
     Tts(tts_cli::Tts),
+    /// Print a local Parakeet transcript of a WAV file.
+    Transcribe { wav: std::path::PathBuf },
     /// Run the background voice/MCP/IPC/tray daemon in the foreground.
     Daemon,
     /// Manage the Kova background user service (start, stop, restart, enable, disable, status, logs).
@@ -110,6 +113,11 @@ enum ServiceAction {
 
 #[derive(Subcommand)]
 enum CtlAction {
+    Dictate,
+    DictateRaw,
+    DictateCancel,
+    CopyLast,
+    ReadClipboard,
     /// Print daemon status (`--json` or `--waybar` for Waybar custom modules).
     Status {
         #[arg(long)]
@@ -185,7 +193,7 @@ fn main() -> Result<()> {
     #[cfg(windows)]
     updates::remember_executable();
     let cli = Cli::parse();
-    let rendering = matches!(cli.command, Some(Command::Tts(_)));
+    let rendering = matches!(cli.command, Some(Command::Tts(_) | Command::Transcribe { .. }));
     tracing_subscriber::fmt()
         .with_writer(move || -> Box<dyn std::io::Write> {
             if rendering { Box::new(std::io::stderr()) } else { Box::new(std::io::stdout()) }
@@ -204,6 +212,7 @@ fn main() -> Result<()> {
             Ok(())
         }
         Some(Command::Tts(tts)) => tts.run(&paths),
+        Some(Command::Transcribe { wav }) => transcribe(&paths, &wav),
         None => {
             // Hex-style default launch: ensure the background daemon is running, then open the Control Panel.
             if let Err(error) = ensure_daemon_started(&paths) {
@@ -347,6 +356,40 @@ fn ensure_daemon_started(paths: &KovaPaths) -> Result<()> {
     service::start_service(paths)
 }
 
+#[cfg(any(feature = "native-voice", feature = "windows-voice"))]
+fn transcribe(paths: &KovaPaths, wav: &std::path::Path) -> Result<()> {
+    use anyhow::{Context, ensure};
+    use std::io::Read;
+    const LIMIT: u64 = 64 * 1024 * 1024;
+    let file = std::fs::File::open(wav).context("Could not open the recording")?;
+    ensure!(file.metadata()?.is_file(), "Choose a WAV file.");
+    let mut bytes = Vec::new();
+    file.take(LIMIT + 1).read_to_end(&mut bytes)?;
+    ensure!(bytes.len() <= LIMIT as usize, "Choose a WAV up to 64 MiB.");
+    let (rate, pcm) = kova_voice::parse_wav_bytes(&bytes).map_err(anyhow::Error::msg)?;
+    drop(bytes);
+    ensure!((8000..=192000).contains(&rate), "Choose a WAV sampled at 8 to 192 kHz.");
+    ensure!(!pcm.is_empty() && pcm.iter().all(|s| s.is_finite()), "No valid audio in the WAV.");
+    let cfg = kova_core::KovaConfig::load(paths)?;
+    let stt = kova_voice::wake_vad_stt::ParakeetStt::load(&cfg.voice.stt_model_dir)
+        .context("Could not load Parakeet. Check the installed speech models")?;
+    let mut parts = Vec::new();
+    for chunk in pcm.chunks(rate as usize * 25) {
+        let text = stt.transcribe(&kova_voice::resample_linear(chunk, rate, 16_000))?;
+        if !text.trim().is_empty() {
+            parts.push(text.trim().to_owned());
+        }
+    }
+    ensure!(!parts.is_empty(), "Parakeet found no speech in the recording.");
+    println!("{}", parts.join(" "));
+    Ok(())
+}
+
+#[cfg(not(any(feature = "native-voice", feature = "windows-voice")))]
+fn transcribe(_: &KovaPaths, _: &std::path::Path) -> Result<()> {
+    anyhow::bail!("This build lacks local Parakeet support.")
+}
+
 async fn run_ctl(paths: &KovaPaths, action: CtlAction) -> Result<()> {
     match action {
         CtlAction::Status { json, waybar } => {
@@ -402,6 +445,11 @@ async fn run_ctl(paths: &KovaPaths, action: CtlAction) -> Result<()> {
         other => {
             let req = match other {
                 CtlAction::ToggleMute => ControlRequest::ToggleMute,
+                CtlAction::Dictate => ControlRequest::Dictation { action: kova_core::dictation::Action::Toggle },
+                CtlAction::DictateRaw => ControlRequest::Dictation { action: kova_core::dictation::Action::Raw },
+                CtlAction::DictateCancel => ControlRequest::Dictation { action: kova_core::dictation::Action::Cancel },
+                CtlAction::CopyLast => ControlRequest::Dictation { action: kova_core::dictation::Action::CopyLast },
+                CtlAction::ReadClipboard => ControlRequest::Dictation { action: kova_core::dictation::Action::ReadClipboard },
                 CtlAction::NewConversation => ControlRequest::NewBrainSession,
                 CtlAction::ListenNow => ControlRequest::ListenNow,
                 CtlAction::Mute => ControlRequest::SetMuted { muted: true },
@@ -447,7 +495,7 @@ async fn run_ctl(paths: &KovaPaths, action: CtlAction) -> Result<()> {
                     Ok(())
                 }
                 ControlResponse::Error { message } => anyhow::bail!("{message}"),
-                ControlResponse::Snapshot { .. } | ControlResponse::Memory { .. } | ControlResponse::Provider { .. } => Ok(()),
+                ControlResponse::Dictations { .. } | ControlResponse::Snapshot { .. } | ControlResponse::Memory { .. } | ControlResponse::Provider { .. } => Ok(()),
             }
         }
     }

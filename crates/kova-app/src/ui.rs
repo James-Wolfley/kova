@@ -24,6 +24,7 @@ use rune_kit::{
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
 const NONE_ID: &str = "__default__";
+mod dictation;
 mod icons;
 mod library;
 mod memory;
@@ -55,6 +56,9 @@ pub struct UiState {
     // Text inputs
     panel: Panel,
     setup: setup::Setup,
+    dictations: Vec<kova_core::dictation::Entry>,
+    signature: TextEdit,
+    send_phrase: TextEdit,
     memory: memory::MemoryPanel,
     tasks: tasks::TasksPanel,
     providers: providers::Panel,
@@ -181,6 +185,9 @@ impl Default for UiState {
             ui_handle: None,
             panel: Panel::default(),
             setup: Default::default(),
+            dictations: Vec::new(),
+            signature: Default::default(),
+            send_phrase: Default::default(),
             memory: Default::default(),
             tasks: Default::default(),
             providers: Default::default(),
@@ -277,6 +284,10 @@ impl UiState {
             self.compact_chat = false;
         }
     }
+    fn refresh_dictations(&mut self) {
+        self.send(ControlRequest::GetDictations);
+    }
+
     fn send(&mut self, req: ControlRequest) {
         if let Some(tx) = &self.cmd_tx {
             let _ = tx.send((req, None));
@@ -284,6 +295,42 @@ impl UiState {
     }
 
     fn apply_snapshot(&mut self, snap: RuntimeSnapshot) {
+        let first = !self.connected_to_daemon;
+        if first
+            && !self.compact_chat
+            && !snap.config.panel.setup_pending
+            && self.page == NavPage::General
+            && snap.config.dictation.mode == kova_core::dictation::Mode::Dictation
+        {
+            self.page = NavPage::Dictation;
+        }
+        let show_history = match self.panel.wizard {
+            Some(6) => snap.config.dictation.mode != kova_core::dictation::Mode::Assistant,
+            Some(_) => false,
+            None => self.page == NavPage::Dictation && !snap.config.panel.setup_pending,
+        };
+        let refresh_history = show_history
+            && (first || self.snapshot.dictation.revision != snap.dictation.revision);
+        let old = &self.snapshot.config.dictation;
+        let new = &snap.config.dictation;
+        if first || old.start_phrases != new.start_phrases {
+            self.panel.start_phrases = TextEdit::new(&new.start_phrases);
+        }
+        if first || old.cancel_phrases != new.cancel_phrases {
+            self.panel.cancel_phrases = TextEdit::new(&new.cancel_phrases);
+        }
+        if first || old.delete_phrases != new.delete_phrases {
+            self.panel.delete_phrases = TextEdit::new(&new.delete_phrases);
+        }
+        if first || self.snapshot.config.dictation.stop_phrase != snap.config.dictation.stop_phrase {
+            self.panel.stop_phrase = TextEdit::new(&snap.config.dictation.stop_phrase);
+        }
+        if first || self.snapshot.config.dictation.signature_text != snap.config.dictation.signature_text {
+            self.signature = TextEdit::new(&snap.config.dictation.signature_text);
+        }
+        if first || self.snapshot.config.dictation.send_phrase != snap.config.dictation.send_phrase {
+            self.send_phrase = TextEdit::new(&snap.config.dictation.send_phrase);
+        }
         self.providers.sync(&snap.config);
         if self.page == NavPage::Memory && self.snapshot.memory_version != snap.memory_version {
             self.load_memory(None);
@@ -360,14 +407,18 @@ impl UiState {
         self.panel.worker_refresh = Some(Instant::now());
         self.snapshot = snap;
         self.connected_to_daemon = true;
+        if refresh_history {
+            self.refresh_dictations();
+        }
     }
 
     fn apply_snapshot_with_tx(&mut self, snap: RuntimeSnapshot, tx: &mut Tx) {
+        let draft_changed = snap.live_message().is_some() && snap.live_message() != self.snapshot.live_message();
         let prev_empty = self.snapshot.chat.is_empty();
         let prev_last_id = self.snapshot.chat.last().map(|e| e.id.clone());
         self.apply_snapshot(snap);
         let next_last_id = self.snapshot.chat.last().map(|e| e.id.clone());
-        if self.chat_auto_scroll && next_last_id.is_some() && next_last_id != prev_last_id {
+        if self.chat_auto_scroll && (draft_changed || next_last_id.is_some() && next_last_id != prev_last_id) {
             if prev_empty {
                 tx.scroll_to_bottom_instant("chat-scroll");
             } else {
@@ -462,8 +513,9 @@ fn run_window(paths: KovaPaths, compact_chat: bool) {
                 changed = true;
             }
         }
-        if let Some((_, false)) = &s.notice {
-            let due = *s.panel.notice_due.get_or_insert(now + 3.);
+        if let Some((message, false)) = &s.notice {
+            let duration = if message == "Settings saved" { 1.5 } else { 3. };
+            let due = *s.panel.notice_due.get_or_insert(now + duration);
             if now >= due {
                 s.notice = None;
                 s.panel.notice_due = None;
@@ -496,6 +548,7 @@ fn run_window(paths: KovaPaths, compact_chat: bool) {
         ("targets", |s| *s = preview_state(NavPage::Targets)),
         ("connections", |s| *s = preview_state(NavPage::Connections)),
         ("voice", |s| *s = preview_state(NavPage::Voice)),
+        ("dictation", |s| *s = preview_state(NavPage::Dictation)),
         ("ambient", |s| *s = preview_state(NavPage::Ambient)),
         ("vocabulary", |s| *s = preview_state(NavPage::Vocabulary)),
         ("search", |s| {
@@ -630,6 +683,9 @@ async fn run_ui_bridge(
                     });
                 }
                 match resp {
+                    Ok(ControlResponse::Dictations { entries }) => {
+                        handle_cmd.update(move |s, _| s.dictations = entries);
+                    }
                     Ok(ControlResponse::Provider { .. }) => {}
                     Ok(ControlResponse::Memory { view }) => {
                         handle_cmd.update(move |s, _| s.memory.receive(view));
@@ -751,7 +807,42 @@ pub fn view(state: &UiState, cx: &mut Cx<UiState>) -> El {
         )
     };
 
+    // Keep feedback out of the page layout and below any open picker or dialog.
+    if let Some((msg, error)) = &state.notice {
+        overlays.insert(0, notice_overlay(state, msg, *error, cx.window_size(), k));
+    }
     rune_kit::root(window, overlays)
+}
+
+fn notice_overlay(state: &UiState, msg: &str, error: bool, (width, height): (f32, f32), k: &Kit) -> El {
+    let bottom = if state.panel.wizard.is_some() {
+        80.
+    } else if state.compact_chat || state.page == NavPage::Chat {
+        100.
+    } else {
+        24.
+    };
+    let preferred: f32 = if !error && msg == "Settings saved" { 164. } else { 360. };
+    let toast_width = preferred.min((width - 32.).max(0.));
+    let toast = if error {
+        // Keep the close button reachable even for a long diagnostic.
+        rune_kit::Toast::new("app-notice", "Error")
+            .role("alert")
+            .lead(status_dot(k.c.danger.icon, 8.))
+            .on_close(|s: &mut UiState| s.notice = None)
+            .child(
+                col().w_full().max_h(height * 0.4).scroll(ScrollSpec::default())
+                    .child(text(msg).font(k.ty.ui).color(k.c.text_base).wrap()),
+            )
+    } else {
+        rune_kit::Toast::new("app-notice", msg)
+            .wrap_title(true)
+            .lead(rune::icon(k.glyph.check, 16.).color(k.c.success.icon))
+    };
+    rune_kit::ToastRegion::new()
+        .pin(Some((width - toast_width) / 2.), None, None, Some(bottom))
+        .toast(toast.width(toast_width).build(k))
+        .build(k)
 }
 
 fn detail_pane(state: &UiState, k: &Kit, overlays: &mut Vec<El>, width: f32) -> El {
@@ -766,12 +857,13 @@ fn detail_pane(state: &UiState, k: &Kit, overlays: &mut Vec<El>, width: f32) -> 
     inner = match state.page {
         NavPage::General => home_page(state, k, overlays, inner),
         NavPage::Tasks => tasks_page(state, k, overlays, inner),
-        NavPage::OpenCode | NavPage::System => settings_index(state, k, inner),
+        NavPage::OpenCode | NavPage::System => settings_index(state, k, overlays, inner),
         NavPage::Chat => unreachable!(),
         NavPage::Overlay => overlay_page(state, k, overlays, inner),
         NavPage::Targets => targets_page(state, k, overlays, inner),
         NavPage::Connections => connections_page(state, k, overlays, inner),
         NavPage::Voice => voice_page(state, k, overlays, inner),
+        NavPage::Dictation => dictation::page(state, k, overlays, inner),
         NavPage::Ambient => ambient_page(state, k, overlays, inner),
         NavPage::Vocabulary => vocabulary_page(state, k, inner),
         NavPage::Preferences => preferences_page(state, k, overlays, inner),
@@ -804,40 +896,6 @@ fn detail_pane(state: &UiState, k: &Kit, overlays: &mut Vec<El>, width: f32) -> 
         .child(row().w_full().justify_center().child(inner))
 }
 
-fn notice_banner(msg: &str, is_err: bool, k: &Kit) -> El {
-    row()
-        .key("notice-banner")
-        .w_full()
-        .min_h(34.0)
-        .px(12.0)
-        .py(9.0)
-        .center_y()
-        .justify_between()
-        .gap(10.0)
-        .radius(k.radius.md)
-        .fill(if is_err { k.c.danger.bg } else { k.c.info.bg })
-        .border(
-            1.0,
-            if is_err {
-                k.c.danger.border
-            } else {
-                k.c.info.border
-            },
-        )
-        .child(
-            text(msg)
-                .font(k.ty.ui_compact)
-                .color(if is_err { k.c.danger.fg } else { k.c.info.fg })
-                .wrap()
-                .grow(1.0),
-        )
-        .child(
-            Button::new("Dismiss")
-                .variant(ButtonVariant::Ghost)
-                .on_press(|s: &mut UiState| s.notice = None)
-                .build(k),
-        )
-}
 
 // ---------------------------------------------------------------------------
 // 1. Overview
@@ -1653,7 +1711,7 @@ fn chat_surface(state: &UiState, k: &Kit, overlays: &mut Vec<El>, compact: bool,
         feed_inner = feed_inner.max_w(mw);
     }
 
-    if snap.chat.is_empty() {
+    if snap.chat.is_empty() && snap.live_message().is_none() {
         feed_inner = feed_inner.child(
             col()
                 .w_full()
@@ -1690,6 +1748,9 @@ fn chat_surface(state: &UiState, k: &Kit, overlays: &mut Vec<El>, compact: bool,
         }
     }
 
+    if let Some(draft) = snap.live_message() {
+        feed_inner = feed_inner.child(live_message_row(draft, k));
+    }
     if snap.phase == VoicePhase::Thinking {
         let live_summary = if snap.config.show_tool_summary {
             format_tool_summary(&snap.active_turn_tools)
@@ -1817,9 +1878,6 @@ fn chat_surface(state: &UiState, k: &Kit, overlays: &mut Vec<El>, compact: bool,
         composer_box = composer_box.max_w(mw);
     }
 
-    if let Some((msg, error)) = &state.notice {
-        composer_box = composer_box.child(notice_banner(msg, *error, k));
-    }
     if state.panel.details {
         composer_box = composer_box.child(hint(
             &format!(
@@ -2938,9 +2996,18 @@ fn brain_page(state: &UiState, k: &Kit, overlays: &mut Vec<El>, mut page: El) ->
 // 4. Voice & Audio (real Select dropdowns for Mic, Speaker, Orpheus Voice)
 // ---------------------------------------------------------------------------
 
-fn voice_page(state: &UiState, k: &Kit, overlays: &mut Vec<El>, mut page: El) -> El {
+fn audio_devices(state: &UiState, k: &Kit, overlays: &mut Vec<El>) -> El {
     let snap = &state.snapshot;
     let cfg = &snap.config;
+    let mut rows = vec![setting_row(
+        "Input device",
+        "Microphone for listening and dictation.",
+        microphone_select(state, k, overlays),
+        k,
+    )];
+    if state.panel.wizard == Some(3) && cfg.dictation.mode == kova_core::dictation::Mode::Dictation {
+        return section_card("Audio devices", rows, k);
+    }
     // Speaker dropdown
     let mut spk_opts = vec![SelectOption::new(NONE_ID, "System default")];
     for dev in &snap.audio_outputs {
@@ -2950,7 +3017,8 @@ fn voice_page(state: &UiState, k: &Kit, overlays: &mut Vec<El>, mut page: El) ->
     let speaker_select = Select::options("audio-speaker", spk_opts)
         .label("Speaker output")
         .appearance(SelectAppearance::Inline)
-        .width(340.0)
+        .width(300.)
+        .menu_min_width(360.)
         .current(Some(current_spk))
         .open_state(&state.speaker_dd, |s: &mut UiState| &mut s.speaker_dd)
         .on_choose(|s: &mut UiState, id, _| {
@@ -2960,9 +3028,13 @@ fn voice_page(state: &UiState, k: &Kit, overlays: &mut Vec<El>, mut page: El) ->
         })
         .build(k, overlays);
 
-    if state.panel.wizard == Some(3) {
-        return page.child(section_card("Speaker", vec![speaker_select], k));
-    }
+    rows.push(setting_row("Speaker", "Output for spoken replies and previews.", speaker_select, k));
+    section_card("Audio devices", rows, k)
+}
+
+fn voice_page(state: &UiState, k: &Kit, overlays: &mut Vec<El>, mut page: El) -> El {
+    let snap = &state.snapshot;
+    let cfg = &snap.config;
     let voice_output_select = Select::options("voice-output-mode", output_mode_options())
         .label("Output mode")
         .appearance(SelectAppearance::Inline)
@@ -3017,7 +3089,6 @@ fn voice_page(state: &UiState, k: &Kit, overlays: &mut Vec<El>, mut page: El) ->
         page = page.child(section_card(
             "Output",
             vec![
-                setting_row("Speaker", "", speaker_select, k),
                 setting_row(
                     "Output mode",
                     "Chat only unloads the speech engine to free memory.",
@@ -3977,7 +4048,8 @@ fn microphone_select(state: &UiState, k: &Kit, overlays: &mut Vec<El>) -> El {
     Select::options("audio-mic", mic_opts)
         .label("Microphone")
         .appearance(SelectAppearance::Inline)
-        .width(340.0)
+        .width(300.)
+        .menu_min_width(360.)
         .current(Some(current_mic))
         .open_state(&state.mic_dd, |s: &mut UiState| &mut s.mic_dd)
         .on_choose(|s: &mut UiState, id, _| {
@@ -3986,14 +4058,12 @@ fn microphone_select(state: &UiState, k: &Kit, overlays: &mut Vec<El>) -> El {
             s.send(ControlRequest::UpdateConfig { config: next });
         })
         .build(k, overlays)
-        .max_w(330.)
 }
 fn ambient_page(state: &UiState, k: &Kit, overlays: &mut Vec<El>, mut page: El) -> El {
     let snap = &state.snapshot;
     let amb = &snap.config.ambient;
 
     let cfg = &snap.config;
-    let mic_select = microphone_select(state, k, overlays);
     #[cfg(unix)]
     let aec_on = snap.config.voice.echo_cancel;
     #[cfg(unix)]
@@ -4016,7 +4086,7 @@ fn ambient_page(state: &UiState, k: &Kit, overlays: &mut Vec<El>, mut page: El) 
 
     if state.panel.wizard != Some(4) {
         page = page.child(section_card(
-            "Microphone",
+            "Background listening",
             vec![
                 setting_row(
                     "Listen in the background",
@@ -4032,15 +4102,11 @@ fn ambient_page(state: &UiState, k: &Kit, overlays: &mut Vec<El>, mut page: El) 
                         .build(k),
                     k,
                 ),
-                setting_row("Input device", "", mic_select, k),
                 #[cfg(unix)]
                 aec_row,
             ],
             k,
         ));
-    }
-    if state.panel.wizard == Some(3) {
-        return voice_page(state, k, overlays, page);
     }
     // Listening mode
     let mode_select = Select::options("ambient-mode-select", listening_mode_options(amb.mode))
@@ -4598,6 +4664,13 @@ fn ambient_page(state: &UiState, k: &Kit, overlays: &mut Vec<El>, mut page: El) 
         vec![wake_engine_row, wake_config_row, sensitivity_row]
     };
     activation.push(cue_row);
+    activation.push(toggle(
+        "Live text",
+        "Preview your words in Chat when speaking to Kova and in the pill when dictating.",
+        cfg.dictation.live_text,
+        |c, v| c.dictation.live_text = v,
+        k,
+    ));
     page = page.child(section_card("Activation", activation, k));
     let mut conversation = vec![];
     if amb.mode != ListeningMode::WakeWord {
@@ -5973,6 +6046,12 @@ fn setting_row(title: &str, description: &str, control: El, k: &Kit) -> El {
     result.child(labels).child(control)
 }
 
+pub(crate) fn live_message_row(draft: &str, k: &Kit) -> El {
+    col().key("live-message").w_full().min_w(0.).items_end().gap(3.)
+        .child(text("You · Listening").font(k.ty.caption()).color(k.c.text_muted))
+        .child(text(draft).font(k.ty.ui).color(k.c.text_base).wrap())
+}
+
 pub(crate) fn status_dot(color: rune::Color, size: f32) -> El {
     el().size(size, size).radius(size * 0.5).fill(color)
 }
@@ -6265,6 +6344,43 @@ mod tests {
     use super::*;
 
     #[test]
+    fn notices_never_move_settings_setup_or_chat() {
+        for (page, wizard, compact, key) in [
+            (NavPage::Dictation, None, false, "dictation-mode-trigger"),
+            (NavPage::System, None, false, "audio-mic-trigger"),
+            (NavPage::General, Some(0), false, "setup-Next"),
+            (NavPage::Chat, None, false, "chat-composer"),
+            (NavPage::Chat, None, true, "chat-composer"),
+        ] {
+            let mut state = preview_state(page);
+            state.panel.wizard = wizard;
+            state.compact_chat = compact;
+            let width = if compact { 440. } else { 890. };
+            let mut rt = rune::Runtime::new(state, view, (width, 530.), rune::Env::new(compact, 1.));
+            rt.frame(0.);
+            rt.frame(0.1);
+            let before = rt.find(key).expect(key);
+            let diagnostic = "Save failed. ".repeat(200);
+            let notices = [Some(("Settings saved", false)), Some((diagnostic.as_str(), true)), None];
+            for (i, notice) in notices.into_iter().enumerate() {
+                rt.update(move |s, _| s.notice = notice.map(|(msg, err)| (msg.into(), err)));
+                rt.frame(i as f64 + 1.);
+                rt.frame(i as f64 + 1.6);
+                assert_eq!(rt.find(key), Some(before), "{key}");
+                assert_eq!(rt.find("app-notice").is_some(), notice.is_some(), "{key}");
+                if i == 1 {
+                    let (x, y) = rt.find("close").unwrap();
+                    assert!(y > 0. && y < 530.);
+                    rt.pointer_down(x, y);
+                    rt.pointer_up(x, y);
+                    rt.frame(2.7);
+                    assert!(rt.state.notice.is_none());
+                }
+            }
+        }
+    }
+
+    #[test]
     fn chat_diagrams_fit_the_visible_feed() {
         for (width, compact) in [(440., true), (890., false)] {
             let mut state = preview_state(NavPage::Chat);
@@ -6369,6 +6485,7 @@ mod tests {
     #[test]
     fn setup_separates_device_and_listening_steps() {
         let mut state = preview_state(NavPage::General);
+        state.snapshot.config.dictation.mode = kova_core::dictation::Mode::Assistant;
         state.panel.wizard = Some(3);
         let mut rt = rune::Runtime::new(state, view, (890., 530.), rune::Env::new(false, 1.));
         rt.frame(0.);

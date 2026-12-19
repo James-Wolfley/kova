@@ -1,5 +1,7 @@
 pub mod attachments;
 pub mod config;
+pub mod dictation;
+pub mod dictation_text;
 pub mod guardrail;
 pub mod memory;
 pub mod models;

@@ -87,6 +87,11 @@ pub(super) struct Supervisor {
 
 #[cfg(any(target_os = "linux", all(windows, target_arch = "x86_64")))]
 impl Supervisor {
+    pub(super) async fn pause(&mut self) {
+        self.stop().await;
+        self.attempts = 0;
+        self.retry = None;
+    }
     async fn stop(&mut self) {
         if let Some(mut child) = self.child.take() {
             child.shutdown().await;
@@ -401,8 +406,11 @@ impl DaemonCore {
         loop {
             tick.tick().await;
             let mut state = self.managed.lock().await;
-            if state.closing || !selected(&self.inner.read().await.config) {
-                continue;
+            {
+                let inner = self.inner.read().await;
+                if state.closing || !selected(&inner.config) || inner.config.dictation.mode == VoiceMode::Dictation {
+                    continue;
+                }
             }
             if let Some(child) = &mut state.child {
                 if child.is_running() {

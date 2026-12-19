@@ -265,7 +265,11 @@ impl OverlayController {
             !is_active && self.follow_up_deadline.is_some_and(|deadline| now < deadline);
 
         let mut completed_auto_fade = false;
-        let (mode, fade_alpha, fading_out) = if snap.overlay_pinned || cfg.always_on {
+        let (mode, fade_alpha, fading_out) = if snap.dictation.active {
+            (OverlayVisualMode::Pill, 1.0, false)
+        } else if snap.live_message().is_some() {
+            (OverlayVisualMode::Chat, 1.0, false)
+        } else if snap.overlay_pinned || cfg.always_on {
             // 1. Pinned via hotkey or Always On: stays in Chat indefinitely at full opacity.
             self.fade_deadline = None;
             (OverlayVisualMode::Chat, 1.0_f32, false)
@@ -864,6 +868,8 @@ impl BridgeState {
                 capture_rune_displays(&displays_for_ui);
                 let prev_last = s.snapshot.chat.last().map(|e| e.id.clone());
                 let next_last = snap_clone.chat.last().map(|e| e.id.clone());
+                let draft_changed = snap_clone.live_message().is_some()
+                    && snap_clone.live_message() != s.snapshot.live_message();
                 s.snapshot = snap_clone;
                 s.mode = next_mode;
                 s.fade_alpha = next_alpha;
@@ -876,7 +882,7 @@ impl BridgeState {
                     s.last_pill_label = "Waiting for response…".into();
                 }
                 if next_mode == OverlayVisualMode::Chat
-                    && (just_entered_chat || just_settled_expand || next_last != prev_last)
+                    && (just_entered_chat || just_settled_expand || draft_changed || next_last != prev_last)
                 {
                     tx.scroll_to_bottom_instant("overlay-chat-scroll");
                 }
@@ -1297,7 +1303,12 @@ async fn run_overlay_bridge(
     });
 
     info!("Kova overlay HUD connected to Rune host");
+    use kova_core::dictation::Action;
     let hotkeys = [
+        ("dictate", "dictate", ControlRequest::Dictation { action: Action::Toggle }),
+        ("dictate-raw", "dictate-raw", ControlRequest::Dictation { action: Action::Raw }),
+        ("dictate-cancel", "dictate-cancel", ControlRequest::Dictation { action: Action::Cancel }),
+        ("copy-last", "copy-last", ControlRequest::Dictation { action: Action::CopyLast }),
         ("overlay", "overlay toggle", ControlRequest::ToggleOverlay),
         ("mute", "toggle-mute", ControlRequest::ToggleMute),
         ("stop", "stop", ControlRequest::StopSpeaking),
@@ -1338,6 +1349,10 @@ async fn run_overlay_bridge(
                                             {
                                                 let enabled = snapshot.config.overlay.enabled;
                                                 for (id,tx) in &hotkeys {
+                                                    if *id == "dictate-cancel" && !snapshot.dictation.active {
+                                                        let _ = tx.send(None);
+                                                        continue;
+                                                    }
                                                     let shortcut=if *id=="overlay"{snapshot.config.overlay.toggle_hotkey.clone()}else{snapshot.config.panel.shortcuts.get(*id).cloned()};
                                                     let _=tx.send(shortcut);
                                                 }
@@ -1404,7 +1419,7 @@ pub fn overlay_view(state: &OverlayState, cx: &mut Cx<OverlayState>) -> El {
     };
     let content = match state.mode {
         OverlayVisualMode::Hidden => return el().key("overlay-hidden").w(1.0).h(1.0),
-        OverlayVisualMode::Pill => render_pill_view(state, k, frame),
+        OverlayVisualMode::Pill => render_pill_view(state, k, frame, cx.window_size().0),
         OverlayVisualMode::ModelWarning => col()
             .key("overlay-model-warning")
             .px(16.)
@@ -1451,6 +1466,14 @@ pub fn overlay_view(state: &OverlayState, cx: &mut Cx<OverlayState>) -> El {
 }
 
 fn active_phase_text(snap: &RuntimeSnapshot) -> Option<String> {
+    if snap.dictation.active {
+        let text = snap.dictation.preview.trim();
+        if !snap.config.dictation.live_text || text.is_empty() {
+            return Some("Dictating…".into());
+        }
+        let start = text.char_indices().rev().nth(511).map_or(0, |(i,_)| i);
+        return Some(format!("{}{}", if start > 0 { "…" } else { "" }, text[start..].replace(['\n','\r'], " ")));
+    }
     match snap.phase {
         VoicePhase::Capturing => Some("Hearing you…".into()),
         VoicePhase::Thinking => {
@@ -1487,7 +1510,7 @@ fn waveform(snap: &RuntimeSnapshot, k: &Kit, frame: u8) -> El {
     }
     bars
 }
-fn render_pill_view(state: &OverlayState, k: &Kit, frame: u8) -> El {
+fn render_pill_view(state: &OverlayState, k: &Kit, frame: u8, width: f32) -> El {
     let snap = &state.snapshot;
     let cfg = &snap.config.overlay;
     let opacity = cfg.opacity.clamp(0.25, 1.0);
@@ -1502,6 +1525,17 @@ fn render_pill_view(state: &OverlayState, k: &Kit, frame: u8) -> El {
     let bg = k.c.bg_base.alpha(opacity);
     let border = k.c.border_muted.alpha((opacity + 0.14).min(1.0));
 
+    let live = snap.dictation.active && snap.config.dictation.live_text && !snap.dictation.preview.is_empty();
+    let label = text(label).font(k.ty.ui_medium).color(k.c.text_base);
+    let content = if live {
+        col().key("dictation-lines")
+            .max_w((width - 90.).clamp(80., 460.))
+            .max_h(k.ty.ui_medium.line_height * 3.)
+            .scroll(ScrollSpec::stick_bottom())
+            .child(label.wrap().w_full())
+    } else {
+        label
+    };
     row()
         .key("overlay-pill")
         .min_w(PILL_MIN_WIDTH)
@@ -1509,11 +1543,11 @@ fn render_pill_view(state: &OverlayState, k: &Kit, frame: u8) -> El {
         .py(9.0)
         .center_y()
         .gap(8.0)
-        .radius(999.0)
+        .radius(20.)
         .fill(bg)
         .border(1.0, border)
         .child(waveform(snap, k, frame))
-        .child(text(label).font(k.ty.ui_medium).color(k.c.text_base))
+        .child(content)
 }
 
 /// Count exchanges, not individual replies. Keep proactive notices before the first user turn bounded.
@@ -1594,7 +1628,7 @@ fn render_chat_view(state: &OverlayState, k: &Kit, frame: u8, canvas_height: f32
             }
         });
 
-    if visible_entries.is_empty() {
+    if visible_entries.is_empty() && snap.live_message().is_none() {
         feed = feed.child(
             text("No messages yet — talk to Kova or send a message in Chat.")
                 .font(k.ty.caption())
@@ -1618,7 +1652,9 @@ fn render_chat_view(state: &OverlayState, k: &Kit, frame: u8, canvas_height: f32
     }
 
     // Inline active status pill inside Chat mode whenever Kova is mid-turn.
-    if let Some(active_label) = active_phase_text(snap) {
+    if let Some(draft) = snap.live_message() {
+        feed = feed.child(crate::ui::live_message_row(draft, k));
+    } else if let Some(active_label) = active_phase_text(snap) {
         feed = feed.child(
             row()
                 .key("overlay-active-footer")
@@ -1839,6 +1875,40 @@ fn render_overlay_entry(
 mod tests {
     use super::*;
 
+    #[test]
+    fn dictation_pill_grows_left_then_down_and_caps_height() {
+        let mut st = OverlayState::default();
+        st.snapshot = snap_with_overlay(true);
+        st.snapshot.config.overlay.corner = OverlayCorner::TopRight;
+        st.snapshot.dictation.active = true;
+        st.mode = OverlayVisualMode::Pill;
+        let mut rt = rune::Runtime::new(st, overlay_view, (440., 300.), rune::Env::new(true, 1.));
+        let mut rects = Vec::new();
+        for (i, n) in [1, 6, 40, 200].into_iter().enumerate() {
+            rt.update(move |s, _| s.snapshot.dictation.preview = "message ".repeat(n));
+            rt.frame(i as f64);
+            rt.frame(i as f64 + 0.1);
+            rects.push(rt.elements().iter().find(|e| e.key.as_deref() == Some("overlay-pill")).unwrap().rect);
+        }
+        let r = &rects;
+        assert!(r[1][0] < r[0][0] && r[2][3] > r[1][3] && r[2] == r[3] && r[2][3] < 100., "{r:?}");
+    }
+
+    #[test]
+    fn dictation_overrides_pinned_chat_and_hides_disabled_preview() {
+        let mut snap = snap_with_overlay(true);
+        snap.overlay_pinned = true;
+        snap.phase = VoicePhase::Capturing;
+        snap.dictation.active = true;
+        snap.dictation.preview = "One line of dictated words followed by another line\ncafé".into();
+        let mut controller = OverlayController::new();
+        assert_eq!(controller.sync(&snap, Instant::now()).mode, OverlayVisualMode::Pill);
+        let preview = active_phase_text(&snap).unwrap();
+        assert!(preview.starts_with("One line") && preview.ends_with("café") && !preview.contains('\n'));
+        snap.config.dictation.live_text = false;
+        assert_eq!(active_phase_text(&snap).unwrap(), "Dictating…");
+    }
+
     fn snap_with_overlay(enabled: bool) -> RuntimeSnapshot {
         let mut s = RuntimeSnapshot::default();
         s.phase = VoicePhase::Listening;
@@ -1847,6 +1917,25 @@ mod tests {
         s.config.overlay.auto_fade = true;
         s.config.overlay.fade_secs = 10;
         s
+    }
+
+    #[test]
+    fn assistant_draft_opens_chat_only_during_live_capture() {
+        let mut snap = snap_with_overlay(true);
+        snap.listening = true;
+        snap.phase = VoicePhase::Capturing;
+        snap.assistant_preview = "Move my meeting".into();
+        let mut controller = OverlayController::new();
+        assert_eq!(controller.sync(&snap, Instant::now()).mode, OverlayVisualMode::Chat);
+        assert!(snap.chat.is_empty());
+        snap.config.dictation.live_text = false;
+        assert_eq!(controller.sync(&snap, Instant::now()).mode, OverlayVisualMode::Pill);
+        snap.config.dictation.live_text = true;
+        snap.muted = true;
+        assert!(snap.live_message().is_none());
+        snap.muted = false;
+        snap.phase = VoicePhase::Thinking;
+        assert!(snap.live_message().is_none());
     }
 
     #[test]

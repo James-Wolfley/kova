@@ -56,6 +56,8 @@ mod sessions;
 mod providers;
 mod housekeeping;
 mod managed;
+mod dictation;
+use kova_core::dictation::Mode as VoiceMode;
 
 async fn wait_for_sigterm() -> std::io::Result<()> {
     #[cfg(unix)]
@@ -273,6 +275,8 @@ fn pending_handoff_survives_retry_but_never_crosses_sessions() {
 }
 
 struct DaemonInner {
+    dictation: dictation::State,
+    assistant_preview: String,
     timings: kova_core::state::Timings,
     brain_start: Option<Instant>,
     speech_start: Option<Instant>,
@@ -439,7 +443,7 @@ impl DaemonCore {
 
         let initial_models = inspect_models(&config);
         let is_default_brain_dir = config.brain.project_dir == paths.default_brain_project_dir();
-        if !managed::selected(&config) && let Err(err) = sync_brain_project(
+        if config.dictation.mode != VoiceMode::Dictation && !managed::selected(&config) && let Err(err) = sync_brain_project(
             &config.brain.project_dir,
             &config.brain.mcp_bind,
             is_default_brain_dir,
@@ -468,6 +472,8 @@ impl DaemonCore {
         let model_manager = ModelManager::default();
 
         let initial_snap = RuntimeSnapshot {
+            assistant_preview: String::new(),
+            dictation: Default::default(),
             memory_version: 0,
             timings: Default::default(),
             config: config.clone(),
@@ -528,6 +534,8 @@ impl DaemonCore {
             mute_lock: Mutex::new(()),
             paths: paths.clone(),
             inner: RwLock::new(DaemonInner {
+                assistant_preview: String::new(),
+                dictation: dictation::State::load(&paths, config.dictation.history_days),
                 timings: Default::default(),
                 brain_start: None,
                 speech_start: None,
@@ -602,8 +610,10 @@ impl DaemonCore {
         serve_ipc(&paths, core.clone()).await?;
 
         // Connect all saved OpenCode servers and start their SSE watchers.
-        for conn in &config.connections {
-            core.attach_connection(conn).await;
+        if config.dictation.mode != VoiceMode::Dictation {
+            for conn in &config.connections {
+                core.attach_connection(conn).await;
+            }
         }
         #[cfg(any(target_os = "linux", all(windows, target_arch = "x86_64")))]
         let monitor = tokio::spawn(core.clone().supervise_managed());
@@ -674,7 +684,10 @@ impl DaemonCore {
         tokio::spawn(async move {
             loop {
                 tokio::time::sleep(Duration::from_secs(2)).await;
-                maintenance.review_tick().await;
+                if maintenance.inner.read().await.config.dictation.mode != VoiceMode::Dictation {
+                    maintenance.review_tick().await;
+                }
+                maintenance.expire_dictations().await;
             }
         });
 
@@ -973,6 +986,7 @@ impl DaemonCore {
     /// `opencode.json` to match `config.brain.max_context_tokens` against the active Brain
     /// model's effective input window.
     async fn sync_brain_compaction(&self) {
+        if self.inner.read().await.config.dictation.mode == VoiceMode::Dictation { return; }
         let (project_dir, max_ctx, model_limit) = {
             let inner = self.inner.read().await;
             let max_ctx = inner.config.brain.max_context_tokens;
@@ -1071,6 +1085,8 @@ impl DaemonCore {
             let speaker_samples = voiceprint_sample_count(&self.paths.voiceprint_file());
             let speaker_enrolled = speaker_samples > 0;
             RuntimeSnapshot {
+                assistant_preview: inner.assistant_preview.clone(),
+                dictation: inner.dictation.status.clone(),
                 memory_version: self.memory_version.load(Ordering::Relaxed),
                 timings: inner.timings.clone(),
                 config: inner.config.clone(),
@@ -1261,6 +1277,9 @@ impl DaemonCore {
     ) -> Result<(), String> {
         let (allow_screen, allow_clip, max_width, output_mode) = {
             let mut inner = self.inner.write().await;
+            if inner.config.dictation.mode == VoiceMode::Dictation {
+                return Err("Choose Assistant or Both in Dictation to use the Brain.".into());
+            }
             // Enter Thinking immediately so the HUD pill pops up before any screen/clipboard/file I/O.
             inner.overlay_dismissed = false;
             inner.phase = VoicePhase::Thinking;
@@ -1529,7 +1548,7 @@ impl DaemonCore {
     ) {
         let (cfg, vocab, active_workers, pending_approvals, opencode_ctx) = {
             let inner = self.inner.read().await;
-            if !inner.config.ambient.mode.is_ambient() {
+            if inner.config.dictation.mode == VoiceMode::Dictation || inner.dictation.status.active || !inner.config.ambient.mode.is_ambient() {
                 return;
             }
             let workers = inner
@@ -2030,6 +2049,18 @@ impl DaemonCore {
 
     async fn handle_voice_event(&self, ev: VoiceEvent) {
         match ev {
+            VoiceEvent::AssistantPreview(text) => {
+                let mut inner = self.inner.write().await;
+                if inner.phase == VoicePhase::Capturing && !inner.muted && inner.listening
+                    && !inner.dictation.status.active && inner.config.dictation.live_text
+                    && inner.config.dictation.mode != VoiceMode::Dictation
+                {
+                    inner.assistant_preview = text;
+                    drop(inner);
+                    self.publish_snapshot().await;
+                }
+            }
+            VoiceEvent::Dictating { .. } | VoiceEvent::DictationPreview(_) | VoiceEvent::DictationDone(_) => self.dictation_event(ev).await,
             VoiceEvent::TranscriptionTime(ms) => {
                 self.inner.write().await.timings.transcription = Some(ms)
             }
@@ -2042,6 +2073,7 @@ impl DaemonCore {
                 }
                 {
                     let mut inner = self.inner.write().await;
+                    inner.assistant_preview.clear();
                     if phase == VoicePhase::Capturing {
                         inner.overlay_dismissed = false;
                         inner.review.touch();
@@ -2173,6 +2205,7 @@ impl DaemonCore {
                 self.publish_snapshot().await;
             }
             VoiceEvent::Transcript(text) => {
+                if self.inner.read().await.config.dictation.mode == VoiceMode::Dictation { return; }
                 use kova_voice::ending::Ending;
                 info!(transcript = %text, "User voice turn");
                 let ending = self.wake_ending(&text).await;
@@ -2204,6 +2237,7 @@ impl DaemonCore {
     }
 
     async fn handle_opencode_event(&self, ev: OpenCodeEvent) {
+        if self.inner.read().await.config.dictation.mode == VoiceMode::Dictation { return; }
         match ev {
             OpenCodeEvent::Connected { connection_id } => {
                 let mut inner = self.inner.write().await;
@@ -2506,6 +2540,7 @@ impl DaemonCore {
     }
 
     async fn sync_memory(&self) {
+        if self.inner.read().await.config.dictation.mode == VoiceMode::Dictation { return; }
         let mut book = self.memory.lock().await;
         let target = {
             let inner = self.inner.read().await;
@@ -4098,6 +4133,12 @@ impl ControlHandler for DaemonCore {
 
     async fn handle(&self, req: ControlRequest) -> ControlResponse {
         match req {
+            ControlRequest::Dictation { action } => self.dictate(action).await,
+            ControlRequest::ReadLocal { text } => match self.voice.read_local(text).await {
+                Ok(()) => self.ok_snap(None),
+                Err(message) => ControlResponse::Error { message },
+            },
+            ControlRequest::GetDictations => ControlResponse::Dictations { entries: self.inner.read().await.dictation.entries.clone() },
             ControlRequest::Provider { target, action, .. } => self.provider_request(target, action).await,
             ControlRequest::WorkerSession { action, args } => {
                 match self.worker_session(&action, args).await {
@@ -4217,6 +4258,7 @@ impl ControlHandler for DaemonCore {
                 self.ok_snap(None)
             }
             ControlRequest::UpdateConfig { mut config } => {
+                let resume_assistant = self.inner.read().await.config.dictation.mode == VoiceMode::Dictation && config.dictation.mode != VoiceMode::Dictation;
                 if self.inner.read().await.config.ambient.opencode_model
                     != config.ambient.opencode_model
                 {
@@ -4251,9 +4293,37 @@ impl ControlHandler for DaemonCore {
                     {
                         inner.gatekeeper_unavailable_at_ms = None;
                     }
+                    if config.dictation != inner.config.dictation {
+                        inner.assistant_preview.clear();
+                        if config.dictation.mode == VoiceMode::Dictation && inner.config.dictation.mode != VoiceMode::Dictation {
+                            inner.follow_up_until_ms = None;
+                            for (_, watcher) in inner.watchers.drain() {
+                                watcher.abort();
+                            }
+                            inner.clients.clear();
+                            inner.inventories.clear();
+                        }
+                        inner.dictation.status.active = false;
+                        inner.dictation.status.preview.clear();
+                        if config.dictation.history_days != inner.config.dictation.history_days {
+                            inner.dictation.retain(&self.paths, config.dictation.history_days);
+                        }
+                    }
                     inner.config = config.clone();
                 }
                 self.voice.update_config(config.clone()).await;
+                #[cfg(any(target_os = "linux", all(windows, target_arch = "x86_64")))]
+                if config.dictation.mode == VoiceMode::Dictation && managed::selected(&config) {
+                    self.managed.lock().await.pause().await;
+                }
+                if resume_assistant {
+                    if !managed::selected(&config) {
+                        let _ = sync_brain_project(&config.brain.project_dir, &config.brain.mcp_bind,
+                            config.brain.project_dir == self.paths.default_brain_project_dir());
+                    }
+                    for conn in &config.connections { self.attach_connection(conn).await; }
+                    self.sync_memory().await;
+                }
                 self.dataset
                     .configure(
                         config.ambient.dataset_logging_enabled,

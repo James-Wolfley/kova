@@ -1,5 +1,8 @@
 # Kova updates
 
+Publish every 0.x version on Dev as a GitHub pre-release. At 1.0.0 or later,
+stay on Dev until the maintainer explicitly approves a stable release.
+
 Kova checks GitHub Releases only when you request a check or enable a schedule.
 Open **System → Updates** to choose a channel, check for updates or restore the last build.
 
@@ -61,6 +64,13 @@ and restores the previous files or their absence. Older updaters may reject
 the additional ZIP entries. If that happens, install the full verified ZIP in
 a new folder. On Linux, download both texts alongside the binary from the
 same release. The Linux updater only downloads and verifies the executable.
+
+## Keeping release history
+
+1. With each user-visible change, add a short entry to [Unreleased](../CHANGELOG.md#unreleased). Link the related GitHub issue if one exists.
+2. Before a release, check the entries against changes since the previous tag. Move them under the new version, date and channel. Leave Unreleased ready for the next change.
+3. Copy [the release template](releases/template.md) to `docs/releases/vVERSION.md`. Fill it from the changelog, include upgrade steps and known issues, and remove empty sections. GitHub supplies the title.
+4. Commit both files before building. Use the archived Markdown as the GitHub release body. Record later corrections in Git and update the release page.
 
 ## Preparing a signed release
 
