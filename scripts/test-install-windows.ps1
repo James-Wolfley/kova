@@ -20,7 +20,7 @@ try {
     }
     New-Item -ItemType Directory $env:KOVA_STATE_DIR | Out-Null
     New-Item -ItemType File "$env:KOVA_STATE_DIR\muted" | Out-Null
-    $results = & $suite windows_setup_routes_finish_and_persist local_setup_skips_brain brain_page_offers_pairing wake_voiceprint_is_independent --test-threads=1
+    $results = & $suite windows_setup_routes_finish_and_persist local_setup_skips_brain brain_page_offers_pairing shared_voiceprint_is_recoverable --test-threads=1
     $results | Out-Host
     if ($LASTEXITCODE -or !($results -match 'test result: ok\. 4 passed')) { throw 'Wizard test failed' }
     foreach ($first in $true,$false) {
