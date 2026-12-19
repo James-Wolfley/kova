@@ -6,7 +6,6 @@ CROSS_TOOLS="$(realpath -m "${CROSS_TOOLS:-$CROSS_ROOT/target/cross-tools}")"
 CARGO_TARGET_DIR="$(realpath -m "${CARGO_TARGET_DIR:-$CROSS_ROOT/target}")"
 export CROSS_TOOLS CARGO_TARGET_DIR
 export CROSS_BIN="$CARGO_TARGET_DIR/$CROSS_TARGET/release"
-export CROSS_BACKEND="${CROSS_BACKEND:-cpu}"
 export CARGO_BUILD_JOBS=4 CMAKE_BUILD_PARALLEL_LEVEL=4
 export RUSTUP_HOME="$CROSS_ROOT/.toolchain/rustup" CARGO_HOME="$CROSS_ROOT/.toolchain/cargo"
 export PATH="$CARGO_HOME/bin:$CROSS_TOOLS/bin:$PATH"
@@ -78,7 +77,7 @@ cross_prepare() (
 cross_build() (
     cd "$CROSS_ROOT"
     ./scripts/cargo build --release --locked --target "$CROSS_TARGET" -p kova-app \
-        --no-default-features --features "ui,windows-voice${1:+,$1}" || exit 1
+        --no-default-features --features ui,windows-voice || exit 1
     llvm-readobj --file-headers "$CROSS_BIN/kova.exe" | grep -F 'Machine: IMAGE_FILE_MACHINE_AMD64' || exit 1
     echo "Built $CROSS_BIN/kova.exe"
 )

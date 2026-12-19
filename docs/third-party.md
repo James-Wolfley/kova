@@ -10,10 +10,9 @@ populated. Run one command per build. For Windows, pass the actual ZIP.
 
 ```sh
 python3 scripts/third-party.py linux > target/linux-attribution.md
-python3 scripts/third-party.py windows-cpu --zip target/packages/kova-windows-x64-cpu.zip > target/windows-cpu-attribution.md
+python3 scripts/third-party.py windows-vulkan --zip target/packages/kova-windows-x64-vulkan.zip > target/windows-vulkan-attribution.md
 ```
 
-Use `windows-vulkan` or `windows-cuda` with the matching ZIP for GPU builds.
 The script reads locked, offline Cargo metadata for the x64 build and follows
 normal and build dependencies of `kova-app`. It excludes dev-only edges.
 Cargo can include extra feature dependencies and build tools. The index
@@ -73,9 +72,6 @@ Hold the download until these checks and the native review below are complete.
   [sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx) and
   [ONNX Runtime](https://github.com/microsoft/onnxruntime) licenses and
   third-party notices for the exact builds used. The ZIP check covers DLLs only.
-* CUDA: verify `cudart`, `cublas` and `cublasLt` against the installed
-  toolkit version's [NVIDIA redistribution terms](https://docs.nvidia.com/cuda/eula/).
-  Hold the CUDA download until its conditions are met.
 * Keep the Microsoft Visual C++ runtime and GPU drivers as system prerequisites.
   SDK acceptance for building does not grant blanket redistribution rights.
 

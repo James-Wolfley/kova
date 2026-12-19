@@ -13,17 +13,15 @@ pub mod tts;
 // Read the voice crate's actual features, including features enabled by downstream builds.
 pub const HAS_KOKORO: bool = cfg!(feature = "onnx");
 pub const HAS_ORPHEUS: bool = cfg!(feature = "orpheus");
-pub const HAS_ORPHEUS_CUDA: bool = cfg!(feature = "orpheus-cuda");
 
-/// Prefer CUDA on dual-backend builds. Never pool memory across devices or APIs.
+/// Report only the device used for voice synthesis.
 #[cfg(feature = "orpheus")]
 pub fn voice_gpu() -> Option<(String, u64)> {
     use llama_cpp_2::{LlamaBackendDeviceType, list_llama_ggml_backend_devices};
     let device = list_llama_ggml_backend_devices()
         .into_iter()
         .filter(|d| matches!(d.device_type, LlamaBackendDeviceType::Gpu) && d.memory_total > 0)
-        .filter(|d| matches!(d.name.as_str(), "CUDA0" | "Vulkan0"))
-        .min_by_key(|d| d.name != "CUDA0")?;
+        .find(|d| d.name == "Vulkan0")?;
     Some((device.description, device.memory_total as u64))
 }
 

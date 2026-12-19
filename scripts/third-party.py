@@ -13,9 +13,7 @@ RUNE = "https://github.com/anomalyco/rune"
 REGISTRY = "registry+https://github.com/rust-lang/crates.io-index"
 FEATURES = {
     "linux": None,
-    "windows-cpu": "kova-app/ui,kova-app/windows-voice",
-    "windows-vulkan": "kova-app/ui,kova-app/windows-voice,kova-voice/orpheus",
-    "windows-cuda": "kova-app/ui,kova-app/windows-voice,kova-voice/orpheus-cuda",
+    "windows-vulkan": "kova-app/ui,kova-app/windows-voice",
 }
 
 
@@ -74,14 +72,13 @@ def attribution(package):
     return f"| [{name} {version}]({url}) | {license_id} | {', '.join(links) or 'REVIEW'} |"
 
 
-def runtime(archive, build, pins=None):
+def runtime(archive, pins=None):
     expected = {
         "onnxruntime.dll": "ONNX Runtime",
         "onnxruntime_providers_shared.dll": "ONNX Runtime",
         "sherpa-onnx-c-api.dll": "sherpa-onnx",
         "sherpa-onnx-cxx-api.dll": "sherpa-onnx",
     }
-    cuda = {"cudart64_", "cublas64_", "cublaslt64_"} if build == "windows-cuda" else set()
     rows = []
     with zipfile.ZipFile(archive) as bundle:
         for entry in bundle.infolist():
@@ -90,17 +87,13 @@ def runtime(archive, build, pins=None):
                 continue
             product = expected.pop(name, None)
             if not product:
-                prefix = re.sub(r"\d+\.dll$", "", name)
-                if prefix not in cuda:
-                    raise ValueError("Unexpected or duplicate runtime DLL. Review archive locally.")
-                cuda.remove(prefix)
-                product = "NVIDIA CUDA"
+                raise ValueError("Unexpected or duplicate runtime DLL. Review archive locally.")
             with bundle.open(entry) as stream:
                 digest = hashlib.file_digest(stream, "sha256").hexdigest()
             if pins is not None and pins.get(name) != digest:
                 raise ValueError("Runtime DLL does not match notice inputs.")
             rows.append(f"| {name} | {product} | `{digest}` |")
-    if expected or cuda:
+    if expected:
         raise ValueError("Missing required runtime DLLs.")
     return sorted(rows)
 
@@ -127,7 +120,7 @@ def main():
         parser.error("--zip requires a Windows build")
     try:
         rows = sorted(attribution(p) for p in dependencies(metadata(args.build)))
-        dlls = runtime(args.zip, args.build) if args.zip else []
+        dlls = runtime(args.zip) if args.zip else []
     except ValueError as error:
         parser.error(str(error))
     except (OSError, RuntimeError, zipfile.BadZipFile):

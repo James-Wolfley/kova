@@ -208,7 +208,7 @@ def check_windows(path, version, pin, markers):
         for name in package.RUNTIME:
             if digest(root / name) != pins[name]:
                 raise ValueError(f"Unreviewed Windows DLL: {name}")
-        package.runtime_files("vulkan", root, root, None)
+        package.runtime_files(root, root)
 
 
 def mpl_files(tag):

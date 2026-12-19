@@ -6,7 +6,7 @@ the inputs before changing the pins. The scripts check the configured
 toolchain version and the relevant Cargo versions and Rune revision.
 Verify the build's actual compiler, headers and embedded assets separately.
 
-## All four builds
+## Both platforms
 
 * `common.txt` preserves Chromium credits in AccessKit's
   [lib.rs](https://github.com/AccessKit/accesskit/blob/f3026222559c7f5f46d8f25cb7404de68eb149f0/accesskit/src/lib.rs)
@@ -18,7 +18,7 @@ Verify the build's actual compiler, headers and embedded assets separately.
 * The [SQLite amalgamation](https://docs.rs/crate/libsqlite3-sys/0.35.0/source/sqlite3/sqlite3.c)
   supplied the public domain statement. The SQLite 3.50.2 source ID ending
   in `c91db19e3079` was present in each inspected executable.
-* The `spirv` crate uses SDK 1.4.341.0 definitions even on Windows CPU.
+* The `spirv` crate uses SDK 1.4.341.0 definitions on both platforms.
   Keep the [grammar credit](https://github.com/KhronosGroup/SPIRV-Headers/blob/vulkan-sdk-1.4.341.0/include/spirv/unified1/spirv.core.grammar.json)
   and first section of its repository license, including the standards warning.
 * `rust-library.txt` comes from `share/doc/rust/COPYRIGHT-library.html`
@@ -49,10 +49,9 @@ the font's name ID 0. The complete font matched bytes in the Linux
 executable, SHA-256 `d15f25bcdaba2e25f54c32d4e29e68fedeb1b7a1d8fbc83f7c4475916e93b55f`.
 The OFL 1.1 text comes from Rune's `crates/rune-kit-core/assets/math/OFL.txt`.
 
-## Linux and both Windows GPU variants
+## Linux and Windows Vulkan
 
-`vulkan.txt` covers the Vulkan SDK headers, including the CUDA build's
-Vulkan fallback. Linux compiler dependency files list `vulkan/vulkan.hpp`
+`vulkan.txt` covers the Vulkan SDK headers. Linux compiler dependency files list `vulkan/vulkan.hpp`
 and `spirv/unified1/spirv.hpp`. The cross-build include directories linked
 to the same installed headers. The checked headers matched upstream
 Vulkan-Headers v1.4.363 and SPIRV-Headers vulkan-sdk-1.4.363.0.

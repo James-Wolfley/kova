@@ -19,9 +19,6 @@ If there are no builds on your channel, keep using your installed version.
 
 Public updates cover only the x86-64 Vulkan builds. Linux uses
 `kova-linux-x86_64.json` and Windows uses `kova-windows-x86_64-vulkan.json`.
-CPU and CUDA builds have no default feed, even if a previous install enabled
-scheduled updates. Rebuild those editions locally to update them. To switch to
-Vulkan on Windows, extract the public ZIP into a new folder.
 
 | Command | Effect |
 | --- | --- |
@@ -90,9 +87,8 @@ openssl pkey -in "$SIGNING_KEY" -pubout -outform DER | tail -c 32 | openssl base
 The official build includes the public key from `crates/kova-app/src/update-key.txt`.
 Keep an encrypted offline backup of the private key. Never upload it to GitHub.
 For private builds, set both `KOVA_UPDATE_PUBLIC_KEY` and `KOVA_UPDATE_URL`
-at compile time and host a separate feed. Local CPU and CUDA targets end in
-`-cpu` and `-cuda` on both platforms. Use `release-manifest.py --backend cpu`
-or `--backend cuda` for private Linux manifests. Key rotation requires a
+at compile time and host a separate feed.
+Key rotation requires a
 transition release signed with the old key or a trusted manual reinstall.
 
 Use Linux x86-64 with Python 3.11+, OpenSSL 3+ and `llvm-readobj`.

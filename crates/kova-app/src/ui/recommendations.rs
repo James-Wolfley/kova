@@ -123,7 +123,7 @@ impl Advice {
             message.push_str(" Fish S2 requires the s2 runtime.");
         }
         if windows {
-            message.push_str("\nGTX 10 or Radeon RX 6000+: Vulkan build. RTX 20: CUDA build with a compatible driver.");
+            message.push_str("\nFor GPU voices, install the latest Vulkan driver for your graphics card.");
         }
         if self.orpheus || self.fish {
             message.push_str(" Slower synthesis may buffer longer before playback.");
@@ -137,7 +137,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn recommendations_separate_windows_build_choice_from_playback_speed() {
+    fn recommendations_separate_windows_driver_advice_from_playback_speed() {
         let mut advice = Advice {
             vram: None,
             kokoro: true,
@@ -147,10 +147,9 @@ mod tests {
         for vram in [None, Some(3 * GIB), Some(24 * GIB)] {
             advice.vram = vram;
             let windows = advice.summary_for_platform(true);
-            assert!(windows.contains("GTX 10 or Radeon RX 6000+: Vulkan build"));
-            assert!(windows.contains("RTX 20: CUDA build with a compatible driver"));
+            assert!(windows.contains("Vulkan driver"));
             let linux = advice.summary_for_platform(false);
-            assert!(!linux.contains("CUDA build"));
+            assert!(!linux.contains("Vulkan driver"));
             for summary in [windows, linux] {
                 assert!(summary.contains("may buffer longer"));
             }

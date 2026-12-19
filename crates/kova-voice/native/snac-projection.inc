@@ -14,7 +14,7 @@ const auto on_device = [device](const char * prefix) {
            std::strspn(device + n, "0123456789") == std::strlen(device + n);
 };
 bool snac = !std::getenv("KOVA_SNAC_FULL_LOGITS") &&
-            (on_device("CUDA") || on_device("Vulkan")) &&
+            on_device("Vulkan") &&
             !model.output_s && loras->empty() && samplers.empty() &&
             head->ne[0] == 3072 && head->ne[1] == vocab.n_tokens() &&
             head->ne[1] >= end && ggml_is_contiguous(head) &&

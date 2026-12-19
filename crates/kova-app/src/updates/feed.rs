@@ -82,11 +82,10 @@ const PUBLIC_FEED: Option<&str> = public_feed(
     cfg!(target_arch = "x86_64"),
     cfg!(windows),
     kova_voice::HAS_ORPHEUS,
-    kova_voice::HAS_ORPHEUS_CUDA,
 );
 
-const fn public_feed(x64: bool, windows: bool, orpheus: bool, cuda: bool) -> Option<&'static str> {
-    if !x64 || !orpheus || cuda {
+const fn public_feed(x64: bool, windows: bool, orpheus: bool) -> Option<&'static str> {
+    if !x64 || !orpheus {
         None
     } else if windows {
         Some(
@@ -347,7 +346,7 @@ mod tests {
         }))?;
         let release = feed.verify(&signed, now())?;
         portable::remember_executable();
-        portable::apply(&dir, &root, &release, fs::File::open(zip)?, false)?;
+        portable::apply(&dir, &root, &release, fs::File::open(zip)?)?;
         assert_ne!(digest(&exe)?, old);
         let status = Command::new(&exe)
             .current_dir(&root)
@@ -438,11 +437,10 @@ mod tests {
     #[test]
     fn only_vulkan_editions_use_public_updates() {
         for (windows, target) in [(false, "linux-x86_64"), (true, "windows-x86_64-vulkan")] {
-            assert!(public_feed(true, windows, false, false).is_none());
-            assert!(public_feed(true, windows, true, true).is_none());
-            assert!(public_feed(false, windows, true, false).is_none());
+            assert!(public_feed(true, windows, false).is_none());
+            assert!(public_feed(false, windows, true).is_none());
             assert_eq!(
-                public_feed(true, windows, true, false).unwrap(),
+                public_feed(true, windows, true).unwrap(),
                 format!("https://github.com{REPOSITORY}latest/download/kova-{target}.json")
             );
         }
@@ -509,12 +507,7 @@ mod tests {
             .arg(key)
             .arg("--binary")
             .arg(&binary)
-            .args([
-                "--url",
-                feed.url.as_str(),
-                "--backend",
-                super::super::backend(),
-            ])
+            .args(["--url", feed.url.as_str()])
             .output()?;
         ensure!(
             signed.status.success(),

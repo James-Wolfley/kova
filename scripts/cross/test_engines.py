@@ -55,13 +55,13 @@ class Engines(unittest.TestCase):
             root = Path(tmp)
             for name in ["kova.exe", "s2.exe", "voice.wav"]:
                 (root / name).write_bytes(b"fixture")
-            argv = ["package.py", "--backend", "cpu", "--bin", tmp, "--dll-dir", tmp, "--out", tmp]
+            argv = ["package.py", "--bin", tmp, "--dll-dir", tmp, "--out", tmp]
             (root / "scripts").mkdir()
             (root / "docs").mkdir()
             (root / "scripts/install-tts-engines.py").write_text("installer")
             (root / "docs/windows.md").write_text("instructions")
             (root / "LICENSE").write_text("Kova license")
-            notices = root / "target/notices/windows-cpu/THIRD-PARTY-NOTICES.txt"
+            notices = root / "target/notices/windows-vulkan/THIRD-PARTY-NOTICES.txt"
             expected = ["install-tts-engines.py", "kova.exe", "windows.md", "LICENSE"]
             with patch.dict(main.__globals__, ROOT=root, runtime_files=lambda *_: [root / "kova.exe"]), \
                     patch.object(sys, "argv", argv):

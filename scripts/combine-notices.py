@@ -18,8 +18,6 @@ from native_inputs import inventory
 NATIVE = {
     "linux": "d80b552c96b810bb64536a85ca07d9af06e1bf1e41e00fd331b4c0ab8073e4b4",
     "windows-vulkan": "cb728fafd1990137c6cedb8b3a28db283ed43d13e91ac8586648d69f40abc137",
-    "windows-cpu": "538a3576edb70760df5a753156dd153c0c0695b5c072b0159e0a86e5bed81895",
-    "windows-cuda": "0582c2c16437766cfe255879d71f20d148fe4f5b86ade818bd4d7b89885dff92",
 }
 SUPPLEMENTS = {
     "cookie-factory-0.3.3": "d09216dc1ea5f273997667935a8d6514d80f00b89fb6954ecc3a43e0a6e360de",
@@ -34,9 +32,6 @@ DLLS = {
     "onnxruntime_providers_shared.dll": "0190137dee4933261c065c5d030c3568a68c7aa43cad942b4726a07011738bc2",
     SHERPA_C: "b8671426ee248d5f4ee37b26df457a14453bb32b03d463059c01294b372233da",
     SHERPA_CXX: "3047b4d6912e420e8fcb0d07ddd8437684dba70e0a2746f18388c11cb6e2987c",
-    "cublas64_13.dll": "db5a1d5a0ed0ef126e005fc7449d3584353aaeb8739a18d716fe74be1254a3da",
-    "cublaslt64_13.dll": "ca478e1ea932f883ef4fc284f8f33d910079df4e77f9a2ec38d9b4387795f96f",
-    "cudart64_13.dll": "16ab35d8150b6105b7e49da264d360db4ece090157ad48d226c1dc7254136008",
 }
 LIMIT = 16 * 1024 * 1024
 
@@ -73,7 +68,7 @@ def combine(args):
     dlls = []
     if build != "linux":
         pins = inventory("windows", args.native_checksums) if args.native_checksums else DLLS
-        dlls = INDEX["runtime"](args.zip, build, pins)
+        dlls = INDEX["runtime"](args.zip, pins)
     packages = list(INDEX["dependencies"](INDEX["metadata"](build)))
     rows = sorted(INDEX["attribution"](p) for p in packages)
     index = INDEX["render"](build, rows, dlls).encode()
@@ -81,11 +76,9 @@ def combine(args):
     rust, gaps = render(build, collect(packages, lock), args.supplements, SUPPLEMENTS)
     if gaps:
         raise ValueError("missing Rust notices")
-    unicode_notice = b""
-    if build != "windows-cpu":
-        unicode_notice = (HERE.parent / "docs/llama-unicode.txt").read_bytes()
-        if hashlib.sha256(unicode_notice).hexdigest() != "3ea3dfd05d0cda12005bc7eead5e370d7ed964b8330195b134f24658d7300c34":
-            raise ValueError("Unicode notice mismatch")
+    unicode_notice = (HERE.parent / "docs/llama-unicode.txt").read_bytes()
+    if hashlib.sha256(unicode_notice).hexdigest() != "3ea3dfd05d0cda12005bc7eead5e370d7ed964b8330195b134f24658d7300c34":
+        raise ValueError("Unicode notice mismatch")
     # A missing top-level registry link can refer to an embedded text only
     # after render has verified coverage, including the pinned supplements.
     index = index.replace(b"| REVIEW |", b"| See component text below |")

@@ -81,7 +81,7 @@ clang++ $CXXFLAGS /src/main.cpp -o target/release/kova
 """)
         (scripts / "cross-windows.sh").write_text("""#!/bin/bash
 set -eu
-[[ $CROSS_BACKEND == vulkan && $PWD == /src ]]
+[[ $PWD == /src ]]
 [[ $(cat "$KOVA_REVIEWED_LIB_DIR/onnxruntime.dll") == windows ]]
 [[ ! -e $KOVA_REVIEWED_LIB_DIR/private ]]
 [[ $(cat target/notices/windows-vulkan/THIRD-PARTY-NOTICES.txt) == reviewed ]]

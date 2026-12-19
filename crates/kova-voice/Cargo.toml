@@ -10,8 +10,6 @@ native = ["pipewire", "onnx", "orpheus"]
 pipewire = ["dep:pipewire"]
 onnx = ["dep:ort", "dep:sherpa-onnx", "dep:sha2"]
 orpheus = ["onnx", "dep:llama-cpp-2"]
-# llama.cpp registers CUDA first and deduplicates Vulkan devices by PCI ID.
-orpheus-cuda = ["orpheus", "llama-cpp-2/cuda"]
 
 [dependencies]
 kova-core.workspace = true

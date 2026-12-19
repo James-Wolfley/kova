@@ -1,20 +1,17 @@
 # Native runtime notices for Kova
 
 Hold binary distribution until the package carries the reviewed notices and
-the checks below pass. The CUDA build also needs distribution terms covering
-NVIDIA's libraries. This inventory supplements [the Cargo and manual download
+the checks below pass. This inventory supplements [the Cargo and manual download
 checklist](third-party.md). It covers the build inputs at `5dced58`.
 
 ## What ships
 
 | Package | Native code in the package | External runtime |
 | --- | --- | --- |
-| Windows x64 CPU | Four speech DLLs listed below | Windows and Visual C++ x64 |
-| Windows x64 Vulkan | Same four DLLs plus llama.cpp and ggml in `kova.exe` | Same prerequisites plus `vulkan-1.dll` and a Vulkan driver |
-| Windows x64 CUDA cross-build | Vulkan build components plus three NVIDIA DLLs listed below | Vulkan prerequisites plus a compatible NVIDIA driver |
+| Windows x64 Vulkan | Four speech DLLs plus llama.cpp and ggml in `kova.exe` | Windows and Visual C++ x64 plus `vulkan-1.dll` and a Vulkan driver |
 | Linux x64 Vulkan | Static speech libraries, llama.cpp and ggml in `kova` | System libraries including the Vulkan loader and PipeWire |
 
-The Windows DLLs in the three inspected `target/packages` ZIPs matched the
+The Windows DLLs in the inspected `target/packages` ZIPs matched the
 corresponding members of the pinned upstream archives by SHA-256.
 Inspect each final ZIP separately.
 Run `objdump -p` on the executable and every DLL and check `DLL Name` entries.
@@ -30,8 +27,7 @@ requires a separate [redistribution review](https://learn.microsoft.com/en-us/cp
 The inspected Linux Vulkan executable lists `libbz2.so.1.0`, `libstdc++.so.6`,
 `libm.so.6`, `libvulkan.so.1`, `libpipewire-0.3.so.0`, `libgcc_s.so.1`,
 `libc.so.6` and `ld-linux-x86-64.so.2` in `readelf -d`. Repeat on the release
-binary. `scripts/release.py` selects Linux Vulkan. A separate Linux CUDA build
-needs its own link and toolkit review.
+binary. `scripts/release.py` selects Linux Vulkan.
 
 ## Speech libraries
 
@@ -43,7 +39,7 @@ Neither archive contained a license or notice file.
 The [embedded revisions](redistribution-evidence.md#sherpa-revisions) differ.
 Use the [Linux recipes](https://github.com/k2-fsa/sherpa-onnx/tree/38016c6e0622e90bf417c35e8b47e0eb805af417/cmake)
 for the static archive and the [Windows recipes](https://github.com/k2-fsa/sherpa-onnx/tree/52a0e1e979f752ffdcb383851a8c70614cb48486/cmake)
-for all three Windows ZIPs.
+for the Windows Vulkan ZIP.
 
 * `sherpa-onnx-c-api.dll` and `sherpa-onnx-cxx-api.dll`: include the
   [Apache 2.0 license](https://github.com/k2-fsa/sherpa-onnx/blob/v2.0.3/LICENSE).
@@ -104,7 +100,7 @@ does not provide a source distribution.
 ## llama.cpp and ggml
 
 [`kova-voice`](../crates/kova-voice/Cargo.toml) enables llama.cpp with
-`orpheus`. The Windows CPU cross-build omits this feature. `Cargo.lock`
+`orpheus` on both platforms. `Cargo.lock`
 pins `llama-cpp-2` and `llama-cpp-sys-2` to 0.1.161. Include the
 [vendored MIT text](https://docs.rs/crate/llama-cpp-sys-2/0.1.161/source/llama.cpp/LICENSE)
 with the 2023-2026 ggml authors' copyright. The sys crate's `.cargo_vcs_info.json`
@@ -115,8 +111,7 @@ Use the Cargo.lock-verified crate as the source for notices.
 Linux release compiler dependency files (`*.o.d`) list these inputs:
 
 * `ggml-cpu/llamafile/sgemm.cpp` carries Mozilla Foundation's MIT text.
-  `ggml-cpu/ops.cpp` credits Jeffrey Quesnelle and Bowen Peng for YaRN,
-  as does `ggml-cuda/rope.cu`. The collector uses the [matching MIT notice](https://github.com/jquesnelle/yarn/blob/a18e54988639030e706f6ff9db224cf74e08a65a/LICENSE).
+  `ggml-cpu/ops.cpp` credits Jeffrey Quesnelle and Bowen Peng for YaRN. The collector uses the [matching MIT notice](https://github.com/jquesnelle/yarn/blob/a18e54988639030e706f6ff9db224cf74e08a65a/LICENSE).
 * Keep both the xxHash BSD-2-Clause license and header notice. The copyright
   ends in 2021 in `LICENSE` and 2023 in the sources. Likewise cpp-httplib
   carries 2017 and 2026 MIT notices. Include rotate-bits MIT, the JSON
@@ -124,65 +119,24 @@ Linux release compiler dependency files (`*.o.d`) list these inputs:
   and SHA-256.
 
 Check final link maps and Windows build dependencies, including generated
-Vulkan shaders and CUDA kernels. Include the [Unicode notice](llama-unicode.txt)
+Vulkan shaders. Include the [Unicode notice](llama-unicode.txt)
 for `src/unicode-data.cpp` alongside the collector output. See the
 [table comparisons](redistribution-evidence.md#llamacpp-unicode-tables). Review wrapper
 licenses separately in the Cargo index.
 
-## CUDA 13.5.0 for Windows
-
-[`cross/cuda.sh`](../scripts/cross/cuda.sh) selects the Windows x86_64
-entries in [NVIDIA's 13.5.0 manifest](https://developer.download.nvidia.com/compute/cuda/redist/redistrib_13.5.0.json).
-Both cached ZIP hashes matched that manifest and the script pins.
-
-| Archive component | Files packaged from `target/cross-tools/cuda-13.5` |
-| --- | --- |
-| `cuda_cudart` 13.5.37 | `cudart64_13.dll` |
-| `libcublas` 13.10.0.20 | `cublas64_13.dll`, `cublasLt64_13.dll` |
-
-The executable imports cuBLAS, which imports cuBLASLt. Keep the runtime
-DLL even when the hybrid loader hides it from the ordinary import list.
-Exclude `nvblas64_13.dll`, import libraries, probes and build tools.
-The native [PowerShell build](../scripts/build-windows.ps1) uses `CUDA_PATH`
-and documents 12.9. Verify that installation's own files and agreement
-separately. A DLL major suffix cannot identify a toolkit release.
-
-Both ZIPs carry the same `LICENSE`, dated January 26, 2026. The
-[13.5.0 EULA](https://docs.nvidia.com/cuda/archive/13.5.0/eula/index.html)
-supplement sections 2.2 and 2.6, Attachment A, list Windows `cudart.dll`,
-`cublas.dll` and `cublasLt.dll` and allow architecture and version suffixes.
-Before using that grant:
-
-1. Target systems with NVIDIA GPUs under section 2.1. Distribute the
-   unmodified object files only with Kova, which supplies substantial
-   additional functionality. Restrict access to Kova and keep the libraries
-   application-local. Never offer a standalone runtime download.
-2. Under sections 1.1.1, 1.1.2 and 1.2, review the terms recipients receive
-   for consistency with NVIDIA's grant, restrictions and IP protections.
-   Exclude NVIDIA components from Kova's MIT grant. Preserve proprietary
-   notices and restrictions on reverse engineering and redistribution.
-   Address user privacy, security and legal rights, enforcement and written
-   notification to NVIDIA of known or suspected noncompliance.
-3. Review component-specific terms under section 1.1.6 and retain applicable
-   third-party notices. If distributing modified or derived SDK sample code,
-   include "This software contains source code provided by NVIDIA Corporation."
-   Keep the complete archive license for review. Attaching it alone cannot
-   establish compliance with the distribution conditions.
-
 ## Gather and verify
 
 Run from the build checkout with Python 3.11+ and populated caches. Choose
-`linux`, `windows-cpu`, `windows-vulkan` or `windows-cuda` and a new directory.
+`linux` or `windows-vulkan` and a new directory.
 
 ```sh
-python3 scripts/native-notices.py windows-cuda target/review/windows-cuda
+python3 scripts/native-notices.py windows-vulkan target/review/windows-vulkan
 ```
 
 The helper downloads the revision-specific Sherpa license, ORT texts
 and 13 Linux or 12 Windows source archives.
-Except for Windows CPU it also reads the cached sys `.crate` under
-`.toolchain/cargo/registry/cache` and downloads the YaRN license. It checks
-both CUDA archive licenses for the CUDA cross-build. It verifies SHA-256
+It also reads the cached sys `.crate` under
+`.toolchain/cargo/registry/cache` and downloads the YaRN license. It verifies SHA-256
 before reading archive members and writes only notice material after all
 checks pass. Recheck versions, hashes and source comment boundaries after
 dependency changes. The helper does not verify binaries.

@@ -40,6 +40,5 @@ kova_prepare_vulkan() {
         BINDGEN_EXTRA_CLANG_ARGS_x86_64_pc_windows_msvc+=" -isystem \"$dir\""
     done
     export BINDGEN_EXTRA_CLANG_ARGS_x86_64_pc_windows_msvc
-    CROSS_FEATURES=kova-voice/orpheus
 }
 kova_prepare_vulkan

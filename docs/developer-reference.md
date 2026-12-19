@@ -78,7 +78,7 @@ generation limit, plus a chunk for delivery timing. Short replies may
 finish generating before playback starts. A sudden slowdown can still
 cause a pause. Kova then rebuilds the buffer without changing voice or speed.
 
-For compatible Orpheus models on CUDA and Vulkan, Kova skips
+For compatible Orpheus models on Vulkan, Kova skips
 128,000 text scores per step. The sampler still sees every audio and stop
 token. For single-output decoding the GPU sends just the remaining scores
 to the CPU, saving 512,000 bytes per token. Set `KOVA_SNAC_FULL_TRANSFER=1`

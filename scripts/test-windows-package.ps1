@@ -1,5 +1,5 @@
 # Run manually after build-windows.ps1, or pass an unpacked package executable.
-param([string]$Exe = "$PSScriptRoot\..\target\windows\kova-x64\kova.exe")
+param([string]$Exe = "$PSScriptRoot\..\target\windows-vulkan\kova-x64\kova.exe")
 $ErrorActionPreference = 'Stop'
 $Exe = (Resolve-Path -LiteralPath $Exe).Path
 $root = Join-Path ([IO.Path]::GetTempPath()) ("kova-smoke-" + [guid]::NewGuid())

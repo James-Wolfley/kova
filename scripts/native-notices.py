@@ -208,30 +208,12 @@ def llama_notices():
         }
 
 
-def cuda_license():
-    # Only read the two LICENSE members. Never extract SDK files.
-    for component in ("cuda_cudart-windows-x86_64-13.5.37", "libcublas-windows-x86_64-13.10.0.20"):
-        stem = component + "-archive"
-        with ZipFile(Path("target/cross-tools") / (stem + ".zip")) as archive:
-            with archive.open(stem + "/LICENSE") as source:
-                text = checked(
-                    source.read(100_000),
-                    "b305b6a8403837284106bed3b03aca0f7692ee321895a21aa9091757a5eebd64",
-                    component,
-                )
-    return text
-
-
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("build", choices=["linux", "windows-cpu", "windows-vulkan", "windows-cuda"])
+    parser.add_argument("build", choices=["linux", "windows-vulkan"])
     parser.add_argument("output", type=Path, help="new directory for review only")
     args = parser.parse_args()
-    texts = {}
-    if args.build != "windows-cpu":
-        texts.update(llama_notices())
-    if args.build == "windows-cuda":
-        texts["NVIDIA-CUDA-13.5.0-LICENSE.txt"] = cuda_license()
+    texts = llama_notices()
     for name, (url, digest) in TEXTS.items():
         texts[name] = download(url, digest)
     texts.update(speech_notices(args.build))

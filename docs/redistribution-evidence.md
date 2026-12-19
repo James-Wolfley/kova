@@ -35,7 +35,7 @@ even when the builder changes files before compilation.
 Both [runtime downloads](https://github.com/csukuangfj/onnxruntime-libs/releases/tag/v1.28.2)
 matched Sherpa v2.0.3's CMake pins. Hashing the uncompressed members
 gave the same results as hashing their counterparts in the Sherpa archives.
-Both DLLs also matched all three Windows package ZIPs.
+Both DLLs also matched the Windows Vulkan ZIP.
 
 | Download or member | Digest |
 | --- | --- |
@@ -111,8 +111,7 @@ For each table, concatenate its hexadecimal values as little-endian
 The five sequences cover 2,273 flag rows, 25 whitespace entries, 1,433
 lowercase pairs, 1,450 uppercase pairs and 1,828 normalization ranges.
 Each complete sequence occurred once in Linux `target/release/kova`
-and in each Vulkan and CUDA ZIP's `kova.exe`. None occurred in the CPU ZIP's
-executable.
+and in the Windows Vulkan ZIP's `kova.exe`.
 
 Ship [the attribution and license](llama-unicode.txt) for these tables.
 It preserves the [UCD credit](https://www.unicode.org/Public/15.1.0/ucd/ReadMe.txt)

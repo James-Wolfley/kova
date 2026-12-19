@@ -1,7 +1,6 @@
 """Validate a Windows x64 Kova build and atomically publish its local ZIP."""
 
 import argparse
-import os
 from pathlib import Path
 import re
 import subprocess
@@ -40,49 +39,34 @@ def imports(path):
     return set(re.findall(r"^\s*name: (\S+\.dll)$", headers.lower(), re.M))
 
 
-def runtime_files(backend, binary, dll_dir, cuda_dir):
+def runtime_files(binary, dll_dir):
     files = [binary / "kova.exe", *(dll_dir / name for name in RUNTIME)]
     required = imports(files[0])
     if not {"onnxruntime.dll", "sherpa-onnx-c-api.dll"} <= required:
         raise ValueError("Windows voice dependencies missing from executable")
-    if ("vulkan-1.dll" in required) != (backend != "cpu"):
-        raise ValueError(f"Vulkan imports do not match {backend} build")
-    if any(name.startswith(CUDA) for name in required) != (backend == "cuda"):
-        raise ValueError(f"CUDA imports do not match {backend} build")
-    if backend == "cuda":
-        if not cuda_dir:
-            raise ValueError("Set CROSS_CUDA_BIN to the Windows CUDA runtime directory")
-        for prefix in CUDA:
-            matches = [p for p in Path(cuda_dir).iterdir()
-                       if re.fullmatch(prefix + r"\d+\.dll", p.name.lower())]
-            if len(matches) != 1:
-                raise ValueError(f"Expected one {prefix} runtime in {cuda_dir}")
-            files.extend(matches)
+    if "vulkan-1.dll" not in required:
+        raise ValueError("Vulkan imports missing")
     for dll in files[1:]:
         required.update(imports(dll))
-    missing = {name for name in required if name.startswith(CUDA)} - {
-        p.name.lower() for p in files
-    }
-    if missing:
-        raise ValueError(f"Missing imported CUDA libraries: {sorted(missing)}")
+    if any(name.startswith(CUDA) for name in required):
+        raise ValueError("Unexpected CUDA imports")
     return files
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--backend", choices=["cpu", "vulkan", "cuda"], required=True)
     for name in ("bin", "dll-dir", "out"):
         parser.add_argument(f"--{name}", type=Path, required=True)
     args = parser.parse_args()
-    files = runtime_files(args.backend, args.bin, args.dll_dir, os.getenv("CROSS_CUDA_BIN"))
-    notices = ROOT / "target/notices" / f"windows-{args.backend}" / NOTICES
+    files = runtime_files(args.bin, args.dll_dir)
+    notices = ROOT / "target/notices/windows-vulkan" / NOTICES
     for path in (ROOT / "LICENSE", notices):
         if path == notices and not path.exists() and not path.is_symlink():
             continue
         check_text(path)
         files.append(path)
     args.out.mkdir(parents=True, exist_ok=True)
-    dest = args.out / f"kova-windows-x64-{args.backend}.zip"
+    dest = args.out / "kova-windows-x64-vulkan.zip"
     with tempfile.TemporaryDirectory(dir=args.out) as tmp:
         staged = Path(tmp) / dest.name
         with zipfile.ZipFile(staged, "w", zipfile.ZIP_DEFLATED, compresslevel=3) as archive:

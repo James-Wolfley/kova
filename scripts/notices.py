@@ -47,8 +47,7 @@ def credits(build):
     names = ["common"]
     if build == "linux":
         names.append("linux")
-    if build != "windows-cpu":
-        names.append("vulkan")
+    names.append("vulkan")
     names.append("rust-library")
     for name in names:
         path = HERE.parent / "docs/credits" / (name + ".txt")

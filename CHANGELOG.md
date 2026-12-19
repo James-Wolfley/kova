@@ -4,6 +4,13 @@ This changelog tracks changes after [v0.1.0](https://github.com/James-Wolfley/ko
 
 ## Unreleased
 
+## [0.2.1](https://github.com/James-Wolfley/kova/releases/tag/v0.2.1) · Dev · 2026-12-19
+
+### Changed
+
+- Kova now uses one Vulkan build per platform. The Vulkan loader is required at startup. Dictation and Kokoro still run on the CPU.
+- Windows voice recommendations now point to the Vulkan driver that works with the public download.
+
 ## [0.2.0](https://github.com/James-Wolfley/kova/releases/tag/v0.2.0) · Dev · 2026-12-19
 
 ### Added

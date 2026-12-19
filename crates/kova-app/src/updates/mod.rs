@@ -22,23 +22,13 @@ use std::{
 };
 use tempfile::NamedTempFile;
 
-const fn backend() -> &'static str {
-    if kova_voice::HAS_ORPHEUS_CUDA {
-        "cuda"
-    } else if kova_voice::HAS_ORPHEUS {
-        "vulkan"
-    } else {
-        "cpu"
-    }
-}
-
 pub(crate) fn target() -> String {
     let platform = format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH);
     // Keep the existing Linux Vulkan manifest name.
-    if cfg!(target_os = "linux") && backend() == "vulkan" {
+    if cfg!(target_os = "linux") {
         platform
     } else {
-        format!("{platform}-{}", backend())
+        format!("{platform}-vulkan")
     }
 }
 
@@ -335,7 +325,7 @@ fn check(dir: &Path, apply: bool, channel: Channel) -> Result<String> {
     #[cfg(target_os = "linux")]
     install::apply(dir, &path, &File::open("/proc/self/exe")?, &release, input)?;
     #[cfg(windows)]
-    install::apply(dir, &path, &release, input, backend() == "cuda")?;
+    install::apply(dir, &path, &release, input)?;
     Ok(format!(
         "Installed Kova {version}. Select Quit Kova and reopen the app."
     ))

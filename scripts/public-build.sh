@@ -5,7 +5,6 @@ set -euo pipefail
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
 root=$(pwd -P)
 platform=${1:-}
-backend=vulkan
 case "$platform" in
     linux|windows) ;;
     *) echo "Usage: $0 linux|windows [vulkan] [--forbid STRING ...]" >&2; exit 2 ;;
@@ -21,7 +20,7 @@ done
 [[ $(git branch --show-current) == prod && -z $(git status --porcelain --untracked-files=no) ]] ||
     { echo "Release builds require a clean prod checkout" >&2; exit 1; }
 
-out="$root/target/public/$platform-$backend"
+out="$root/target/public/$platform-vulkan"
 mkdir -p "$out"
 work=$(mktemp -d "$out/.build-XXXXXXXX")
 trap 'rm -rf -- "$work"' EXIT
@@ -40,7 +39,7 @@ done
 native="target/native/$platform"
 python3 scripts/native_inputs.py "$platform" "$native" "$src/.toolchain/reviewed"
 if [[ $platform == windows ]]; then
-    notices="target/notices/windows-$backend/THIRD-PARTY-NOTICES.txt"
+    notices="target/notices/windows-vulkan/THIRD-PARTY-NOTICES.txt"
     if [[ -e $notices || -L $notices ]]; then
         [[ -f $notices && ! -L $notices ]] || { echo "Invalid notices file" >&2; exit 1; }
         install -Dm644 "$notices" "$src/$notices"
@@ -51,7 +50,7 @@ if [[ $platform == windows ]]; then
         mkdir -p "$src/target"
         cp -a --reflink=auto "$cross" "$src/target/cross-tools"
     fi
-    artifact="target/packages/kova-windows-x64-$backend.zip"
+    artifact="target/packages/kova-windows-x64-vulkan.zip"
     build=(./scripts/cross-windows.sh)
 else
     artifact=target/release/kova
@@ -71,8 +70,7 @@ box=(bwrap --die-with-parent --unshare-user --unshare-pid --unshare-uts --hostna
     --setenv CFLAGS -ffile-prefix-map=/src=.
     --setenv CXXFLAGS -ffile-prefix-map=/src=.
     --setenv CFLAGS_x86_64_pc_windows_msvc /clang:-ffile-prefix-map=/src=.
-    --setenv CXXFLAGS_x86_64_pc_windows_msvc /clang:-ffile-prefix-map=/src=.
-    --setenv CROSS_BACKEND "$backend")
+    --setenv CXXFLAGS_x86_64_pc_windows_msvc /clang:-ffile-prefix-map=/src=.)
 for path in /bin /sbin /lib /lib64 /etc/{ld.so.cache,resolv.conf,nsswitch.conf,ssl,ca-certificates,pki}; do
     if [[ -e $path ]]; then box+=(--ro-bind "$path" "$path"); fi
 done

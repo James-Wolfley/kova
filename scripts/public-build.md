@@ -19,14 +19,12 @@ Missing inputs stop the build. Local development builds still use the
 upstream archives by default.
 
 ```sh
-./scripts/public-build.sh linux vulkan
-./scripts/public-build.sh windows vulkan
+./scripts/public-build.sh linux
+./scripts/public-build.sh windows
 ```
 
 Public builds use Vulkan and the committed update feed and key. The wrapper
-forwards `XWIN_ACCEPT_LICENSE` when set. For local CPU or CUDA builds use the
-[Windows build instructions](../docs/windows.md) or, for Linux CUDA,
-`./scripts/cargo build --release --locked -p kova-app --features kova-voice/orpheus-cuda`.
+forwards `XWIN_ACCEPT_LICENSE` when set.
 Keep local binaries out of Git and public releases.
 See `docs/windows.md` for SDK licensing. The sandbox retains networking
 for dependency downloads. It builds a Git archive in `/src` with a fresh
@@ -35,7 +33,7 @@ these generic paths.
 
 Use only the path printed on stdout after success. A failed build leaves
 any previous output untouched. The unsigned Linux executable or Windows
-ZIP lands in `target/public/<platform>-<backend>/`. Run the scan again
+ZIP lands in `target/public/<platform>-vulkan/`. Run the scan again
 on final files before publishing, including any repackaged or signed files:
 
 ```sh

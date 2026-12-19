@@ -15,7 +15,7 @@ Windows may warn about the unsigned publisher. Keep security protections enabled
 
 ## Linux x64
 
-This build needs glibc 2.44 or newer. You can check the installed version of glibc or libc6 in your distribution's package manager.
+This build needs glibc 2.44 or newer and the Vulkan loader. Check your distribution's package manager for glibc or libc6 and for vulkan-loader or libvulkan1.
 
 1. Download `kova-linux-x86_64`, `LICENSE` and `THIRD-PARTY-NOTICES.txt` from the same release.
 2. Use a checksum app such as **GtkHash** to open the downloaded program. Choose **Hash** and compare its SHA-256 value with GitHub's. Stop if it differs or is missing.

@@ -1,6 +1,6 @@
 //! Windows portable installs. Never overwrite a mapped image: move it to a
 //! private sibling on the same volume, then give the new image its public name.
-use super::{backend, copy_hash, digest, feed::Release, now, write_atomic};
+use super::{copy_hash, digest, feed::Release, now, write_atomic};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -18,7 +18,6 @@ const REQUIRED: [&str; 5] = [
     "sherpa-onnx-c-api.dll",
     "sherpa-onnx-cxx-api.dll",
 ];
-const CUDA: [&str; 3] = ["cudart64_", "cublas64_", "cublaslt64_"];
 const DOC: &str = "windows.md";
 const INSTALLER: &str = "install-tts-engines.py";
 const LICENSE: &str = "LICENSE";
@@ -91,7 +90,7 @@ mod running {
     pub(crate) fn installed() -> Result<PathBuf> {
         ensure_current()?;
         let root = destination()?;
-        inventory(&root, backend() == "cuda")?;
+        inventory(&root)?;
         Ok(root)
     }
 
@@ -120,14 +119,6 @@ pub(super) fn installation_id(root: &Path) -> Result<String> {
     copy_hash(bytes, std::io::sink(), bytes.len() as u64)
 }
 
-fn cuda_slot(name: &str) -> Option<usize> {
-    CUDA.iter().position(|prefix| {
-        name.strip_prefix(prefix)
-            .and_then(|s| s.strip_suffix(".dll"))
-            .is_some_and(|s| (1..=4).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_digit()))
-    })
-}
-
 fn package_name(name: &str) -> String {
     for text in [LICENSE, NOTICES] {
         if name.eq_ignore_ascii_case(text) {
@@ -137,8 +128,8 @@ fn package_name(name: &str) -> String {
     name.to_ascii_lowercase()
 }
 
-fn valid_name(name: &str, cuda: bool) -> bool {
-    REQUIRED.contains(&name) || DATA.contains(&name) || (cuda && cuda_slot(name).is_some())
+fn valid_name(name: &str) -> bool {
+    REQUIRED.contains(&name) || DATA.contains(&name)
 }
 
 // Keep these limits in sync with scripts/cross/package.py. Older installations
@@ -153,20 +144,12 @@ fn check_notice_size(name: &str, size: u64) -> Result<()> {
     Ok(())
 }
 
-fn validate(files: &Files, cuda: bool) -> Result<()> {
+fn validate(files: &Files) -> Result<()> {
     ensure!(
         REQUIRED.iter().all(|name| files.contains_key(*name))
-            && files.keys().all(|name| valid_name(name, cuda)),
+            && files.keys().all(|name| valid_name(name)),
         "Incomplete or unexpected Windows package"
     );
-    if cuda {
-        for i in 0..CUDA.len() {
-            ensure!(
-                files.keys().filter(|s| cuda_slot(s) == Some(i)).count() == 1,
-                "Expected one DLL per CUDA runtime"
-            );
-        }
-    }
     Ok(())
 }
 
@@ -193,19 +176,19 @@ fn plain(path: &Path, directory: bool) -> Result<()> {
     Ok(())
 }
 
-fn inventory(root: &Path, cuda: bool) -> Result<Files> {
-    let files = scan(root, cuda)?;
-    validate(&files, cuda)?;
+fn inventory(root: &Path) -> Result<Files> {
+    let files = scan(root)?;
+    validate(&files)?;
     Ok(files)
 }
 
-fn scan(root: &Path, cuda: bool) -> Result<Files> {
+fn scan(root: &Path) -> Result<Files> {
     plain(root, true)?;
     let mut files = Files::new();
     for entry in fs::read_dir(root)? {
         let entry = entry?;
         let name = package_name(&entry.file_name().to_string_lossy());
-        if valid_name(&name, cuda) {
+        if valid_name(&name) {
             plain(&entry.path(), false)?;
             check_notice_size(&name, entry.metadata()?.len())?;
             ensure!(
@@ -237,7 +220,7 @@ fn verify_pe(file: &mut File, dll: bool) -> Result<()> {
     Ok(())
 }
 
-fn unpack(input: impl Read, release: &Release, stage: &Path, cuda: bool) -> Result<Files> {
+fn unpack(input: impl Read, release: &Release, stage: &Path) -> Result<Files> {
     let mut zip = tempfile::tempfile_in(stage)?;
     ensure!(
         copy_hash(input, &mut zip, release.size)? == release.sha256,
@@ -246,7 +229,7 @@ fn unpack(input: impl Read, release: &Release, stage: &Path, cuda: bool) -> Resu
     zip.rewind()?;
     let mut archive = zip::ZipArchive::new(zip)?;
     ensure!(
-        archive.len() <= REQUIRED.len() + CUDA.len() + DATA.len(),
+        archive.len() <= REQUIRED.len() + DATA.len(),
         "Too many ZIP entries"
     );
     archive.validate_header_consistency()?;
@@ -256,7 +239,7 @@ fn unpack(input: impl Read, release: &Release, stage: &Path, cuda: bool) -> Resu
         let mut entry = archive.by_index(i)?;
         let name = package_name(std::str::from_utf8(entry.name_raw())?);
         ensure!(
-            valid_name(&name, cuda)
+            valid_name(&name)
                 && entry.is_file()
                 && entry
                     .unix_mode()
@@ -280,7 +263,7 @@ fn unpack(input: impl Read, release: &Release, stage: &Path, cuda: bool) -> Resu
         }
         files.insert(name, hash);
     }
-    validate(&files, cuda)?;
+    validate(&files)?;
     Ok(files)
 }
 
@@ -324,11 +307,14 @@ struct Journal {
     backup: String,
     old: Files,
     new: Files,
-    cuda: bool,
+    // Keep interrupted updates from older Vulkan builds recoverable.
+    #[serde(default, rename = "cuda")]
+    legacy_runtime: bool,
 }
 
 impl Journal {
     fn check(&self) -> Result<()> {
+        ensure!(!self.legacy_runtime, "Unsupported legacy package");
         ensure!(
             (folder_name(&self.source, ".kova-stage-")
                 && folder_name(&self.backup, ".kova-backup-"))
@@ -336,8 +322,8 @@ impl Journal {
                     && folder_name(&self.backup, ".kova-retired-")),
             "Invalid update recovery folders"
         );
-        validate(&self.old, self.cuda)?;
-        validate(&self.new, self.cuda)?;
+        validate(&self.old)?;
+        validate(&self.new)?;
         ensure!(self.old[EXE] != self.new[EXE], "Ambiguous recovery images");
         Ok(())
     }
@@ -414,7 +400,7 @@ pub(super) fn recover(dir: &Path, root: &Path) -> Result<Option<&'static str>> {
     let moves = plan(root, &from, &journal.old, &journal.new, &backup);
     let mut observed = BTreeMap::new();
     for folder in [root, &from, &backup] {
-        for (name, hash) in scan(folder, journal.cuda)? {
+        for (name, hash) in scan(folder)? {
             observed.insert(folder.join(name), hash);
         }
     }
@@ -486,22 +472,16 @@ fn move_file(src: &Path, dst: &Path) -> std::io::Result<()> {
     fs::rename(src, dst)
 }
 
-pub(super) fn apply(
-    dir: &Path,
-    root: &Path,
-    release: &Release,
-    input: impl Read,
-    cuda: bool,
-) -> Result<()> {
+pub(super) fn apply(dir: &Path, root: &Path, release: &Release, input: impl Read) -> Result<()> {
     let stage = tempfile::Builder::new()
         .prefix(".kova-stage-")
         .tempdir_in(root)?;
-    let current = unpack(input, release, stage.path(), cuda)?;
+    let current = unpack(input, release, stage.path())?;
     ensure!(
-        inventory(stage.path(), cuda)? == current,
+        inventory(stage.path())? == current,
         "Staged package changed"
     );
-    let previous = inventory(root, cuda)?;
+    let previous = inventory(root)?;
     ensure!(
         current[EXE] != previous[EXE],
         "Release has identical executable"
@@ -526,6 +506,7 @@ pub(super) fn apply(
     #[cfg(windows)]
     ensure_current()?;
     let journal = Journal {
+        legacy_runtime: false,
         source: stage
             .path()
             .file_name()
@@ -535,7 +516,6 @@ pub(super) fn apply(
         backup: record.folder.clone(),
         old: record.previous.clone(),
         new: record.current.clone(),
-        cuda,
     };
     let backup = backup.keep();
     if let Err(error) = swap(dir, root, &journal) {
@@ -549,7 +529,7 @@ pub(super) fn apply(
     }
     if let Some(old) = older {
         let folder = root.join(old.folder);
-        if inventory(&folder, cuda).is_ok_and(|v| v == old.previous) {
+        if inventory(&folder).is_ok_and(|v| v == old.previous) {
             for name in old.previous.keys() {
                 let _ = fs::remove_file(folder.join(name));
             }
@@ -561,30 +541,20 @@ pub(super) fn apply(
 }
 
 pub(super) fn rollback(dir: &Path, root: &Path) -> Result<()> {
-    restore(dir, root, backend() == "cuda")
-}
-
-fn restore(dir: &Path, root: &Path, cuda: bool) -> Result<()> {
     let record = receipt(dir, root)?;
     let folder = root.join(&record.folder);
-    ensure!(
-        inventory(root, cuda)? == record.current,
-        "Installation changed"
-    );
-    ensure!(
-        inventory(&folder, cuda)? == record.previous,
-        "Backup changed"
-    );
+    ensure!(inventory(root)? == record.current, "Installation changed");
+    ensure!(inventory(&folder)? == record.previous, "Backup changed");
     let retired = tempfile::Builder::new()
         .prefix(".kova-retired-")
         .tempdir_in(root)?
         .keep();
     let journal = Journal {
+        legacy_runtime: false,
         source: record.folder.clone(),
         backup: retired.file_name().unwrap().to_string_lossy().into_owned(),
         old: record.current.clone(),
         new: record.previous.clone(),
-        cuda,
     };
     if let Err(error) = swap(dir, root, &journal) {
         if !dir.join(JOURNAL).try_exists().unwrap_or(true) {
@@ -659,14 +629,11 @@ mod tests {
             names.push(name);
             let (release, zip) = package(&names, 1)?;
             let stage = tempfile::tempdir_in(tmp.path())?;
-            assert!(
-                unpack(&zip[..], &release, stage.path(), false).is_err(),
-                "{name}"
-            );
+            assert!(unpack(&zip[..], &release, stage.path()).is_err(), "{name}");
         }
         assert!(!tmp.path().join(EXE).exists());
         let (release, zip) = package(&REQUIRED, 1)?;
-        assert!(unpack(&zip[..], &release, tmp.path(), true).is_err());
+        unpack(&zip[..], &release, tmp.path())?;
         let mut exe = File::open(tmp.path().join(EXE))?;
         assert!(verify_pe(&mut exe, true).is_err());
         let mut arm = image(EXE, 1);
@@ -685,7 +652,7 @@ mod tests {
             check_notice_size(name, max)?;
             let path = root.path().join(name);
             File::create(&path)?.set_len(max + 1)?;
-            assert!(scan(root.path(), false).is_err());
+            assert!(scan(root.path()).is_err());
             fs::remove_file(path)?;
         }
         Ok(())
@@ -695,74 +662,64 @@ mod tests {
     fn apply_rollback_and_integrity_checks_cover_the_whole_package() -> Result<()> {
         #[cfg(windows)]
         remember_executable();
-        for cuda in [false, true] {
+        for with_notices in [false, true] {
             let app = tempfile::tempdir()?;
             let state = tempfile::tempdir()?;
             let (root, dir) = (app.path(), state.path());
             let mut names = REQUIRED.to_vec();
-            if cuda {
-                names.extend(["cudart64_12.dll", "cublas64_12.dll", "cublaslt64_12.dll"]);
-            }
             for name in &names {
                 fs::write(root.join(name), image(name, 0))?;
             }
-            if cuda {
+            if with_notices {
                 for name in [LICENSE, NOTICES] {
                     fs::write(root.join(name), "old text")?;
                 }
             }
             fs::write(root.join("user.txt"), "user")?;
-            let old = inventory(root, cuda)?;
-            if cuda {
-                names[5] = "cudart64_13.dll";
-            }
+            let old = inventory(root)?;
             names.extend(DATA);
             let (mut release, zip) = package(&names, 1)?;
             let mut bad = zip.clone();
             bad[0] ^= 1;
             for input in [&bad[..], &zip[1..]] {
-                assert!(apply(dir, root, &release, input, cuda).is_err());
-                assert_eq!(inventory(root, cuda)?, old);
+                assert!(apply(dir, root, &release, input).is_err());
+                assert_eq!(inventory(root)?, old);
             }
             release.expires = 1;
-            assert!(apply(dir, root, &release, &zip[..], cuda).is_err());
-            assert_eq!(inventory(root, cuda)?, old);
+            assert!(apply(dir, root, &release, &zip[..]).is_err());
+            assert_eq!(inventory(root)?, old);
             release.expires = u64::MAX;
-            apply(dir, root, &release, &zip[..], cuda)?;
+            apply(dir, root, &release, &zip[..])?;
             let record = receipt(dir, root)?;
-            assert_eq!(inventory(root, cuda)?, record.current);
+            assert_eq!(inventory(root)?, record.current);
             for name in DATA {
                 assert_eq!(fs::read(root.join(name))?, b"optional data\n");
                 fs::write(root.join(name), b"tampered")?;
-                assert!(restore(dir, root, cuda).is_err());
+                assert!(rollback(dir, root).is_err());
                 fs::write(root.join(name), b"optional data\n")?;
             }
-            if cuda {
+            if with_notices {
                 for name in [LICENSE, NOTICES] {
                     let backup = root.join(&record.folder).join(name);
                     fs::write(&backup, "tampered")?;
-                    assert!(restore(dir, root, cuda).is_err());
+                    assert!(rollback(dir, root).is_err());
                     fs::write(backup, "old text")?;
                 }
             }
             let dll = REQUIRED[1];
             let backup = root.join(record.folder).join(dll);
             fs::write(&backup, "bad")?;
-            assert!(restore(dir, root, cuda).is_err());
-            assert_eq!(inventory(root, cuda)?, record.current);
+            assert!(rollback(dir, root).is_err());
+            assert_eq!(inventory(root)?, record.current);
             fs::write(backup, image(dll, 0))?;
             fs::write(root.join(dll), "changed")?;
-            assert!(restore(dir, root, cuda).is_err());
+            assert!(rollback(dir, root).is_err());
             fs::write(root.join(dll), image(dll, 1))?;
-            if cuda == (backend() == "cuda") {
-                rollback(dir, root)?;
-            } else {
-                restore(dir, root, cuda)?;
-            }
-            assert_eq!(inventory(root, cuda)?, old);
+            rollback(dir, root)?;
+            assert_eq!(inventory(root)?, old);
             assert!(!root.join(INSTALLER).exists());
             assert_eq!(fs::read(root.join("user.txt"))?, b"user");
-            assert!(restore(dir, root, cuda).is_err());
+            assert!(rollback(dir, root).is_err());
         }
         Ok(())
     }
@@ -779,20 +736,20 @@ mod tests {
         }
         for version in 1..=2 {
             let (release, zip) = package(&REQUIRED, version)?;
-            apply(dir, root, &release, &zip[..], false)?;
+            apply(dir, root, &release, &zip[..])?;
         }
         let mut record = receipt(dir, root)?;
         let name = format!("previous-{}", record.current[EXE]);
         let original = record.folder.clone();
         record.folder = ".kova-backup-../../other".into();
         write_atomic(dir, &name, &serde_json::to_vec(&record)?)?;
-        assert!(restore(dir, root, false).is_err());
-        assert_eq!(inventory(root, false)?, record.current);
+        assert!(rollback(dir, root).is_err());
+        assert_eq!(inventory(root)?, record.current);
         record.folder = original;
         write_atomic(dir, &name, &serde_json::to_vec(&record)?)?;
-        restore(dir, root, false)?;
+        rollback(dir, root)?;
         assert_eq!(fs::read(root.join(EXE))?, image(EXE, 1));
-        assert!(restore(dir, root, false).is_err());
+        assert!(rollback(dir, root).is_err());
         Ok(())
     }
 
@@ -814,11 +771,11 @@ mod tests {
         }
         fs::write(root.join("user.txt"), "untouched")?;
         Ok(Journal {
+            legacy_runtime: false,
             source: source.into(),
             backup: backup.into(),
-            old: inventory(root, false)?,
-            new: inventory(&stage, false)?,
-            cuda: false,
+            old: inventory(root)?,
+            new: inventory(&stage)?,
         })
     }
 
@@ -851,7 +808,7 @@ mod tests {
                 assert!(super::super::status_in(&dir)?.mode == super::super::Mode::Off);
                 let committed = count == moves.len();
                 assert_eq!(
-                    &inventory(root, false)?,
+                    &inventory(root)?,
                     if committed {
                         &journal.new
                     } else {
@@ -861,7 +818,7 @@ mod tests {
                 if committed != rollback {
                     let saved = if rollback { &from } else { &backup };
                     assert_eq!(
-                        &inventory(saved, false)?,
+                        &inventory(saved)?,
                         if rollback { &journal.new } else { &journal.old }
                     );
                 }
@@ -903,11 +860,11 @@ mod tests {
         move_file(&root.join(EXE), &root.join(&journal.backup).join(EXE))?;
         fs::create_dir(dir.join("status.json"))?;
         assert!(recover(dir, root).is_err());
-        assert_eq!(inventory(root, false)?, journal.old);
+        assert_eq!(inventory(root)?, journal.old);
         assert!(dir.join(JOURNAL).is_file());
         fs::remove_dir(dir.join("status.json"))?;
         assert!(recover(dir, root)?.is_some());
-        assert_eq!(inventory(root, false)?, journal.old);
+        assert_eq!(inventory(root)?, journal.old);
         Ok(())
     }
 
@@ -937,7 +894,7 @@ mod tests {
         let journal = fixture(root, false)?;
         fs::remove_file(root.join(&journal.source).join(EXE))?;
         assert!(swap(dir, root, &journal).is_err());
-        assert_eq!(inventory(root, false)?, journal.old);
+        assert_eq!(inventory(root)?, journal.old);
         assert_eq!(fs::read_dir(root.join(&journal.backup))?.count(), 0);
         assert!(!dir.join(JOURNAL).exists());
         Ok(())

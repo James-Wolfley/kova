@@ -13,6 +13,8 @@ Open the [downloads page](https://github.com/James-Wolfley/kova/releases) and lo
 | Windows 64-bit | `kova-windows-x64-vulkan.zip` | Right-click the ZIP, choose **Extract All**, then open **Kova** in the extracted folder. Keep the files together. |
 | Linux 64-bit | `kova-linux-x86_64` | Follow the [file manager steps](docs/alpha.md#linux-x64). This build requires glibc 2.44 or newer. |
 
+Kova needs the Vulkan loader to open. On Windows, install the latest graphics driver for your card. On Linux, install the Vulkan loader through your software manager. Dictation and Kokoro run on the CPU.
+
 Windows may show an unknown publisher warning. [Check your download](docs/alpha.md#windows-x64) before opening it. Leave your security settings on.
 
 ## Dictate without an account

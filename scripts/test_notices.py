@@ -67,12 +67,12 @@ class NoticesTest(unittest.TestCase):
                 for marker in ("Cantarell-Regular.ttf", "Understanding Limited", "Jakub Steiner",
                                "Copyright 2017 The Chromium Authors", "Copyright 2024 Zeeshan Ali Khan."):
                     self.assertEqual(marker in output, build == "linux")
-                self.assertEqual("Vulkan-Headers" in output, build != "windows-cpu")
-                self.assertEqual("spirv.hpp" in output, build != "windows-cpu")
+                self.assertIn("Vulkan-Headers", output)
+                self.assertIn("spirv.hpp", output)
 
     def test_credit_pins(self):
         with patch.dict(notices.CREDITS, common="bad"), self.assertRaises(ValueError):
-            list(notices.credits("windows-cpu"))
+            list(notices.credits("windows-vulkan"))
         with patch.object(notices, "HERE", self.root / "scripts"):
             (self.root / "rust-toolchain.toml").write_text('[toolchain]\nchannel = "future"')
             with self.assertRaisesRegex(ValueError, "Rust standard library"):
@@ -131,7 +131,7 @@ class NoticesTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 COMBINE["combine"](args)
             with self.assertRaises(ValueError):
-                COMBINE["native"]("windows-cpu", directory)
+                COMBINE["native"]("windows-vulkan", directory)
             (directory / "a.txt").write_bytes(b"changed")
             with self.assertRaises(ValueError):
                 COMBINE["native"]("linux", directory)
@@ -151,11 +151,13 @@ class NoticesTest(unittest.TestCase):
                 bundle.writestr(name, b"dll")
                 pins[name] = hashlib.sha256(b"dll").hexdigest()
         runtime = notices.INDEX["runtime"]
-        self.assertEqual(len(runtime(archive, "windows-cpu", pins)), 4)
+        self.assertEqual(len(runtime(archive, pins)), 4)
+        with zipfile.ZipFile(archive, "a") as bundle:
+            bundle.writestr("unexpected.dll", b"dll")
         with self.assertRaises(ValueError):
-            runtime(archive, "windows-cuda", pins)
+            runtime(archive, pins)
         with self.assertRaises(ValueError):
-            runtime(archive, "windows-cpu", COMBINE["DLLS"])
+            runtime(archive, COMBINE["DLLS"])
 
     def test_no_output_on_missing_or_private_text(self):
         args = argparse.Namespace(build="linux", draft=False, supplements=self.root,

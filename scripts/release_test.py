@@ -145,12 +145,7 @@ class ReleaseTests(unittest.TestCase):
             "--binary", self.binary, "--url", "https://localhost/",
         ])
         self.assertEqual(self.verify(json.loads(output))["version"], "1.2.3")
-        for backend in ("cpu", "cuda"):
-            output = subprocess.check_output([
-                "python3", Path(__file__).with_name("release-manifest.py"), "--key", self.key,
-                "--binary", self.binary, "--url", "https://localhost/", "--backend", backend,
-            ])
-            self.assertEqual(self.verify(json.loads(output))["target"], f"{r.LINUX}-{backend}")
+        self.assertEqual(self.verify(json.loads(output))["target"], r.LINUX)
         with patch("sys.argv", ["release-manifest.py", "--key", str(self.key),
                                 "--binary", str(self.binary), "--url", "https://localhost/"]), \
                 patch("argparse.ArgumentParser.error", side_effect=ValueError), \
