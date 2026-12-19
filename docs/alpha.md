@@ -19,15 +19,15 @@ This build needs glibc 2.44 or newer and the Vulkan loader. Check your distribut
 
 1. Download `kova-linux-x86_64`, `LICENSE` and `THIRD-PARTY-NOTICES.txt` from the same release.
 2. Use a checksum app such as **GtkHash** to open the downloaded program. Choose **Hash** and compare its SHA-256 value with GitHub's. Stop if it differs or is missing.
-3. In your file manager, open **Home** and turn on **Show hidden files**. Open **.local**, then **bin**. Create these folders if needed.
-4. Move the program into **bin** and rename it **kova**. Right-click it, choose **Properties → Permissions** and allow it to run as a program. Double-click **kova** and choose **Run**.
+3. Right-click `kova-linux-x86_64`, choose **Properties → Permissions** and allow it to run as a program. Double-click it and choose **Run**.
+4. Choose an installed or portable setup. On **Listening and voice**, check the recommended models and test your microphone. Review the download sizes and licenses before selecting **Install**.
 
 ## Try a conversation
 
 1. Follow setup. If Kova finds OpenCode, check the address before connecting. Otherwise choose **Managed by Kova** for a private installation.
 2. Connect your provider, choose a model and type "What can you help me with?" in **Chat**. Check that a reply appears.
 3. Allow microphone access, select your input and output devices and download the speech models you want. Review the model terms first.
-4. In **Voice → Voice preview**, select **Test voice** to hear Kokoro or **Test speed** to check it silently. Try Orpheus next if you have a supported graphics card. A preview works even in Chat Only. Choose spoken replies to hear answers during conversations.
+4. In **Assistant → Voice preview**, select **Test voice** to hear your selected voice or **Test speed** to check it silently. A preview works even in Chat Only. Choose spoken replies to hear answers during conversations.
 5. Use the wake phrase shown in setup, ask a question, then try a follow-up. Mute Kova and reopen the panel to check that it stays muted.
 
 ## Get the next alpha
@@ -40,7 +40,7 @@ Switching to **Release** waits for a newer stable version. To undo an update, us
 
 - **No AI models listed?** Check your sign-in and choose **Refresh models**. To reconnect, open **System → Preferences → Run setup**.
 - **Kova can't hear you?** Check **Mute** and the microphone in **System → Audio devices**. On Windows, open **Settings → Privacy & security → Microphone** and check access for desktop apps.
-- **No sound?** Check your speaker in **System → Audio devices**, then select **Test voice** in **Voice**. If the preview plays but replies are silent, check whether you selected **Chat Only**.
+- **No sound?** Check your speaker in **System → Audio devices**, then select **Test voice** in **Assistant**. If the preview plays but replies are silent, check whether you selected **Chat Only**.
 - **Test speed unavailable?** Choose Kokoro or Orpheus, select **Install models** and wait for the download to finish. Remote voices don't have a speed test.
 
 ## Report a problem

@@ -419,6 +419,28 @@ pub fn tokenize_kws_phrases(phrases_csv: &str, tokens_path: &Path) -> Result<Str
     tokenize_kws_phrases_from_tokens(phrases_csv, &tokens)
 }
 
+/// Compensate for low PipeWire echo-cancelled input on the wake copy only.
+#[cfg(all(unix, feature = "pipewire"))]
+#[derive(Default)]
+pub(crate) struct WakeGain {
+    peak: f32,
+}
+
+#[cfg(all(unix, feature = "pipewire"))]
+impl WakeGain {
+    pub(crate) fn apply(&mut self, chunk: &mut [f32]) {
+        // Follow loud peaks immediately, then decay over successive 80 ms
+        // chunks so the gain stays fairly steady between syllables.
+        self.peak = chunk.iter().map(|x| x.abs()).fold(self.peak * 0.9, f32::max);
+        if self.peak > 0.0 && self.peak < 0.18 {
+            let gain = (0.18 / self.peak).min(12.0);
+            for sample in chunk {
+                *sample *= gain;
+            }
+        }
+    }
+}
+
 /// Zero-shot streaming keyword spotter powered by `sherpa-onnx` Zipformer KWS.
 /// Supports arbitrary user-defined wake phrases like `"Hey Kova"` or `"Kova"` without training.
 pub struct SherpaKwsDetector {
@@ -443,6 +465,16 @@ impl SherpaKwsDetector {
         keywords_score: f32,
         keywords_threshold: f32,
     ) -> Result<Self, VoiceError> {
+        Self::load_paths(model_dir, phrases_csv, keywords_score, keywords_threshold, 4)
+    }
+
+    pub(crate) fn load_paths(
+        model_dir: &Path,
+        phrases_csv: &str,
+        keywords_score: f32,
+        keywords_threshold: f32,
+        paths: i32,
+    ) -> Result<Self, VoiceError> {
         let encoder = find_kws_model_file(model_dir, "encoder")
             .ok_or_else(|| VoiceError::MissingModel(model_dir.join("encoder*.onnx").display().to_string()))?;
         let decoder = find_kws_model_file(model_dir, "decoder")
@@ -463,7 +495,7 @@ impl SherpaKwsDetector {
         cfg.model_config.tokens = Some(tokens.to_string_lossy().into_owned());
         cfg.model_config.num_threads = 2;
         cfg.model_config.provider = Some("cpu".to_string());
-        cfg.max_active_paths = 4;
+        cfg.max_active_paths = paths;
         cfg.num_trailing_blanks = 1;
         cfg.keywords_score = keywords_score.clamp(0.1, 5.0);
         cfg.keywords_threshold = keywords_threshold.clamp(0.05, 0.95);
@@ -604,6 +636,10 @@ pub struct VoiceprintProfile {
 }
 
 impl VoiceprintProfile {
+    pub(crate) fn matches_wake(&self, threshold: f32, extract: impl FnOnce() -> Option<Vec<f32>>) -> bool {
+        !self.samples.is_empty() && extract().is_some_and(|embedding| self.score(&embedding) >= threshold)
+    }
+
     pub fn load(path: &Path) -> Option<Self> {
         let raw = std::fs::read_to_string(path).ok()?;
         let parsed: Self = serde_json::from_str(&raw).ok()?;
@@ -665,6 +701,60 @@ pub fn cosine_similarity(a: &[f32], b: &[f32]) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(all(unix, feature = "pipewire"))]
+    #[test]
+    fn wake_gain_limits_boost_and_recovers_after_loud_speech() {
+        let mut gain = WakeGain::default();
+        let mut quiet = [0.01, -0.005];
+        gain.apply(&mut quiet);
+        assert_eq!(quiet, [0.12, -0.06]);
+        let mut loud = [0.01, -0.95];
+        gain.apply(&mut loud);
+        assert_eq!(loud, [0.01, -0.95]);
+        let mut tail = [0.02];
+        gain.apply(&mut tail);
+        assert_eq!(tail, [0.02]);
+        for _ in 0..40 {
+            gain.apply(&mut [0.0]);
+        }
+        gain.apply(&mut tail);
+        assert!((tail[0] - 0.18).abs() < 1e-6);
+    }
+
+    #[cfg(all(unix, feature = "pipewire"))]
+    #[test]
+    #[ignore = "requires KOVA_TEST_KWS_DIR, KOVA_TEST_WAKE_WAV and KOVA_TEST_NEGATIVE_WAV"]
+    fn echo_cancelled_wake_from_quiet_wav() {
+        let dir = std::env::var_os("KOVA_TEST_KWS_DIR").unwrap();
+        for (key, expected) in [("KOVA_TEST_WAKE_WAV", true), ("KOVA_TEST_NEGATIVE_WAV", false)] {
+            let path = std::env::var_os(key).unwrap();
+            let (rate, samples) = crate::read_wav_mono_f32(Path::new(&path)).unwrap();
+            let samples = crate::resample_linear(&samples, rate, 16_000);
+            let peak = samples.iter().map(|s| s.abs()).fold(0.0, f32::max);
+            assert!(peak > 0.0);
+            let mut audio = vec![0.0; 16_000];
+            // Approximate the -37 dBFS peak measured on an echo-cancelled mic.
+            audio.extend(samples.iter().map(|s| s / peak * 10f32.powf(-37.0 / 20.0)));
+            audio.extend([0.0; 16_000]);
+            let mut detector = SherpaKwsDetector::load(
+                Path::new(&dir),
+                "Hey Kova, Hey Cova, start dictation, start typing, take a note, begin dictation",
+                1.5,
+                0.25,
+            ).unwrap();
+            let mut gain = WakeGain::default();
+            let hit = audio.chunks_mut(WakeWordDetector::CHUNK_SAMPLES).find_map(|chunk| {
+                gain.apply(chunk);
+                detector.process_samples(chunk)
+            });
+            if expected {
+                assert!(matches!(hit.as_deref(), Some("Hey Kova" | "Hey Cova")), "{hit:?}");
+            } else {
+                assert!(hit.is_none(), "{hit:?}");
+            }
+        }
+    }
 
     fn probe_wav(wav: &Path, lead: usize, chunk: usize) -> Result<Vec<String>, String> {
         let dir = std::env::var_os("KOVA_TEST_KWS_DIR").ok_or("Missing KWS directory")?;
@@ -780,5 +870,9 @@ mod tests {
         let mut vp = VoiceprintProfile::default();
         vp.add_sample(a);
         assert!((vp.score(&b) - 1.0).abs() < 1e-5);
+        assert!(vp.matches_wake(0.25, || Some(b.clone())));
+        assert!(!vp.matches_wake(0.25, || Some(b.iter().map(|x| -x).collect())));
+        assert!(!vp.matches_wake(0.25, || None));
+        assert!(!VoiceprintProfile::default().matches_wake(0.25, || panic!("no samples")));
     }
 }

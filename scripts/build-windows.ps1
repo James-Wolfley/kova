@@ -43,7 +43,7 @@ try {
     $bin = Join-Path $env:CARGO_TARGET_DIR 'x86_64-pc-windows-msvc\release'
     $stage = Join-Path $env:CARGO_TARGET_DIR 'kova-x64'
     New-Item -ItemType Directory -Force $stage | Out-Null
-    $inputs = @("$bin\kova.exe", "$env:SHERPA_ONNX_LIB_DIR\*.dll", 'docs\windows.md', 'scripts\install-tts-engines.py', 'LICENSE')
+    $inputs = @("$bin\kova.exe", "$env:SHERPA_ONNX_LIB_DIR\*.dll", 'docs\windows.md', 'LICENSE')
     $notices = "target\notices\windows-vulkan\THIRD-PARTY-NOTICES.txt"
     if (Test-Path -LiteralPath $notices) {
         $item = Get-Item -LiteralPath $notices

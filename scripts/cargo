@@ -22,4 +22,8 @@ cmake_hash=$(sha256sum < "$native/snac.cmake")
 projection_hash=$(sha256sum < "$native/snac-projection.inc")
 export GGML_KOVA_SNAC_HASH="${cmake_hash%% *}${projection_hash%% *}"
 
+if [[ ${1:-} == local-dev ]]; then
+    shift
+    set -- build --release -p kova-app --features local-dev "$@"
+fi
 exec "$CARGO_HOME/bin/cargo" "$@"

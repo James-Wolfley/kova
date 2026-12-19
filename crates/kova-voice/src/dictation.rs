@@ -6,6 +6,92 @@ pub(super) struct Capture {
     pub text: String,
     pub samples: usize,
     pub send: bool,
+    #[cfg(feature = "onnx")]
+    pub previous: Option<(Vec<f32>, String)>,
+}
+
+#[cfg(feature = "onnx")]
+pub(super) fn confirm_edit(
+    previous: &(Vec<f32>, String),
+    samples: &[f32],
+    text: &str,
+    cfg: &KovaConfig,
+    stt: &crate::stt::Recognizer,
+) -> bool {
+    // A keyword alone also fires on "scratch the surface". Require the whole
+    // previous segment unchanged and exactly one new command after it.
+    const EDIT: &str = "scratch that";
+    if samples.len() > 3 * 16000 || text.split_whitespace().count() > 2
+        || text.trim().is_empty() || configured_command(text, &cfg.dictation).1.is_some()
+        || phrase_suffix(text, &cfg.dictation.send_phrase).is_some()
+        || configured_command(EDIT, &cfg.dictation).1 != Some(Command::DeleteLastSentence)
+    {
+        return false;
+    }
+    let mut joined = previous.0.clone();
+    joined.extend_from_slice(samples);
+    let Ok(context) = stt.decode(&joined, true) else { return false };
+    if !exact_extension(&previous.1, &context) {
+        return false;
+    }
+    crate::wake_vad_stt::SherpaKwsDetector::load_paths(
+        &cfg.voice.kws_model_dir, EDIT, 1.5, 0.25, 12,
+    ).ok().and_then(|mut det| det.process_samples(samples))
+        .is_some_and(|hit| hit.eq_ignore_ascii_case(EDIT))
+}
+
+#[cfg(any(test, feature = "onnx"))]
+fn exact_extension(before: &str, combined: &str) -> bool {
+    let words = |s: &str| s.split_whitespace().map(|w| {
+        w.trim_matches(|c: char| !c.is_alphanumeric()).to_lowercase()
+    }).filter(|w| !w.is_empty()).collect::<Vec<_>>();
+    let mut expected = words(before);
+    if expected.is_empty() { return false; }
+    expected.extend(["scratch".to_owned(), "that".to_owned()]);
+    words(combined) == expected
+}
+
+#[test]
+fn contextual_edit_requires_unchanged_prefix_and_isolated_command() {
+    assert!(exact_extension("At noon.", "At noon, scratch that!"));
+    for text in ["At night. Scratch that.", "At noon. Scratch the surface.",
+        "At noon. Scratch that idea.", "At noon. Don't scratch that.", "Scratch that."] {
+        assert!(!exact_extension("At noon.", text));
+    }
+}
+
+#[cfg(all(test, unix, feature = "transcribe"))]
+#[test]
+#[ignore = "requires installed models and KOVA_EDIT_FIXTURES containing context.wav, positive*.wav, negative*.wav at 16 kHz"]
+fn contextual_edit_audio() {
+    let root = std::path::PathBuf::from(std::env::var_os("KOVA_EDIT_FIXTURES").unwrap());
+    let cfg = KovaConfig::default();
+    let stt = crate::stt::Recognizer::load(&cfg).unwrap();
+    let read = |path: &std::path::Path| {
+        let (rate, audio) = crate::tts::read_wav_mono_f32(path).unwrap();
+        assert_eq!(rate, 16000);
+        audio
+    };
+    let audio = read(&root.join("context.wav"));
+    let previous = (audio.clone(), stt.transcribe(&audio).unwrap());
+    let mut recovered = 0;
+    let mut negatives = 0;
+    for file in std::fs::read_dir(root).unwrap() {
+        let path = file.unwrap().path();
+        let name = path.file_name().unwrap().to_string_lossy();
+        if !name.starts_with("positive") && !name.starts_with("negative") { continue; }
+        let samples = read(&path);
+        let text = stt.transcribe(&samples).unwrap();
+        let hit = confirm_edit(&previous, &samples, &text, &cfg, &stt);
+        eprintln!("{name}: {text:?} recovered={hit}");
+        if name.starts_with("negative") {
+            negatives += 1;
+            assert!(!hit);
+        } else if hit {
+            recovered += 1;
+        }
+    }
+    assert!(recovered > 0 && negatives > 0);
 }
 
 impl Capture {
@@ -19,33 +105,53 @@ impl Capture {
         }
         text
     }
-    pub fn append(&mut self, text: &str, cfg: &KovaConfig) -> Option<Command> {
+    fn classify<'a>(&self, text: &'a str, cfg: &KovaConfig) -> (&'a str, Option<Command>, bool) {
         let d = &cfg.dictation;
         let (mut body, mut command) = configured_command(text, d);
-        if command.is_none()
+        if !d.start_by_voice && command == Some(Command::Stop) {
+            // An overlapping send phrase must never turn a disabled stop into Enter.
+            body = text;
+            command = None;
+        } else if command.is_none()
             && d.spoken_send
             && !self.raw
             && d.destination == kova_core::dictation::Destination::Paste
             && let Some(prefix) = phrase_suffix(text, &d.send_phrase)
         {
-            (body, command) = (prefix, Some(Command::Stop));
-            self.send = true;
+            return (prefix, Some(Command::Stop), true);
         }
+        (body, command, false)
+    }
+
+    pub fn needs_confirmation(&self, text: &str, cfg: &KovaConfig) -> bool {
+        matches!(self.classify(text, cfg).1, Some(Command::Stop | Command::Cancel))
+    }
+
+    pub fn append(&mut self, text: &str, cfg: &KovaConfig) -> Option<Command> {
+        let (body, command, send) = self.classify(text, cfg);
+        self.send = send;
         if command == Some(Command::Cancel) {
+            tracing::info!("Dictation cancel matched");
             self.text.clear();
             return command;
         }
         if command == Some(Command::DeleteLastSentence) && !self.raw {
+            tracing::info!("Dictation delete matched");
             delete_last_sentence(&mut self.text);
             return None;
         }
+        if command == Some(Command::Stop) {
+            tracing::info!(send, "Dictation stop matched");
+        }
+        let literal = self.raw && command == Some(Command::DeleteLastSentence);
+        self.append_text(if literal { text } else { body }, cfg);
+        command
+    }
+
+    pub fn append_text(&mut self, body: &str, cfg: &KovaConfig) {
+        let d = &cfg.dictation;
         let body = if self.raw {
-            if command == Some(Command::DeleteLastSentence) {
-                text
-            } else {
-                body
-            }
-            .to_owned()
+            body.to_owned()
         } else {
             format_text(
                 &apply_vocabulary(body, &cfg.vocabulary),
@@ -63,13 +169,43 @@ impl Capture {
             self.text.push(' ');
         }
         self.text.push_str(&body);
-        command
     }
+}
+
+#[test]
+fn edit_pause_does_not_commit_an_ending() {
+    let mut cfg = KovaConfig::default();
+    cfg.dictation.destination = kova_core::dictation::Destination::Paste;
+    cfg.dictation.start_by_voice = true;
+    cfg.dictation.spoken_send = true;
+    let mut d = Capture::default();
+    for ending in ["Paste and send.", "Stop dictation!", "Cancel dictation."] {
+        assert!(d.needs_confirmation(ending, &cfg));
+        assert!(!d.send);
+        assert_eq!(d.append(&format!("{ending} Oh wait."), &cfg), None);
+        assert!(!d.send && d.text.contains(ending));
+    }
+    assert!(!d.needs_confirmation("Scratch that.", &cfg));
+    d.append("Scratch that.", &cfg);
+    assert!(d.text.ends_with("Cancel dictation."));
+}
+
+#[test]
+fn stop_phrases_are_text_until_enabled() {
+    let mut cfg = KovaConfig::default();
+    cfg.dictation.destination = kova_core::dictation::Destination::Paste;
+    cfg.dictation.spoken_send = true;
+    cfg.dictation.send_phrase = "stop typing".into();
+    let mut d = Capture::default();
+    assert_eq!(d.append("Please stop typing", &cfg), None);
+    assert_eq!(d.text, "Please stop typing");
+    assert!(!d.send);
 }
 
 #[test]
 fn custom_edit_commands_win_over_send() {
     let mut cfg = KovaConfig::default();
+    cfg.dictation.start_by_voice = true;
     cfg.dictation.cancel_phrases = "abort, throw it away".into();
     cfg.dictation.delete_phrases = "undo that, remove last".into();
     cfg.dictation.destination = kova_core::dictation::Destination::Paste;
@@ -134,6 +270,7 @@ fn send_phrases_only_trigger_at_the_end_of_normal_paste_dictation() {
 #[test]
 fn spoken_send_is_explicit_and_only_for_paste() {
     let mut cfg = KovaConfig::default();
+    cfg.dictation.start_by_voice = true;
     cfg.dictation.spoken_send = true;
     let mut d = Capture::default();
     assert_eq!(d.append("Please paste and send", &cfg), None);
@@ -157,7 +294,8 @@ fn spoken_send_is_explicit_and_only_for_paste() {
 #[cfg(test)]
 #[test]
 fn commands_stay_local_across_pauses() {
-    let cfg = KovaConfig::default();
+    let mut cfg = KovaConfig::default();
+    cfg.dictation.start_by_voice = true;
     let mut cap = Capture::default();
     assert_eq!(cap.append("Stop talking.", &cfg), None);
     assert_eq!(

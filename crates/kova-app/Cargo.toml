@@ -10,17 +10,19 @@ path = "src/main.rs"
 
 [features]
 default = ["native-voice", "ui"]
+local-dev = ["kova-voice/local-dev"]
 # Keep Labs out of default builds until automatic updates ship.
 labs = ["ui"]
 native-voice = ["kova-voice/native"]
 windows-voice = ["kova-voice/orpheus"]
-ui = ["dep:rune", "dep:rune-kit", "dep:rune-theme-opencode", "dep:ksni"]
+ui = ["dep:rune", "dep:rune-kit", "dep:rune-theme-opencode", "dep:ksni", "dep:pulldown-cmark"]
 
 [target.'cfg(any(target_os = "linux", windows))'.dependencies]
 ring = "0.17"
 semver = "1"
 
 [dependencies]
+pulldown-cmark = { version = "0.13", default-features = false, optional = true }
 tempfile = "3"
 rusqlite = { version = "0.37", features = ["bundled"] }
 csv = "1"

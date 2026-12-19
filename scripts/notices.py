@@ -25,6 +25,8 @@ STANDARD = {
     "BSL-1.0": "c9bff75738922193e67fa726fa225535870d2aa1059f91452c411736284ad566",
 }
 RUNE_REV = "21b8b993dd96148fcda3d74081eb30c9cf01a5e6"
+TRANSCRIBE_REV = INDEX["TRANSCRIBE_REV"]
+TRANSCRIBE_FILES = dict(INDEX["TRANSCRIBE_FILES"])
 CREDIT_VERSIONS = {
     "accesskit": "0.25.2",
     "accesskit_consumer": "0.39.3",
@@ -110,6 +112,40 @@ def rune_files(root, rev):
     return files
 
 
+def git_file(root, rev, path):
+    def git(*args):
+        return subprocess.run(["git", "-C", root, *args], capture_output=True,
+                              check=True).stdout
+
+    entries = [entry for entry in git("ls-tree", "-z", rev, "--", path).split(b"\0") if entry]
+    if len(entries) != 1:
+        raise ValueError("missing or duplicate repository file")
+    info, name = entries[0].split(b"\t", 1)
+    mode, kind, oid = info.decode().split()
+    if name != path.encode() or kind != "blob" or mode not in {"100644", "100755"}:
+        raise ValueError("unexpected repository file")
+    return git("cat-file", "blob", oid)
+
+
+def transcribe_files(root, rev):
+    if rev != TRANSCRIBE_REV:
+        raise ValueError("review transcribe.cpp revision")
+    files = {}
+    for path, expected in TRANSCRIBE_FILES.items():
+        data = git_file(root, rev, path)
+        if hashlib.sha256(data).hexdigest() != expected:
+            raise ValueError("Unexpected transcribe.cpp notice")
+        files[PurePosixPath(path)] = data
+    return files
+
+
+def repository_root(directory):
+    for path in (directory, *directory.parents):
+        if (path / ".git").exists():
+            return path
+    raise ValueError("missing repository root")
+
+
 def collect(packages, lock):
     checksums = {(p["name"], p["version"]): p["checksum"] for p in lock["package"]
                  if p.get("source") == INDEX["REGISTRY"]}
@@ -122,12 +158,21 @@ def collect(packages, lock):
                 raise ValueError("review embedded credits after dependency change")
             url = f"https://crates.io/api/v1/crates/{name}/{version}/download"
             files = crate_files(p, checksums[name, version])
+        elif p["source"] == INDEX["TRANSCRIBE_SOURCE"]:
+            rev = p["source"].split("#")[1]
+            if rev != TRANSCRIBE_REV:
+                raise ValueError("review transcribe.cpp revision")
+            directory = Path(p["manifest_path"]).parent
+            root = repository_root(directory)
+            subdir = PurePosixPath(directory.relative_to(root))
+            url = f"{INDEX['TRANSCRIBE']}/tree/{rev}" + (f"/{subdir}" if subdir.parts else "")
+            files = transcribe_files(root, rev)
         else:
             rev = p["source"].split("#")[1]
             if rev != RUNE_REV:
                 raise ValueError("review Rune asset and adapter credits")
             directory = Path(p["manifest_path"]).parent
-            root = next(a for a in directory.parents if (a / ".git").exists())
+            root = repository_root(directory)
             subdir = PurePosixPath(directory.relative_to(root))
             url = f"{INDEX['RUNE']}/tree/{rev}/{subdir}"
             if rev not in rune:

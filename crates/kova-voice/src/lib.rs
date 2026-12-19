@@ -9,6 +9,8 @@ pub mod http_tts;
 pub mod playback;
 pub mod preprocess;
 pub mod tts;
+#[cfg(feature = "local-dev")]
+mod wake_replay;
 
 // Read the voice crate's actual features, including features enabled by downstream builds.
 pub const HAS_KOKORO: bool = cfg!(feature = "onnx");
@@ -35,6 +37,8 @@ pub mod kokoro;
 
 #[cfg(feature = "onnx")]
 pub mod wake_vad_stt;
+#[cfg(feature = "onnx")]
+pub mod stt;
 
 #[cfg(feature = "orpheus")]
 pub mod orpheus;
@@ -45,12 +49,10 @@ pub use engine::{
     SpeakerEnrollmentReport, VoiceEvent, VoiceHandle, inspect_models, voiceprint_sample_count,
 };
 pub use error::VoiceError;
-pub use http_tts::{find_native_engine, inspect_native_engines};
 pub use playback::{AudioSink, PlaybackBuffer};
-pub use preprocess::{prepare_for_fish_s2, prepare_for_speech};
+pub use preprocess::prepare_for_speech;
 pub use tts::{
-    SpeakRequest, StreamingAudioDecoder, StreamingOutputNormalizer, TtsEngine,
-    ensure_normalized_wav, normalize_voice_reference, parse_wav_bytes, read_wav_mono_f32,
-    resample_linear, write_wav_mono_f32,
+    SpeakRequest, StreamingAudioDecoder, StreamingOutputNormalizer, TtsEngine, parse_wav_bytes,
+    read_wav_mono_f32, resample_linear, write_wav_mono_f32,
 };
 mod dictation;

@@ -10,14 +10,7 @@ use std::time::{Duration, Instant};
 
 use bzip2::read::BzDecoder;
 use futures_util::StreamExt;
-use kova_core::{
-    ClonedVoiceProfile, DownloadState, ModelArchive, ModelDownloadProgress, ModelSpec,
-    find_model_spec,
-};
-use kova_voice::{
-    PLAYBACK_SAMPLE_RATE, normalize_voice_reference, read_wav_mono_f32, resample_linear,
-    write_wav_mono_f32,
-};
+use kova_core::{DownloadState, ModelArchive, ModelDownloadProgress, ModelSpec, find_model_spec};
 use tar::Archive;
 use tracing::{info, warn};
 
@@ -73,14 +66,8 @@ impl ModelManager {
         F: Fn() + Send + Sync + 'static,
         D: Fn(bool) + Send + Sync + 'static,
     {
-        let spec = find_model_spec(model_id)
-            .ok_or_else(|| format!("Unknown model ID '{model_id}'"))?;
-        if spec.manual_only() {
-            return Err(format!(
-                "Fish requires manual setup. Review the license in Voice and copy {} into the models directory.",
-                spec.rel_path
-            ));
-        }
+        let spec =
+            find_model_spec(model_id).ok_or_else(|| format!("Unknown model ID '{model_id}'"))?;
         if self.is_downloading(model_id) {
             return Ok(());
         }
@@ -172,6 +159,7 @@ async fn download_spec(
     let client = reqwest::Client::builder()
         .user_agent("Kova/0.1")
         .connect_timeout(Duration::from_secs(20))
+        .read_timeout(Duration::from_secs(45))
         .build()
         .map_err(|e| format!("HTTP client error: {e}"))?;
 
@@ -186,7 +174,7 @@ async fn download_spec(
                 fs::create_dir_all(parent).map_err(|e| e.to_string())?;
             }
             let part = part_path(&target);
-            let bytes = download_file_resumable(
+            download_file_resumable(
                 &client,
                 src.url,
                 src.github_asset_header,
@@ -200,14 +188,17 @@ async fn download_spec(
                 },
             )
             .await?;
-            if let Some(expected) = spec.pinned_size()
-                && bytes != expected
-            {
-                return Err(format!("{}: received {bytes} bytes, expected {expected}", spec.id));
+            #[cfg(target_os = "linux")]
+            if let Some(expected) = expected_model_sha256(spec.id) {
+                let path = part.clone();
+                tokio::task::spawn_blocking(move || verify_model(&path, expected))
+                    .await.map_err(|e| e.to_string())??;
+                if cancel.load(Ordering::Acquire) {
+                    return Err("Download canceled".into());
+                }
             }
-            fs::rename(&part, &target).map_err(|e| {
-                format!("failed to finalize {}: {e}", target.display())
-            })?;
+            fs::rename(&part, &target)
+                .map_err(|e| format!("failed to finalize {}: {e}", target.display()))?;
         }
         ModelArchive::MultiFile => {
             let mut base_offset = 0u64;
@@ -288,6 +279,37 @@ async fn download_spec(
         }
     }
 
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn expected_model_sha256(id: &str) -> Option<&'static str> {
+    match id {
+        "parakeet_unified_en" => Some("4b50b6dd862bf6e346929aaf4f5eaacec003bfa3f56462d6c874b41ef2f38795"),
+        "nemotron_3_5_asr" => Some("b94545b313b3223fda7b2857a52681da813935c2127643d1e9ff0c23d988089c"),
+        "parakeet_v2" => Some("f0d0e99cebb6d3b83f1f7069b82b5d3c2e39a54545b0da039cb4bafd9c4e5caa"),
+        "parakeet_v3" => Some("5859f77944efcd8eafa23a6350731960b2b55b2203df51f319665c807d802cc7"),
+        _ => None,
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn verify_model(path: &Path, expected: &str) -> Result<(), String> {
+    use ring::digest::{Context, SHA256};
+    use std::io::Read;
+    let mut file = fs::File::open(path).map_err(|e| e.to_string())?;
+    let mut hash = Context::new(&SHA256);
+    let mut buf = vec![0; 256 * 1024];
+    loop {
+        let n = file.read(&mut buf).map_err(|e| e.to_string())?;
+        if n == 0 { break; }
+        hash.update(&buf[..n]);
+    }
+    let actual: String = hash.finish().as_ref().iter().map(|b| format!("{b:02x}")).collect();
+    if actual != expected {
+        let _ = fs::remove_file(path);
+        return Err("The speech model failed verification. Download it again.".into());
+    }
     Ok(())
 }
 
@@ -431,21 +453,6 @@ fn extract_tar_bz2_strip1(archive_path: &Path, dest_dir: &Path) -> Result<(), St
     Ok(())
 }
 
-#[test]
-fn fish_weights_and_tokenizer_never_enter_the_download_queue() {
-    let manager = ModelManager::default();
-    let mut checked = 0;
-    for spec in kova_core::MODEL_CATALOG.iter().filter(|s| s.rel_path.starts_with("fish-s2/")) {
-        let error = manager
-            .start_download(spec.id, PathBuf::new(), || panic!(), |_| panic!())
-            .unwrap_err();
-        assert!(error.contains(spec.rel_path));
-        checked += 1;
-    }
-    assert_eq!(checked, 5);
-    assert!(manager.snapshot().is_empty());
-}
-
 /// Deletes an installed model (and any partial download) from `models_dir`.
 pub fn delete_model_files(models_dir: &Path, model_id: &str) -> Result<(), String> {
     let spec = find_model_spec(model_id)
@@ -482,105 +489,20 @@ pub fn delete_model_files(models_dir: &Path, model_id: &str) -> Result<(), Strin
     Ok(())
 }
 
-// ---------------------------------------------------------------------------
-// Cloned Voice Profile Store (`~/.local/share/kova/voices/`)
-// ---------------------------------------------------------------------------
-
-pub fn list_cloned_voices(voices_dir: &Path) -> Vec<ClonedVoiceProfile> {
-    let mut list = Vec::new();
-    if let Ok(entries) = fs::read_dir(voices_dir) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.extension().and_then(|e| e.to_str()) != Some("json") {
-                continue;
-            }
-            if let Some(profile) = ClonedVoiceProfile::load(&path) {
-                list.push(profile);
-            }
-        }
-    }
-    list.sort_by(|a, b| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()));
-    list
-}
-
-pub fn save_cloned_voice_meta(voices_dir: &Path, profile: &ClonedVoiceProfile) -> Result<(), String> {
-    fs::create_dir_all(voices_dir)
-        .map_err(|e| format!("failed to create {}: {e}", voices_dir.display()))?;
-    let meta = voices_dir.join(format!("{}.json", profile.id));
-    let body = serde_json::to_string_pretty(profile).map_err(|e| e.to_string())?;
-    fs::write(&meta, body).map_err(|e| format!("failed to save {}: {e}", meta.display()))
-}
-
-pub fn import_cloned_voice_wav(
-    voices_dir: &Path,
-    id: &str,
-    name: &str,
-    src_wav: &Path,
-    transcript: String,
-) -> Result<ClonedVoiceProfile, String> {
-    let (sr, mono) = read_wav_mono_f32(src_wav)?;
-    if mono.is_empty() {
-        return Err("Reference WAV contains no audio samples".into());
-    }
-    let normalized = normalize_voice_reference(&mono, sr);
-    let pcm_24k = resample_linear(&normalized, sr, PLAYBACK_SAMPLE_RATE);
-    let duration_secs = pcm_24k.len() as f32 / PLAYBACK_SAMPLE_RATE as f32;
-    let dest_wav = voices_dir.join(format!("{id}.wav"));
-    write_wav_mono_f32(&dest_wav, PLAYBACK_SAMPLE_RATE, &pcm_24k)?;
-    let profile = ClonedVoiceProfile {
-        id: id.to_string(),
-        name: name.to_string(),
-        wav_path: dest_wav,
-        transcript,
-        duration_secs,
-    };
-    save_cloned_voice_meta(voices_dir, &profile)?;
-    Ok(profile)
-}
-
-pub fn delete_cloned_voice(voices_dir: &Path, voice_id: &str) -> Result<(), String> {
-    let meta = voices_dir.join(format!("{voice_id}.json"));
-    let wav = voices_dir.join(format!("{voice_id}.wav"));
-    if meta.exists() {
-        fs::remove_file(&meta).map_err(|e| e.to_string())?;
-    }
-    if wav.exists() {
-        fs::remove_file(&wav).map_err(|e| e.to_string())?;
-    }
-    Ok(())
-}
-
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
-    use super::*;
+    use super::expected_model_sha256;
 
     #[test]
-    fn cloned_voice_import_list_and_delete_roundtrip() {
-        let dir = std::env::temp_dir().join(format!("kova-voices-test-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        let src_wav = dir.join("source.wav");
-        let pcm: Vec<f32> = (0..16_000 * 3).map(|i| ((i as f32) * 0.02).sin() * 0.3).collect();
-        write_wav_mono_f32(&src_wav, 16_000, &pcm).unwrap();
-
-        let prof = import_cloned_voice_wav(
-            &dir,
-            "my-voice",
-            "My Voice",
-            &src_wav,
-            "Hello there, this is a reference sample.".into(),
-        )
-        .unwrap();
-        assert!((prof.duration_secs - 3.0).abs() < 0.05);
-        assert!(prof.wav_path.is_file());
-
-        let listed = list_cloned_voices(&dir);
-        assert_eq!(listed.len(), 1);
-        assert_eq!(listed[0].id, "my-voice");
-        assert_eq!(listed[0].transcript, "Hello there, this is a reference sample.");
-
-        delete_cloned_voice(&dir, "my-voice").unwrap();
-        assert!(list_cloned_voices(&dir).is_empty());
-        let _ = fs::remove_dir_all(&dir);
+    fn verifies_pinned_speech_model_hashes() {
+        use kova_core::config::SttModel;
+        for model in SttModel::ALL {
+            if model != SttModel::Sherpa {
+                let hash = expected_model_sha256(model.id()).unwrap();
+                assert_eq!(hash.len(), 64);
+                assert!(hash.bytes().all(|b| b.is_ascii_hexdigit()));
+            }
+        }
+        assert_eq!(expected_model_sha256("silero_vad"), None);
     }
 }

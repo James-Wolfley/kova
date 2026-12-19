@@ -88,6 +88,80 @@ class NoticesTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             list(notices.collect([dict(self.package, source=None)], {"package": []}))
 
+    def test_transcribe_pins_and_notices(self):
+        rev = notices.INDEX["TRANSCRIBE_REV"]
+        source = notices.INDEX["TRANSCRIBE_SOURCE"]
+        texts = {
+            "LICENSE": b"MIT License\n\nCopyright (c) 2026 The transcribe.cpp authors\n" + b"a" * 600,
+            "ggml/LICENSE": b"MIT License\n\nCopyright (c) 2023-2026 The ggml authors\n" + b"b" * 600,
+            "src/third_party/miniz/LICENSE": b"Copyright 2013-2014 RAD Game Tools and Valve Software\n" + b"c" * 600,
+            "src/third_party/silero_vad/LICENSE": b"MIT License\n\nCopyright (c) 2020-present Silero Team\n" + b"d" * 600,
+        }
+        package = dict(name="transcribe-cpp", version=notices.INDEX["TRANSCRIBE_VERSION"],
+                       license="MIT",
+                       manifest_path=str(self.root / "repo/bindings/rust/transcribe-cpp/Cargo.toml"),
+                       source=source)
+        Path(package["manifest_path"]).parent.mkdir(parents=True)
+        (self.root / "repo/.git").mkdir()
+        for name in sorted(notices.INDEX["TRANSCRIBE_PACKAGES"]):
+            row = notices.INDEX["attribution"](dict(package, name=name))
+            self.assertIn(f"[{name} {package['version']}]", row)
+            self.assertIn(f"/blob/{rev}/LICENSE", row)
+            self.assertIn(f"/blob/{rev}/ggml/LICENSE", row)
+            self.assertIn(f"/blob/{rev}/src/third_party/miniz/LICENSE", row)
+            self.assertIn(f"/blob/{rev}/src/third_party/silero_vad/LICENSE", row)
+        for bad in (
+            dict(package, source=source.replace(rev, "0" * 40)),
+            dict(package, source=source.replace("?rev=" + rev, "?rev=main")),
+            dict(package, name="transcribe-other"),
+            dict(package, version="0.6.1"),
+        ):
+            with self.assertRaises(ValueError):
+                notices.INDEX["attribution"](bad)
+
+        files = {PurePosixPath(path): data for path, data in texts.items()}
+        with patch.object(notices, "transcribe_files", return_value=files) as load:
+            rows = list(notices.collect([package], {"package": []}))
+            load.assert_called_once_with(self.root / "repo", rev)
+        output, missing = notices.render("linux", rows)
+        self.assertFalse(missing)
+        for data in texts.values():
+            self.assertEqual(output.count(data), 1)
+        self.assertIn(f"Source: https://github.com/James-Wolfley/transcribe.cpp/tree/{rev}/bindings/rust/transcribe-cpp".encode(), output)
+        for path in texts:
+            self.assertIn(path.encode(), output)
+
+        root_package = dict(package, name="transcribe-cpp-sys",
+                            manifest_path=str(self.root / "repo/Cargo.toml"))
+        with patch.object(notices, "transcribe_files", return_value=files) as load:
+            root_rows = list(notices.collect([root_package], {"package": []}))
+            load.assert_called_once_with(self.root / "repo", rev)
+        root_output, root_missing = notices.render("linux", root_rows)
+        self.assertFalse(root_missing)
+        self.assertIn(f"Source: https://github.com/James-Wolfley/transcribe.cpp/tree/{rev}\n".encode(), root_output)
+
+        with patch.object(notices, "git_file", side_effect=lambda _root, _rev, path: texts[path]), \
+                patch.object(notices, "TRANSCRIBE_FILES",
+                             {path: hashlib.sha256(data).hexdigest() for path, data in texts.items()}):
+            self.assertEqual({str(path): data for path, data in notices.transcribe_files(self.root, rev).items()},
+                             texts)
+            with self.assertRaisesRegex(ValueError, "Unexpected transcribe.cpp notice"):
+                with patch.object(notices, "TRANSCRIBE_FILES",
+                                  {"LICENSE": "0" * 64}):
+                    notices.transcribe_files(self.root, rev)
+        with self.assertRaisesRegex(ValueError, "transcribe.cpp revision"):
+            notices.transcribe_files(self.root, "0" * 40)
+
+    def test_transcribe_license_document(self):
+        document = (notices.HERE.parent / "docs/transcribe-license.txt").read_text()
+        for marker in (
+            "Copyright (c) 2026 The transcribe.cpp authors",
+            "Copyright (c) 2023-2026 The ggml authors",
+            "Copyright 2013-2014 RAD Game Tools and Valve Software",
+            "Copyright (c) 2020-present Silero Team",
+        ):
+            self.assertIn(marker, document)
+
     def test_vendor_file_does_not_cover_parent(self):
         files = {PurePosixPath("vendor/LICENSE"): b"x" * 1000}
         records = [("demo", "1", "MIT", "url", files)]
@@ -121,7 +195,6 @@ class NoticesTest(unittest.TestCase):
             self.assertIn((notices.HERE.parent / "docs/llama-unicode.txt").read_bytes(), data)
             self.assertIn(b"x" * 500, data)
             self.assertIn(b"first\n\n===== z.txt =====\nlast\r\n\n", data)
-            self.assertIn(b"Built with Fish Audio", data)
             self.assertIn(b"Built with Llama", data)
             self.assertTrue(data.endswith(b"MPL source fixture"))
             args.forbid = ["Cantarell-Regular.ttf"]

@@ -277,7 +277,7 @@ fn show_directory(folder: &Path) -> bool {
 }
 
 #[cfg(not(windows))]
-fn show_directory(folder: &Path) -> bool {
+pub(super) fn show_directory(folder: &Path) -> bool {
     std::process::Command::new("xdg-open")
         .arg(folder)
         .status()
@@ -506,7 +506,7 @@ mod tests {
         for dark in [true, false] {
             for running in [true, false] {
                 let mut state = UiState::default();
-                state.panel.wizard = Some(1);
+                state.page = NavPage::Brain;
                 state.connected_to_daemon = true;
                 let (tx, rx) = std_mpsc::channel();
                 state.cmd_tx = Some(tx);
@@ -545,11 +545,11 @@ mod tests {
     }
 
     #[test]
-    fn first_run_offers_pairing_and_requires_install_confirmation() {
+    fn brain_page_offers_pairing_and_requires_install_confirmation() {
         for dark in [true, false] {
             for download in [true, false] {
                 let mut state = UiState::default();
-                state.panel.wizard = Some(1);
+                state.page = NavPage::Brain;
                 state.connected_to_daemon = true;
                 let (tx, rx) = std_mpsc::channel();
                 state.cmd_tx = Some(tx);
@@ -562,8 +562,7 @@ mod tests {
                 let mut rt =
                     rune::Runtime::new(state, view, (890., 530.), rune::Env::new(dark, 1.));
                 rt.frame(0.);
-                click(&mut rt, "brain-pair");
-                assert!(rt.find("setting-Pair OpenCode server").is_some());
+                assert!(rt.find("brain-pair").is_some());
                 let key = if download {
                     "brain-download"
                 } else {

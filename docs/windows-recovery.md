@@ -50,6 +50,4 @@ Kova from starting. Never run a staged executable or edit a recovery record
 to bypass a failed check.
 
 `update rollback` is a separate operation for returning to the previous
-release after a successful install. The optional `install-tts-engines.py`
-file is checked and restored with the package. Kova never runs it during
-update or recovery.
+release after a successful install.

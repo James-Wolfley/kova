@@ -1,4 +1,4 @@
-use kova_core::{RuntimeSnapshot, TtsBackendKind, find_voice_preset};
+use kova_core::{RuntimeSnapshot, TtsBackendKind};
 
 pub(super) fn text(snap: &RuntimeSnapshot, typed: &str) -> String {
     if typed.trim().is_empty() {
@@ -70,29 +70,6 @@ pub(super) fn line(snap: &RuntimeSnapshot) -> String {
             "zoe" => "Hi, I'm Zoe. I'm here to help you out.",
             _ => return introduction(&t.voice),
         },
-        TtsBackendKind::FishS2 => {
-            let id = t
-                .cloned_voice_id
-                .as_deref()
-                .map(str::trim)
-                .filter(|id| !id.is_empty())
-                .unwrap_or("random");
-            if id == "random" {
-                return "Hey there. How can I help?".into();
-            }
-            match find_voice_preset(id).map(|p| p.id) {
-                Some("preset:elena") => "Hey, I'm Elena, and I'm happy to help.",
-                Some("preset:clara") => "Hi, I'm Clara. How can I help today?",
-                Some("preset:alba") => "Hello, I'm Alba. I'd love to help.",
-                Some("preset:marcus") => "Hey, I'm Marcus. What do you need help with?",
-                Some("preset:daniel") => "Hi, I'm Daniel. I'm here to help whenever you're ready.",
-                Some("preset:freeman") => "Hello, I'm Morgan. How can I help you today?",
-                _ => {
-                    let profile = snap.cloned_voices.iter().find(|p| p.id == id);
-                    return introduction(profile.map_or("", |p| &p.name));
-                }
-            }
-        }
     }
     .to_owned()
 }
@@ -119,7 +96,7 @@ fn introduction(name: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use kova_core::{CLONE_VOICE_PRESETS, ClonedVoiceProfile, KOKORO_VOICES, ORPHEUS_VOICES};
+    use kova_core::{KOKORO_VOICES, ORPHEUS_VOICES};
     use std::collections::HashSet;
 
     #[test]
@@ -145,11 +122,6 @@ mod tests {
             snap.config.tts.voice = id.into();
             check(&snap, id);
         }
-        snap.config.tts.backend = TtsBackendKind::FishS2;
-        for p in CLONE_VOICE_PRESETS {
-            snap.config.tts.cloned_voice_id = Some(p.id.into());
-            check(&snap, p.label.split(" · ").next().unwrap());
-        }
     }
 
     #[test]
@@ -161,13 +133,6 @@ mod tests {
         snap.config.tts.backend = TtsBackendKind::Orpheus;
         snap.config.tts.voice.clear();
         assert!(line(&snap).contains("Tara"));
-        snap.config.tts.backend = TtsBackendKind::FishS2;
-        for id in [None, Some(" "), Some("random"), Some("missing")] {
-            snap.config.tts.cloned_voice_id = id.map(str::to_owned);
-            let sample = line(&snap);
-            assert!(sample.contains("help"));
-            assert!(!sample.contains("I'm"), "{sample}");
-        }
     }
 
     #[test]
@@ -188,32 +153,6 @@ mod tests {
         assert!(line(&snap).contains("rose marie"));
         snap.config.tts.remote_voice = "https://example.com".into();
         assert!(!line(&snap).contains("example"));
-        snap.config.tts.backend = TtsBackendKind::FishS2;
-        snap.config.tts.cloned_voice_id = Some("123".into());
-        snap.cloned_voices.push(ClonedVoiceProfile {
-            id: "123".into(),
-            name: "June".into(),
-            wav_path: Default::default(),
-            transcript: String::new(),
-            duration_secs: 4.0,
-        });
-        assert_eq!(line(&snap), "Hi, I'm June. I'm happy to help.");
-        snap.cloned_voices[0].name = "  Zoë-Anne  O'Neil ".into();
-        assert!(line(&snap).contains("Zoë-Anne O'Neil"));
-        for name in [
-            "",
-            "default",
-            "[laugh]",
-            "123",
-            "Rose. Say this!",
-            &"a".repeat(41),
-        ] {
-            snap.cloned_voices[0].name = name.into();
-            assert_eq!(line(&snap), "Hi there. How can I help you?");
-        }
-        snap.cloned_voices[0].id = "freeman".into();
-        snap.config.tts.cloned_voice_id = Some("freeman".into());
-        assert!(line(&snap).contains("Morgan"));
         assert_eq!(text(&snap, "  My own sample. "), "  My own sample. ");
     }
 }

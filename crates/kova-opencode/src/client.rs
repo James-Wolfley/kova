@@ -406,6 +406,17 @@ impl OpenCodeClient {
         self.prompt_with_files(session_id, text, &[]).await
     }
 
+    pub async fn worker_prompt(&self, session_id: &str, text: &str, delivery: &str) -> Result<String, OpenCodeError> {
+        self.post_prompt(session_id, serde_json::json!({"text": text, "delivery": delivery})).await
+    }
+
+    pub async fn completion_prompt(&self, session_id: &str, text: &str, inbox: &str) -> Result<String, OpenCodeError> {
+        // V2 returns the original item on retries, including while still queued.
+        self.post_prompt(session_id, serde_json::json!({
+            "id": format!("msg_kova_{inbox}"), "text": text, "delivery": "queue"
+        })).await
+    }
+
     /// Sends an async prompt with optional file/image attachments (`data:` URIs or `file:` URIs)
     /// to an OpenCode V2 session (`POST /api/session/{id}/prompt`).
     pub async fn prompt_with_files(
@@ -414,12 +425,16 @@ impl OpenCodeClient {
         text: &str,
         files: &[PromptFileAttachment],
     ) -> Result<String, OpenCodeError> {
-        let url = format!("{}/api/session/{session_id}/prompt", self.base_url);
         let body = if files.is_empty() {
             serde_json::json!({ "text": text })
         } else {
             serde_json::json!({ "text": text, "files": files })
         };
+        self.post_prompt(session_id, body).await
+    }
+
+    async fn post_prompt(&self, session_id: &str, body: serde_json::Value) -> Result<String, OpenCodeError> {
+        let url = format!("{}/api/session/{session_id}/prompt", self.base_url);
         let resp = self.auth(self.http.post(&url).json(&body)).send().await?;
         let wrapped: DataEnvelope<WireInbox> = Self::check_json(resp).await?;
         Ok(wrapped.data.id)

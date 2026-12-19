@@ -202,34 +202,6 @@ pub struct ModelDownloadProgress {
     pub error: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ClonedVoiceProfile {
-    pub id: String,
-    pub name: String,
-    pub wav_path: PathBuf,
-    pub transcript: String,
-    pub duration_secs: f32,
-}
-
-impl ClonedVoiceProfile {
-    /// A copied voice library can contain absolute paths from another machine.
-    /// Prefer the paired WAV beside its metadata, including preset: IDs.
-    pub fn load(meta: &std::path::Path) -> Option<Self> {
-        let mut profile: Self = serde_json::from_slice(&std::fs::read(meta).ok()?).ok()?;
-        let sibling = meta.with_extension("wav");
-        if sibling.is_file() {
-            profile.wav_path = sibling;
-        }
-        profile.wav_path.is_file().then_some(profile)
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
-pub struct NativeEngineStatus {
-    pub s2_installed: bool,
-    pub s2_path: Option<PathBuf>,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct InventoryProject {
     pub id: String,
@@ -392,13 +364,7 @@ pub struct RuntimeSnapshot {
     #[serde(default)]
     pub model_downloads: Vec<ModelDownloadProgress>,
     #[serde(default)]
-    pub cloned_voices: Vec<ClonedVoiceProfile>,
-    #[serde(default)]
-    pub voice_sample_recording: bool,
-    #[serde(default)]
     pub remote_tts_has_api_key: bool,
-    #[serde(default)]
-    pub native_engines: NativeEngineStatus,
     pub inventories: Vec<ConnectionInventory>,
     pub audio_inputs: Vec<String>,
     pub audio_outputs: Vec<String>,
@@ -426,6 +392,28 @@ pub struct RuntimeSnapshot {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub brain_context_tokens: Option<u64>,
     pub brain_project_ready: bool,
+}
+
+#[test]
+fn monkey_persona_reaches_chat_and_spoken_turns() {
+    use crate::{TtsBackendKind, VoicePersona};
+    let mut s = RuntimeSnapshot::default();
+    s.config.tts.persona = VoicePersona::MonkeySpeak;
+    s.config.output_mode = OutputMode::ChatOnly;
+    assert!(s.context_header().contains("[Persona: Monkey Speak"));
+    assert!(!s.context_header().contains("[Expressive:"));
+    s.config.output_mode = OutputMode::Both;
+    s.config.tts.backend = TtsBackendKind::Orpheus;
+    s.config.tts.expressive = true;
+    assert!(s.context_header().contains("[Persona: Monkey Speak"));
+    assert!(s.context_header().contains("[Expressive: on]"));
+    s.config.tts.backend = TtsBackendKind::Kokoro;
+    assert!(s.context_header().contains("[Expressive: off]"));
+    s.config.tts.persona = VoicePersona::Playful;
+    for mode in [OutputMode::Both, OutputMode::ChatOnly] {
+        s.config.output_mode = mode;
+        assert!(s.context_header().contains("[Persona: playful"));
+    }
 }
 
 impl RuntimeSnapshot {
@@ -456,7 +444,12 @@ impl RuntimeSnapshot {
             .as_ref()
             .map(ModelRef::display)
             .unwrap_or_else(|| "default".to_string());
-        let expressive = if self.config.tts.expressive { "on" } else { "off" };
+        let expressive =
+            if self.config.tts.expressive && self.config.tts.active_skill_name() == "tts-orpheus" {
+                "on"
+            } else {
+                "off"
+            };
         let tts_engine = self.config.tts.backend.as_str();
         let tts_skill = self.config.tts.active_skill_name();
         let persona = self
@@ -483,9 +476,10 @@ impl RuntimeSnapshot {
         let mut header = format!(
             "[OutputMode: {output_mode}] [Target: {conn} | {project} | {agent} | {model}] [SessionPolicy: {policy}] [DefaultSession: {session}] [ScreenCapture: {screen_ok}] [Clipboard: {clip_ok}]"
         );
+        header.push_str(&format!(" [Persona: {persona}]"));
         if self.config.output_mode != OutputMode::ChatOnly {
             header.push_str(&format!(
-                " [TtsEngine: {tts_engine} | skill: {tts_skill}] [Expressive: {expressive}] [Persona: {persona}]"
+                " [TtsEngine: {tts_engine} | skill: {tts_skill}] [Expressive: {expressive}]"
             ));
         }
         header
@@ -496,6 +490,8 @@ impl RuntimeSnapshot {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum ControlRequest {
+    ArmSetupCompletion,
+    FinishSetup,
     ManagedBrain { action: String, source: Option<String> },
     Provider {
         request_id: u64,
@@ -558,6 +554,8 @@ pub enum ControlRequest {
     },
     SetOutputMode { mode: OutputMode },
     ToggleOverlay,
+    DismissOverlay,
+    CancelCapture,
     SetOverlayPinned {
         pinned: bool,
     },
@@ -568,8 +566,15 @@ pub enum ControlRequest {
     },
     RefreshMonitors,
     ClearChat,
-    SetListeningMode { mode: ListeningMode },
-    SetGatekeeperApiKey { api_key: String },
+    RestoreChat {
+        entries: Vec<ChatEntry>,
+    },
+    SetListeningMode {
+        mode: ListeningMode,
+    },
+    SetGatekeeperApiKey {
+        api_key: String,
+    },
     FetchGatekeeperModels,
     TestGatekeeper,
     EnrollSpeaker,
@@ -577,19 +582,21 @@ pub enum ControlRequest {
     ClearSpeaker,
     ClearAmbientLog,
     FlushDataset,
-    DownloadModel { model_id: String },
-    CancelModelDownload { model_id: String },
-    DeleteModel { model_id: String },
-    DownloadTtsTierModels { backend: TtsBackendKind },
-    SetRemoteTtsApiKey { api_key: String },
-    ImportClonedVoice {
-        name: String,
-        wav_path: PathBuf,
-        transcript: Option<String>,
+    DownloadModel {
+        model_id: String,
     },
-    RecordClonedVoice { name: String },
-    CancelClonedVoiceRecord,
-    DeleteClonedVoice { voice_id: String },
+    CancelModelDownload {
+        model_id: String,
+    },
+    DeleteModel {
+        model_id: String,
+    },
+    DownloadTtsTierModels {
+        backend: TtsBackendKind,
+    },
+    SetRemoteTtsApiKey {
+        api_key: String,
+    },
     Quit,
 }
 

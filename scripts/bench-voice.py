@@ -19,8 +19,6 @@ OPTIONS = {
     "kokoro": {"voice": "af_heart"},
     "orpheus": {"voice": "tara"},
 }
-REFERENCE_MODELS = {"fish_s2_q4_k_m", "fish_s2_q5_k_m",
-                    "fish_s2_q6_k", "fish_s2_q8_0"}
 
 
 def validate(path, duration):
@@ -34,14 +32,9 @@ def validate(path, duration):
             raise ValueError(f"Empty, truncated or silent audio in {path}")
 
 
-def run(binary, model, repeats, root, references):
-    def options(j):
-        if model in REFERENCE_MODELS:
-            return {"voice": references[j % len(references)]}
-        return OPTIONS[model]
-
+def run(binary, model, repeats, root):
     jobs = [
-        dict(text=text, output=str(root / f"{model}-{i}-{j}.wav"), **options(j))
+        dict(text=text, output=str(root / f"{model}-{i}-{j}.wav"), **OPTIONS[model])
         for i in range(repeats)
         for j, text in enumerate(PROMPTS)
     ]
@@ -66,8 +59,7 @@ def run(binary, model, repeats, root, references):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("models", nargs="+", choices=sorted(REFERENCE_MODELS | OPTIONS.keys()))
-    parser.add_argument("--reference", action="append", help="Saved voice ID, repeat to alternate")
+    parser.add_argument("models", nargs="+", choices=sorted(OPTIONS.keys()))
     parser.add_argument("--binary", default="kova")
     parser.add_argument("--repeats", type=int, default=2)
     args = parser.parse_args()
@@ -75,4 +67,4 @@ if __name__ == "__main__":
         parser.error("repeats must be positive")
     with tempfile.TemporaryDirectory() as tmp:
         for model in args.models:
-            run(args.binary, model, args.repeats, pathlib.Path(tmp), args.reference or ["preset:elena"])
+            run(args.binary, model, args.repeats, pathlib.Path(tmp))

@@ -33,6 +33,9 @@ pub(super) struct Panel {
 }
 
 impl Panel {
+    pub(super) fn busy(&self) -> bool {
+        self.pending || self.attempt.is_some()
+    }
     pub(super) fn sync(&mut self, config: &kova_core::KovaConfig) {
         let target = Target::selected(config);
         if self.target != target {
@@ -236,13 +239,17 @@ pub(super) fn card(state: &UiState, k: &Kit, overlays: &mut Vec<El>) -> El {
         .unwrap_or_else(|| target.connection_id.clone());
     let mut rows = vec![setting_row(
         "Provider sign-in",
-        &format!(
+        &if state.panel.wizard.is_some() {
+            "OpenCode stores sign-ins on the selected server. Existing accounts stay connected.".into()
+        } else {format!(
             "OpenCode stores credentials on {} for all its projects. Brain project: {}",
             server, target.directory
-        ),
+        )},
         button(
             k,
-            if p.catalog.is_some() {
+            if p.pending {
+                "Connecting…"
+            } else if p.catalog.is_some() {
                 "Refresh providers"
             } else {
                 "Browse providers"
@@ -256,6 +263,20 @@ pub(super) fn card(state: &UiState, k: &Kit, overlays: &mut Vec<El>) -> El {
         .key("provider-refresh"),
         k,
     )];
+    let mut help = row().w_full().center_y().gap(8.);
+    if p.pending {
+        help = help
+            .child(rune_kit::Spinner::new().size(18.).build(k))
+            .child(hint("Contacting OpenCode…", k));
+    }
+    rows.push(help.child(el().grow(1.)).child(button(
+        k,
+        "Provider setup guide ↗",
+        false,
+        |_| {
+            open_external_url("https://opencode.ai/docs/providers/");
+        },
+    )));
     if p.model_error {
         rows.push(hint(
             "Could not refresh Brain models. Refresh providers to retry.",
@@ -264,8 +285,6 @@ pub(super) fn card(state: &UiState, k: &Kit, overlays: &mut Vec<El>) -> El {
     }
     if !p.message.is_empty() {
         rows.push(hint(&p.message, k));
-    } else if p.pending {
-        rows.push(hint("Contacting OpenCode…", k));
     }
     let Some(catalog) = &p.catalog else {
         return section_card("Providers and accounts", rows, k);

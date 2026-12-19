@@ -40,6 +40,10 @@ mod linux {
 }
 #[cfg(unix)]
 use linux::*;
+
+pub const DOWNLOAD_BYTES: u64 = ARCHIVE_BYTES;
+#[cfg(target_os = "linux")]
+pub const DOWNLOAD_URL: &str = URL;
 #[cfg(any(windows, test))]
 mod win {
     use super::*;
@@ -201,7 +205,7 @@ pub fn upgrade_available(root: &Path) -> bool {
     })
 }
 
-async fn download(root: &Path) -> Result<File> {
+async fn download(root: &Path, progress: impl Fn(u64)) -> Result<File> {
     let client = reqwest::Client::builder()
         .https_only(true)
         .timeout(Duration::from_secs(600))
@@ -222,6 +226,7 @@ async fn download(root: &Path) -> Result<File> {
         size += chunk.len() as u64;
         ensure!(size <= ARCHIVE_BYTES, "oversized OpenCode download");
         file.write_all(&chunk).await?;
+        progress(size);
     }
     file.flush().await?;
     Ok(file.into_std().await)
@@ -362,7 +367,11 @@ fn activate(
 /// Download the official archive or import its raw executable offline.
 /// The offline path also accepts the original, unmodified tar.gz or ZIP.
 pub async fn install(root: &Path, source: Option<&Path>) -> Result<PathBuf> {
-    let staged = stage_release(root, source).await?;
+    install_with_progress(root, source, |_| {}).await
+}
+
+pub async fn install_with_progress(root: &Path, source: Option<&Path>, progress: impl Fn(u64)) -> Result<PathBuf> {
+    let staged = stage_with_progress(root, source, progress).await?;
     let root = root.to_owned();
     tokio::task::spawn_blocking(move || activate(&root, staged.0, &RELEASE, SUPPORTED)).await?
 }
@@ -370,6 +379,10 @@ pub async fn install(root: &Path, source: Option<&Path>) -> Result<PathBuf> {
 pub struct Staged(tempfile::NamedTempFile);
 
 pub async fn stage_release(root: &Path, source: Option<&Path>) -> Result<Staged> {
+    stage_with_progress(root, source, |_| {}).await
+}
+
+async fn stage_with_progress(root: &Path, source: Option<&Path>, progress: impl Fn(u64)) -> Result<Staged> {
     platform()?;
     private_dir(root, true)?;
     let mut input = match source {
@@ -377,7 +390,7 @@ pub async fn stage_release(root: &Path, source: Option<&Path>) -> Result<Staged>
             ensure!(path.is_file(), "expected a regular OpenCode file");
             File::open(path)?
         }
-        None => download(root).await.context("download managed OpenCode")?,
+        None => download(root, progress).await.context("download managed OpenCode")?,
     };
     let archive = source.is_none() || input.metadata()?.len() == ARCHIVE_BYTES;
     let root = root.to_owned();

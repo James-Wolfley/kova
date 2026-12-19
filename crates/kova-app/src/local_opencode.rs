@@ -13,6 +13,8 @@ pub(crate) struct Local {
     pub configured: bool,
     pub running: Option<String>,
     pub incompatible: bool,
+    #[serde(default)]
+    pub version: Option<String>,
 }
 
 // A wildcard listener is reachable locally. Never follow a registration to another host.
@@ -56,7 +58,7 @@ fn executable(path: &Path, private: &Path) -> bool {
     path.canonicalize().is_ok_and(|p| !p.starts_with(private))
 }
 
-fn inspect(data: &Path) -> Local {
+pub(crate) fn inspect(data: &Path) -> Local {
     let Some(home) = dirs::home_dir() else {
         return Local::default();
     };
@@ -89,6 +91,8 @@ fn inspect(data: &Path) -> Local {
     }
     #[cfg(unix)]
     bins.extend([PathBuf::from("/usr/local/bin"), PathBuf::from("/usr/bin")]);
+    #[cfg(target_os = "linux")]
+    bins.insert(0, home.join(".opencode/bin"));
     let cli = bins
         .into_iter()
         .flat_map(|dir| {
@@ -106,14 +110,54 @@ fn inspect(data: &Path) -> Local {
             .join("opencode/opencode.db")
             .is_file();
     let registration = xdg("XDG_STATE_HOME", ".local/state").join("opencode/service.json");
-    inspect_registration(
+    let local = inspect_registration(
         &registration,
         Local {
             cli,
             configured,
             ..Default::default()
         },
-    )
+    );
+    #[cfg(target_os = "linux")]
+    if local.running.is_some() && !local.incompatible {
+        // Desktop PATH may lead to an unrelated distro build. Only accept the
+        // running binary inside Rune's own versioned CLI directory.
+        let root = xdg("XDG_DATA_HOME", ".local/share").join("rune-opencode.stable/cli");
+        if let Some(path) = desktop_cli(&registration, &root, &local)
+            && executable(&path, &private)
+        {
+            return Local {
+                cli: Some(path),
+                ..local
+            };
+        }
+    }
+    local
+}
+
+#[cfg(target_os = "linux")]
+fn desktop_cli(registration: &Path, root: &Path, local: &Local) -> Option<PathBuf> {
+    #[derive(serde::Deserialize)]
+    struct Record {
+        pid: u32,
+        url: String,
+        version: String,
+    }
+    let record: Record = serde_json::from_slice(&std::fs::read(registration).ok()?).ok()?;
+    if !same_server(&record.url, local.running.as_deref()?)
+        || local.version.as_ref() != Some(&record.version)
+    {
+        return None;
+    }
+    let path = std::fs::read_link(format!("/proc/{}/exe", record.pid)).ok()?;
+    let folder = path.parent()?;
+    (path.file_name()? == "opencode-cli"
+        && folder.parent()? == root
+        && folder
+            .file_name()?
+            .to_str()?
+            .starts_with(&format!("{}-", record.version)))
+    .then_some(path)
 }
 
 fn inspect_registration(registration: &Path, mut local: Local) -> Local {
@@ -137,8 +181,9 @@ fn inspect_registration(registration: &Path, mut local: Local) -> Local {
                 std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(300)).is_ok()
             })
         });
+    local.version = record.and_then(|r| r.version);
     local.incompatible = local.running.is_some()
-        && record.and_then(|r| r.version).is_some_and(|v| {
+        && local.version.as_ref().is_some_and(|v| {
             kova_opencode::compatibility::check_version(v.trim_start_matches('v')).is_err()
         });
     local
@@ -188,8 +233,32 @@ pub(crate) async fn start(cli: &Path) -> Result<String> {
     endpoint(&status).context("No local OpenCode service found. Use a pairing link instead.")
 }
 
+#[cfg(target_os = "linux")]
+pub(crate) async fn verify_running(cli: &Path, base: &str) -> Result<()> {
+    let version = run(cli, &["--version"])
+        .await
+        .context("Can't read the OpenCode version. Choose managed OpenCode or a pairing link.")?;
+    kova_opencode::compatibility::check_version(
+        version
+            .split_whitespace()
+            .last()
+            .unwrap_or_default()
+            .trim_start_matches('v'),
+    )?;
+    let status = run(cli, &["service", "status"])
+        .await
+        .context("OpenCode status failed. Reopen OpenCode and scan again.")?;
+    ensure!(
+        same_server(&status, base),
+        "OpenCode changed. Scan again or use a pairing link."
+    );
+    Ok(())
+}
+
 pub(crate) async fn pair(cli: &Path, base: &str) -> Result<kova_opencode::PairedServer> {
-    let output = run(cli, &["pair", "--url", base]).await?;
+    let output = run(cli, &["pair", "--url", base])
+        .await
+        .context("OpenCode couldn't create a link. Reopen OpenCode or paste a fresh link.")?;
     let prefix = format!("{base}/auth/connect/");
     let link = output
         .split_whitespace()
@@ -202,8 +271,7 @@ pub(crate) async fn pair(cli: &Path, base: &str) -> Result<kova_opencode::Paired
             })
         })
         .context("OpenCode did not return a local link. Try manual pairing.")?;
-    kova_opencode::redeem_and_verify(link).await.map_err(|_| anyhow::anyhow!(
-        "Could not verify the local OpenCode V2 service. Check its status or use a fresh pairing link."))
+    Ok(kova_opencode::redeem_and_verify(link).await?)
 }
 
 #[cfg(test)]

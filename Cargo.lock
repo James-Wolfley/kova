@@ -2424,7 +2424,7 @@ checksum = "e2db585e1d738fc771bf08a151420d3ed193d9d895a36df7f6f8a9456b911ddc"
 
 [[package]]
 name = "kova-app"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "arboard",
@@ -2445,6 +2445,7 @@ dependencies = [
  "kova-voice",
  "ksni",
  "parquet",
+ "pulldown-cmark",
  "reqwest",
  "resvg",
  "ring",
@@ -2468,7 +2469,7 @@ dependencies = [
 
 [[package]]
 name = "kova-core"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "dirs",
  "regex",
@@ -2480,7 +2481,7 @@ dependencies = [
 
 [[package]]
 name = "kova-opencode"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "flate2",
@@ -2504,7 +2505,7 @@ dependencies = [
 
 [[package]]
 name = "kova-voice"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "cpal",
  "kova-core",
@@ -2520,6 +2521,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tracing",
+ "transcribe-cpp",
 ]
 
 [[package]]
@@ -5892,6 +5894,31 @@ dependencies = [
  "tracing-core",
  "tracing-log",
 ]
+
+[[package]]
+name = "transcribe-cpp"
+version = "0.6.0"
+source = "git+https://github.com/James-Wolfley/transcribe.cpp?rev=dac142a6a81a5b2965ab148bcabb01613c26a946#dac142a6a81a5b2965ab148bcabb01613c26a946"
+dependencies = [
+ "log",
+ "thiserror 2.0.21",
+ "transcribe-cpp-sys",
+ "transcribe-cpp-types",
+]
+
+[[package]]
+name = "transcribe-cpp-sys"
+version = "0.6.0"
+source = "git+https://github.com/James-Wolfley/transcribe.cpp?rev=dac142a6a81a5b2965ab148bcabb01613c26a946#dac142a6a81a5b2965ab148bcabb01613c26a946"
+dependencies = [
+ "cmake",
+ "serde_json",
+]
+
+[[package]]
+name = "transcribe-cpp-types"
+version = "0.6.0"
+source = "git+https://github.com/James-Wolfley/transcribe.cpp?rev=dac142a6a81a5b2965ab148bcabb01613c26a946#dac142a6a81a5b2965ab148bcabb01613c26a946"
 
 [[package]]
 name = "tree_magic_mini"

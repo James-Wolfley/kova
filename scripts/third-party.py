@@ -10,6 +10,19 @@ import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
 RUNE = "https://github.com/anomalyco/rune"
+TRANSCRIBE = "https://github.com/James-Wolfley/transcribe.cpp"
+TRANSCRIBE_REV = "dac142a6a81a5b2965ab148bcabb01613c26a946"
+TRANSCRIBE_VERSION = "0.6.0"
+TRANSCRIBE_PACKAGES = {"transcribe-cpp", "transcribe-cpp-sys", "transcribe-cpp-types"}
+TRANSCRIBE_SOURCE = f"git+{TRANSCRIBE}?rev={TRANSCRIBE_REV}#{TRANSCRIBE_REV}"
+TRANSCRIBE_FILES = (
+    ("LICENSE", "86a53633b56f6b029d3cb42158bcc7aac0cdff898aceb13e83b93e368bbc4ac6"),
+    ("ggml/LICENSE", "94f29bbed6a22c35b992c5c6ebf0e7c92f13b836b90f36f461c9cf2f0f1d010d"),
+    ("src/third_party/miniz/LICENSE",
+     "6f20fa7672b00e2e975c291df737cf227addf3ad32e36fef3fe0f416e4664d3d"),
+    ("src/third_party/silero_vad/LICENSE",
+     "2e63e9a38b6e8fc0c7bc37ce174caca1862870856c6daf5697cfb785e925520b"),
+)
 REGISTRY = "registry+https://github.com/rust-lang/crates.io-index"
 FEATURES = {
     "linux": None,
@@ -61,6 +74,13 @@ def attribution(package):
     elif match := re.fullmatch(r"git\+" + re.escape(RUNE) + r"\.git\?rev=[a-f0-9]+#([a-f0-9]{40})", source):
         url = f"{RUNE}/tree/{match[1]}/"
         return f"| [{name} {version}]({url}) | {license_id} | Review Rune and component notices |"
+    elif source == TRANSCRIBE_SOURCE:
+        if name not in TRANSCRIBE_PACKAGES or version != TRANSCRIBE_VERSION:
+            raise ValueError("Unexpected transcribe.cpp package. Review locally.")
+        url = f"{TRANSCRIBE}/tree/{TRANSCRIBE_REV}/"
+        links = ", ".join(f"[{path}]({TRANSCRIBE}/blob/{TRANSCRIBE_REV}/{path})"
+                          for path, _ in TRANSCRIBE_FILES)
+        return f"| [{name} {version}]({url}) | {license_id} | {links} |"
     else:
         raise ValueError("Unrecognized dependency source. Review locally before publishing.")
 

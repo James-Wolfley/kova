@@ -39,6 +39,68 @@ fn session(id: &str) -> Value {
 }
 
 #[tokio::test]
+async fn steering_and_retry_use_native_delivery_and_stable_notice_ids() {
+    use tokio::io::AsyncReadExt;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let client =
+        OpenCodeClient::new(format!("http://{}", listener.local_addr().unwrap()), None).unwrap();
+    let server = tokio::spawn(async move {
+        for (sid, delivery, id) in [
+            ("ses_worker", "steer", None),
+            ("ses_worker", "queue", None),
+            ("ses_brain", "queue", Some("msg_kova_msg_task")),
+            ("ses_brain", "queue", Some("msg_kova_msg_task")),
+        ] {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut reader = BufReader::new(&mut socket);
+            let mut headers = String::new();
+            while !headers.ends_with("\r\n\r\n") {
+                assert!(reader.read_line(&mut headers).await.unwrap() > 0);
+            }
+            assert!(headers.starts_with(&format!("POST /api/session/{sid}/prompt ")));
+            let length = headers
+                .lines()
+                .find_map(|l| {
+                    l.to_lowercase()
+                        .strip_prefix("content-length: ")?
+                        .parse::<usize>()
+                        .ok()
+                })
+                .unwrap();
+            let mut bytes = vec![0; length];
+            reader.read_exact(&mut bytes).await.unwrap();
+            let payload: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(payload["delivery"], delivery);
+            assert_eq!(payload["id"].as_str(), id);
+            let body = json!({"data":{"id":id.unwrap_or("msg_task")}}).to_string();
+            socket
+                .write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+        }
+    });
+    for mode in ["steer", "queue"] {
+        client
+            .worker_prompt("ses_worker", "update", mode)
+            .await
+            .unwrap();
+    }
+    for _ in 0..2 {
+        client
+            .completion_prompt("ses_brain", "done", "msg_task")
+            .await
+            .unwrap();
+    }
+    server.await.unwrap();
+}
+
+#[tokio::test]
 async fn follows_opaque_cursor_past_fifty_and_checks_live_and_persisted_activity() {
     let mut rows: Vec<_> = (0..50).map(|i| session(&format!("ses_{i}"))).collect();
     rows[0]["time"]["busy"] = json!(10);

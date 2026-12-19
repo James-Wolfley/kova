@@ -44,7 +44,6 @@ class ReleaseTests(unittest.TestCase):
             ("LICENSE", "Kova license"),
             ("Cargo.toml", '[workspace.package]\nversion = "1.2.3"'),
             ("docs/windows.md", "Windows"),
-            ("scripts/install-tts-engines.py", "# installer"),
             (".gitignore", "/target"),
         ):
             file = self.root / path
@@ -117,7 +116,6 @@ class ReleaseTests(unittest.TestCase):
         path.parent.mkdir(parents=True, exist_ok=True)
         files = dict.fromkeys(r.package.RUNTIME, b"dll")
         files.update({"LICENSE": "Kova license", r.package.NOTICES: "Vulkan notices\n" + self.access})
-        files["install-tts-engines.py"] = "# installer"
         files.update({"windows.md": "Windows",
                       "kova.exe": f"Kova v1.2.3 {self.pin} {r.FEED}/kova-{r.WINDOWS}.json"})
         with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as archive:
@@ -193,13 +191,6 @@ class ReleaseTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "Wrong MPL checksum"):
                 r.stage(self.args)
             sign.assert_not_called()
-
-    def test_modified_installer(self):
-        self.windows({"install-tts-engines.py": "# changed"})
-        self.hashes()
-        with self.assertRaisesRegex(ValueError, "Wrong bundled speech installer"):
-            r.stage(self.args)
-        self.assertFalse(self.out.exists())
 
     def test_linux_notices_required_before_signing(self):
         with patch.object(r, "sign") as sign:

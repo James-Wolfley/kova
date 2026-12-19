@@ -70,7 +70,7 @@ def main():
     with tempfile.TemporaryDirectory(dir=args.out) as tmp:
         staged = Path(tmp) / dest.name
         with zipfile.ZipFile(staged, "w", zipfile.ZIP_DEFLATED, compresslevel=3) as archive:
-            for path in [*files, ROOT / "docs/windows.md", ROOT / "scripts/install-tts-engines.py"]:
+            for path in [*files, ROOT / "docs/windows.md"]:
                 archive.write(path, path.name)
         with zipfile.ZipFile(staged) as archive:
             if bad := archive.testzip():

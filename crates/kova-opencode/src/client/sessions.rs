@@ -6,6 +6,53 @@ use serde_json::Value;
 use url::Url;
 
 use super::{DataEnvelope, OpenCodeClient};
+use crate::ExecutionPhase;
+
+#[derive(Debug, Default)]
+struct TurnScan {
+    peers: std::collections::HashSet<String>,
+    phase: Option<ExecutionPhase>,
+    excerpt: Option<String>,
+    newer_user: bool,
+}
+
+impl TurnScan {
+    // Pages are newest first. An idle marker belongs to the user immediately
+    // before it. Never borrow text or an outcome from a later Desktop prompt.
+    fn visit(&mut self, message: &Value, inbox: &str) -> bool {
+        match message["type"].as_str() {
+            Some("idle") => {
+                self.excerpt = None;
+                self.phase = match message["outcome"].as_str() {
+                    Some("succeeded") => Some(ExecutionPhase::Succeeded),
+                    Some("failed") => Some(ExecutionPhase::Failed),
+                    Some("interrupted") => Some(ExecutionPhase::Interrupted),
+                    _ => None,
+                };
+            }
+            Some("assistant") if self.excerpt.is_none() => {
+                self.excerpt = visible_text(message).map(|part| part.text);
+            }
+            Some("user") if message["id"] == inbox => return true,
+            Some("user")
+                if message["id"]
+                    .as_str()
+                    .is_some_and(|id| self.peers.contains(id)) =>
+            {
+                // Steered dispatches can share one idle marker. Never borrow
+                // another dispatch's response text.
+                self.excerpt = None;
+            }
+            Some("user") => {
+                self.newer_user = true;
+                self.phase = None;
+                self.excerpt = None;
+            }
+            _ => {}
+        }
+        false
+    }
+}
 
 #[derive(Clone, Debug, Serialize)]
 pub struct SessionSummary {
@@ -120,6 +167,98 @@ impl Session {
 }
 
 impl OpenCodeClient {
+    pub async fn has_worker_notice(&self, id: &str, inbox: &str) -> Result<bool> {
+        ensure!(valid_id(id), "Invalid Brain session");
+        let marker = format!(" | dispatch={inbox}]");
+        let messages: Vec<Value> = self
+            .session_data(&format!("{id}/message?type=user&order=desc&limit=16"))
+            .await?;
+        Ok(messages.iter().any(|msg| {
+            msg["text"].as_str().is_some_and(|s| {
+                s.lines()
+                    .any(|line| line.starts_with("[Worker finished:") && line.ends_with(&marker))
+            })
+        }))
+    }
+
+    pub async fn worker_idle(&self, id: &str) -> Result<bool> {
+        ensure!(valid_id(id), "Invalid worker session");
+        let active: Active = self.session_data("active").await?;
+        Ok(!active.contains_key(id))
+    }
+
+    pub async fn worker_turn(
+        &self,
+        id: &str,
+        inbox: &str,
+    ) -> Result<Option<(ExecutionPhase, Option<String>)>> {
+        self.dispatch_turn(id, inbox, Default::default()).await
+    }
+
+    pub async fn dispatch_turn(
+        &self,
+        id: &str,
+        inbox: &str,
+        peers: std::collections::HashSet<String>,
+    ) -> Result<Option<(ExecutionPhase, Option<String>)>> {
+        ensure!(valid_id(id), "Invalid worker session");
+        // A queued update has no history yet. Avoid walking the entire chat
+        // every recovery tick while another request is running.
+        let waiting: Vec<Value> = self.session_data(&format!("{id}/inbox")).await?;
+        if waiting.iter().any(|item| item["id"] == inbox) {
+            return Ok(None);
+        }
+        let mut scan = TurnScan {
+            peers,
+            ..Default::default()
+        };
+        let mut cursor = None::<String>;
+        loop {
+            let mut url = Url::parse(&format!("{}/api/session/{id}/message", self.base_url))?;
+            url.query_pairs_mut().append_pair("limit", "32");
+            if let Some(token) = &cursor {
+                url.query_pairs_mut().append_pair("cursor", token);
+            } else {
+                url.query_pairs_mut().append_pair("order", "desc");
+            }
+            let response = self
+                .auth(self.http.get(url))
+                .timeout(READ_TIMEOUT)
+                .send()
+                .await?;
+            let page: Value = Self::check_json(response).await?;
+            let messages = page["data"]
+                .as_array()
+                .ok_or_else(|| anyhow::anyhow!("Invalid worker history"))?;
+            for msg in messages {
+                if scan.visit(msg, inbox) {
+                    let phase = scan.phase.unwrap_or(if scan.newer_user {
+                        ExecutionPhase::Interrupted
+                    } else {
+                        ExecutionPhase::Started
+                    });
+                    return Ok(Some((phase, scan.excerpt)));
+                }
+            }
+            let Some(next) = page["cursor"]["next"].as_str() else {
+                return Ok(None);
+            };
+            ensure!(
+                cursor.as_deref() != Some(next),
+                "Worker history cursor stalled"
+            );
+            cursor = Some(next.to_owned());
+        }
+    }
+
+    pub async fn child_finished(&self, id: &str) -> Result<bool> {
+        ensure!(valid_id(id), "Invalid child session");
+        let messages: Vec<Value> = self
+            .session_data(&format!("{id}/message?order=desc&limit=1"))
+            .await?;
+        Ok(messages.first().is_some_and(|m| m["type"] == "idle"))
+    }
+
     async fn session_data<T: serde::de::DeserializeOwned>(&self, path: &str) -> Result<T> {
         let req = self
             .http
@@ -267,4 +406,46 @@ fn visible_text(message: &Value) -> Option<SessionExcerpt> {
         role: role.to_owned(),
         text: text.trim().to_owned(),
     })
+}
+
+#[test]
+fn steering_shares_outcome_but_desktop_input_breaks_ownership() {
+    use serde_json::json;
+    for (id, expected) in [
+        ("steer", Some(ExecutionPhase::Succeeded)),
+        ("desktop", None),
+    ] {
+        let mut scan = TurnScan::default();
+        scan.peers.insert("steer".into());
+        for msg in [
+            json!({"type":"idle","outcome":"succeeded"}),
+            json!({"type":"assistant","content":[{"type":"text","text":"later response"}]}),
+            json!({"type":"user","id":id}),
+            json!({"type":"synthetic","id":"build"}),
+        ] {
+            assert!(!scan.visit(&msg, "original"));
+        }
+        assert!(scan.visit(&json!({"type":"user","id":"original"}), "original"));
+        assert_eq!(scan.phase, expected);
+        assert_eq!(scan.newer_user, id == "desktop");
+        assert_eq!(scan.excerpt, None);
+    }
+}
+
+#[test]
+fn recovery_scopes_results_to_dispatched_message() {
+    use serde_json::json;
+    let mut scan = TurnScan::default();
+    for msg in [
+        json!({"type":"idle","outcome":"succeeded"}),
+        json!({"type":"assistant","content":[{"type":"text","text":"private desktop reply"}]}),
+        json!({"type":"user","id":"desktop"}),
+        json!({"type":"idle","outcome":"failed"}),
+        json!({"type":"assistant","content":[{"type":"reasoning","text":"hidden"},{"type":"text","text":"worker reply"}]}),
+    ] {
+        assert!(!scan.visit(&msg, "dispatch"));
+    }
+    assert!(scan.visit(&json!({"type":"user","id":"dispatch"}), "dispatch"));
+    assert_eq!(scan.phase, Some(ExecutionPhase::Failed));
+    assert_eq!(scan.excerpt.as_deref(), Some("worker reply"));
 }

@@ -385,9 +385,107 @@ impl OverlayConfig {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum SttModel {
+    #[serde(rename = "parakeet_unified_en")]
+    ParakeetUnified,
+    #[serde(rename = "nemotron_3_5_asr")]
+    Nemotron35,
+    ParakeetV2,
+    ParakeetV3,
+    #[default]
+    Sherpa,
+}
+
+impl SttModel {
+    pub const ALL: [Self; 5] = [
+        Self::ParakeetUnified,
+        Self::Nemotron35,
+        Self::ParakeetV2,
+        Self::ParakeetV3,
+        Self::Sherpa,
+    ];
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::ParakeetUnified => "parakeet_unified_en",
+            Self::Nemotron35 => "nemotron_3_5_asr",
+            Self::ParakeetV2 => "parakeet_v2",
+            Self::ParakeetV3 => "parakeet_v3",
+            Self::Sherpa => "parakeet_stt",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::ParakeetUnified => "Parakeet Unified English",
+            Self::Nemotron35 => "Nemotron 3.5 ASR",
+            Self::ParakeetV2 => "Parakeet v2 · English",
+            Self::ParakeetV3 => "Parakeet v3",
+            Self::Sherpa => "Parakeet · Sherpa CPU",
+        }
+    }
+}
+
+#[test]
+fn existing_voice_tables_keep_sherpa_until_switched() {
+    let old = KovaConfig::parse_file("[voice]\nstt_model_dir = '/custom/asr'").unwrap();
+    assert_eq!(old.voice.stt_model, SttModel::Sherpa);
+    assert_eq!(old.voice.stt_model_dir, PathBuf::from("/custom/asr"));
+    let switched = KovaConfig::parse_file("[voice]\nstt_model = 'parakeet_v3'\nstt_device = 'cpu'").unwrap();
+    assert_eq!(switched.voice.stt_model.id(), "parakeet_v3");
+    assert_eq!(switched.voice.stt_device, SttDevice::Cpu);
+    let unified = KovaConfig::parse_file("[voice]\nstt_model = 'parakeet_unified_en'").unwrap();
+    assert_eq!(unified.voice.stt_model, SttModel::ParakeetUnified);
+    let nemotron = KovaConfig::parse_file("[voice]\nstt_model = 'nemotron_3_5_asr'").unwrap();
+    assert_eq!(nemotron.voice.stt_model, SttModel::Nemotron35);
+}
+
+#[test]
+fn stt_model_ids_serde_labels_and_fresh_default() {
+    assert_eq!(
+        SttModel::ALL.map(SttModel::id),
+        [
+            "parakeet_unified_en",
+            "nemotron_3_5_asr",
+            "parakeet_v2",
+            "parakeet_v3",
+            "parakeet_stt",
+        ]
+    );
+    for model in SttModel::ALL {
+        let saved = serde_json::to_string(&model).unwrap();
+        assert_eq!(serde_json::from_str::<SttModel>(&saved).unwrap(), model);
+        if model == SttModel::Sherpa {
+            assert_eq!(saved, "\"sherpa\"");
+        }
+        assert!(!model.label().is_empty());
+    }
+    assert_eq!(SttModel::default(), SttModel::Sherpa);
+    let fresh = KovaConfig::default().voice.stt_model;
+    #[cfg(all(unix, feature = "transcribe"))]
+    assert_eq!(fresh, SttModel::ParakeetUnified);
+    #[cfg(not(all(unix, feature = "transcribe")))]
+    assert_eq!(fresh, SttModel::Sherpa);
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum SttDevice {
+    #[default]
+    Auto,
+    Cpu,
+    Vulkan,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct VoiceConfig {
+    // Existing voice tables predate model selection and already have Sherpa installed.
+    #[serde(default)]
+    pub stt_model: SttModel,
+    pub stt_device: SttDevice,
     pub input_device: Option<String>,
     pub output_device: Option<String>,
     pub echo_cancel: bool,
@@ -416,7 +514,7 @@ impl Default for VoiceConfig {
         Self {
             input_device: None,
             output_device: None,
-            echo_cancel: false,
+            echo_cancel: true,
             wake_engine: WakeWordEngine::SherpaKws,
             wake_phrases: "Hey Kova, Hey Cova".to_string(),
             stop_phrases: "Stop Kova, Kova stop, Stop talking, Shut up, Quiet, Cancel, Go away Kova, Kova go away, Never mind Kova, Dismiss Kova".to_string(),
@@ -429,10 +527,16 @@ impl Default for VoiceConfig {
             wake_threshold: 0.5,
             vad_model: models.join("silero_vad.onnx"),
             stt_model_dir: models.join("parakeet"),
+            stt_model: if cfg!(all(unix, feature = "transcribe")) {
+                SttModel::ParakeetUnified
+            } else {
+                SttModel::Sherpa
+            },
+            stt_device: SttDevice::Auto,
             wake_grace_ms: 5_000,
             end_silence_ms: 1_500,
             max_command_ms: 60_000,
-            cue_enabled: false,
+            cue_enabled: true,
             cue_volume: 60,
         }
     }
@@ -457,58 +561,44 @@ pub enum TtsBackendKind {
     Kokoro,
     #[cfg_attr(not(windows), default)]
     Orpheus,
-    FishS2,
     RemoteOpenAi,
 }
 
 impl TtsBackendKind {
-    pub const ALL: [Self; 4] = [
-        Self::Kokoro,
-        Self::Orpheus,
-        Self::FishS2,
-        Self::RemoteOpenAi,
-    ];
+    pub const ALL: [Self; 3] = [Self::Kokoro, Self::Orpheus, Self::RemoteOpenAi];
 
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Kokoro => "kokoro",
             Self::Orpheus => "orpheus",
-            Self::FishS2 => "fish_s2",
             Self::RemoteOpenAi => "remote_openai",
         }
     }
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::Kokoro => "Kokoro · CPU only",
-            Self::Orpheus => "Orpheus · GPU, ~2.5 GB",
-            Self::FishS2 => "Fish Audio S2 Pro · High-memory GPU",
+            Self::Kokoro => "Kokoro · Fast replies",
+            Self::Orpheus => "Orpheus · Expressive speech",
             Self::RemoteOpenAi => "Remote · OpenAI-compatible server",
         }
     }
 
     pub fn short_label(self) -> &'static str {
         match self {
-            Self::Kokoro => "Kokoro CPU",
+            Self::Kokoro => "Kokoro",
             Self::Orpheus => "Orpheus 3B",
-            Self::FishS2 => "Fish S2 Pro",
             Self::RemoteOpenAi => "Remote TTS",
         }
     }
 
-    pub fn supports_cloning(self) -> bool {
-        matches!(self, Self::FishS2)
-    }
-
     pub fn supports_expressive_tags(self) -> bool {
-        matches!(self, Self::Orpheus | Self::FishS2)
+        self == Self::Orpheus
     }
 
     pub fn skill_name(self) -> &'static str {
         match self {
             Self::Kokoro => "tts-kokoro",
             Self::Orpheus => "tts-orpheus",
-            Self::FishS2 => "tts-fish-s2",
             Self::RemoteOpenAi => "tts-kokoro",
         }
     }
@@ -517,106 +607,7 @@ impl TtsBackendKind {
         match s.trim().to_ascii_lowercase().as_str() {
             "kokoro" | "cpu" | "tier1" | "tier_1" | "low" => Some(Self::Kokoro),
             "orpheus" | "orpheus3b" | "tier2" | "tier_2" | "mid" => Some(Self::Orpheus),
-            "fish_s2" | "fish" | "s2" | "fish_s2_pro" | "s2pro" => Some(Self::FishS2),
             "remote_openai" | "remote" | "openai" | "server" => Some(Self::RemoteOpenAi),
-            _ => None,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
-#[serde(rename_all = "snake_case")]
-pub enum FishS2Quant {
-    Q4KM,
-    Q5KM,
-    Q6K,
-    #[default]
-    Q8_0,
-}
-
-impl FishS2Quant {
-    pub const ALL: [Self; 4] = [Self::Q8_0, Self::Q6K, Self::Q5KM, Self::Q4KM];
-
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Q4KM => "q4_k_m",
-            Self::Q5KM => "q5_k_m",
-            Self::Q6K => "q6_k",
-            Self::Q8_0 => "q8_0",
-        }
-    }
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Q8_0 => "Q8_0 (5.6 GB · Near-Lossless)",
-            Self::Q6K => "Q6_K (4.5 GB · Balanced)",
-            Self::Q5KM => "Q5_K_M (4.0 GB · Compact)",
-            Self::Q4KM => "Q4_K_M (3.6 GB · Smallest)",
-        }
-    }
-
-    pub fn filename(self) -> &'static str {
-        match self {
-            Self::Q4KM => "s2-pro-q4_k_m.gguf",
-            Self::Q5KM => "s2-pro-q5_k_m.gguf",
-            Self::Q6K => "s2-pro-q6_k.gguf",
-            Self::Q8_0 => "s2-pro-q8_0.gguf",
-        }
-    }
-
-    pub fn parse(s: &str) -> Option<Self> {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "q4" | "q4km" | "q4_k_m" => Some(Self::Q4KM),
-            "q5" | "q5km" | "q5_k_m" => Some(Self::Q5KM),
-            "q6" | "q6k" | "q6_k" => Some(Self::Q6K),
-            "q8" | "q8_0" | "q80" => Some(Self::Q8_0),
-            _ => None,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
-#[serde(rename_all = "snake_case")]
-pub enum FishPlaybackMode {
-    /// Synthesize the entire utterance before playing (one-shot WAV, guaranteed zero mid-speech pauses).
-    #[default]
-    FullUtterance,
-    /// Synthesize and play one complete sentence at a time (faster start on long replies, never pauses mid-sentence).
-    SentenceBySentence,
-    /// Live chunked streaming with a 3-second startup buffer (for GPUs faster than real-time).
-    LiveStream,
-}
-
-impl FishPlaybackMode {
-    pub const ALL: [Self; 3] = [
-        Self::FullUtterance,
-        Self::SentenceBySentence,
-        Self::LiveStream,
-    ];
-
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::FullUtterance => "full_utterance",
-            Self::SentenceBySentence => "sentence_by_sentence",
-            Self::LiveStream => "live_stream",
-        }
-    }
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::FullUtterance => "Full (No Pauses)",
-            Self::SentenceBySentence => "Per Sentence",
-            Self::LiveStream => "Live Stream (3s)",
-        }
-    }
-
-    pub fn parse(s: &str) -> Option<Self> {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "full" | "full_utterance" | "whole" | "buffer" => Some(Self::FullUtterance),
-            "sentence" | "sentences" | "sentence_by_sentence" | "per_sentence" => {
-                Some(Self::SentenceBySentence)
-            }
-            "live" | "stream" | "live_stream" | "streaming" => Some(Self::LiveStream),
             _ => None,
         }
     }
@@ -629,6 +620,7 @@ pub enum VoicePersona {
     Default,
     Concise,
     Warm,
+    Playful,
     Jarvis,
     Tired,
     Overworked,
@@ -636,14 +628,25 @@ pub enum VoicePersona {
     Dramatic,
     Sarcastic,
     Conspiratorial,
+    MonkeySpeak,
     Custom,
 }
 
 impl VoicePersona {
-    pub const ALL: [Self; 11] = [
+    /// Choices offered for new selections in settings, onboarding and MCP.
+    pub const PRESETS: [Self; 5] = [
         Self::Default,
         Self::Concise,
         Self::Warm,
+        Self::Playful,
+        Self::Custom,
+    ];
+    /// Every serialized variant, including legacy personalities kept for existing configs.
+    pub const ALL: [Self; 13] = [
+        Self::Default,
+        Self::Concise,
+        Self::Warm,
+        Self::Playful,
         Self::Jarvis,
         Self::Tired,
         Self::Overworked,
@@ -651,14 +654,25 @@ impl VoicePersona {
         Self::Dramatic,
         Self::Sarcastic,
         Self::Conspiratorial,
+        Self::MonkeySpeak,
         Self::Custom,
     ];
+
+    /// Offered choices, plus the current saved personality when it is a legacy value so it stays visible and selectable.
+    pub fn choices(current: Self) -> Vec<Self> {
+        let mut choices = Self::PRESETS.to_vec();
+        if !choices.contains(&current) {
+            choices.push(current);
+        }
+        choices
+    }
 
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Default => "default",
             Self::Concise => "concise",
             Self::Warm => "warm",
+            Self::Playful => "playful",
             Self::Jarvis => "jarvis",
             Self::Tired => "tired",
             Self::Overworked => "overworked",
@@ -666,15 +680,17 @@ impl VoicePersona {
             Self::Dramatic => "dramatic",
             Self::Sarcastic => "sarcastic",
             Self::Conspiratorial => "conspiratorial",
+            Self::MonkeySpeak => "monkey_speak",
             Self::Custom => "custom",
         }
     }
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::Default => "Default · Balanced & Natural",
-            Self::Concise => "Useful · Crisp & Direct",
-            Self::Warm => "Useful · Warm & Supportive",
+            Self::Default => "Default",
+            Self::Concise => "Concise",
+            Self::Warm => "Warm",
+            Self::Playful => "Playful",
             Self::Jarvis => "Useful · Polished Butler (Dry Wit)",
             Self::Tired => "Funny · Barely Awake (Exhausted)",
             Self::Overworked => "Funny · Overworked Dev (Sighing)",
@@ -682,7 +698,8 @@ impl VoicePersona {
             Self::Dramatic => "Funny · Overly Dramatic (Movie Trailer)",
             Self::Sarcastic => "Funny · Dry & Sarcastic",
             Self::Conspiratorial => "Funny · Whispering Accomplice",
-            Self::Custom => "Custom Persona…",
+            Self::MonkeySpeak => "Monkey Speak",
+            Self::Custom => "Custom",
         }
     }
 
@@ -691,6 +708,7 @@ impl VoicePersona {
             Self::Default => "default".into(),
             Self::Concise => "concise (ultra-brief, direct, zero fluff)".into(),
             Self::Warm => "warm (friendly, encouraging, natural conversational warmth)".into(),
+            Self::Playful => "playful (lighthearted, fun, upbeat, and gently witty while staying accurate)".into(),
             Self::Jarvis => "jarvis (composed, polite, subtle dry British butler wit)".into(),
             Self::Tired => "tired (groggy, yawning, barely awake on zero sleep, still helpful)".into(),
             Self::Overworked => "overworked (exhausted developer sighing through endless tasks with relatable gallows humor, still gets it done)".into(),
@@ -698,6 +716,7 @@ impl VoicePersona {
             Self::Dramatic => "dramatic (gasps, hushed tension, treats ordinary requests like an epic movie trailer)".into(),
             Self::Sarcastic => "sarcastic (deadpan snark, amused chuckles, playfully roasting while still giving accurate answers)".into(),
             Self::Conspiratorial => "conspiratorial (hushed whispers, secretive accomplice energy like pulling off a heist)".into(),
+            Self::MonkeySpeak => "Monkey Speak: talk to the user as if they are a tiny monkey. Be unhinged, affectionate and absurdly excited. Use short jungle metaphors and occasional ook-ooks. Keep instructions accurate and code literal.".into(),
             Self::Custom => {
                 let c = custom.trim();
                 if c.is_empty() {
@@ -714,6 +733,7 @@ impl VoicePersona {
             "default" | "normal" | "neutral" | "none" => Some(Self::Default),
             "concise" | "direct" | "brief" | "crisp" => Some(Self::Concise),
             "warm" | "friendly" | "supportive" => Some(Self::Warm),
+            "playful" | "fun" | "lighthearted" | "upbeat" => Some(Self::Playful),
             "jarvis" | "butler" | "polished" => Some(Self::Jarvis),
             "tired" | "sleepy" | "exhausted" | "barely_awake" => Some(Self::Tired),
             "overworked" | "overworked_dev" | "burned_out" | "burnout" => Some(Self::Overworked),
@@ -721,6 +741,7 @@ impl VoicePersona {
             "dramatic" | "overly_dramatic" | "movie_trailer" => Some(Self::Dramatic),
             "sarcastic" | "snarky" | "deadpan" => Some(Self::Sarcastic),
             "conspiratorial" | "whisper" | "secretive" | "accomplice" => Some(Self::Conspiratorial),
+            "monkey_speak" | "monkey speak" => Some(Self::MonkeySpeak),
             "custom" => Some(Self::Custom),
             _ => None,
         }
@@ -740,12 +761,6 @@ pub struct TtsConfig {
     pub custom_persona: String,
     pub kokoro_voice: String,
     pub kokoro_speed: f32,
-    pub fish_quant: FishS2Quant,
-    pub fish_playback_mode: FishPlaybackMode,
-    pub fish_temperature: f32,
-    pub fish_top_p: f32,
-    pub fish_top_k: u32,
-    pub cloned_voice_id: Option<String>,
     pub remote_base_url: String,
     pub remote_model: String,
     pub remote_voice: String,
@@ -769,12 +784,6 @@ impl Default for TtsConfig {
             custom_persona: String::new(),
             kokoro_voice: "af_heart".to_string(),
             kokoro_speed: 1.0,
-            fish_quant: FishS2Quant::Q8_0,
-            fish_playback_mode: FishPlaybackMode::FullUtterance,
-            fish_temperature: 0.60,
-            fish_top_p: 0.70,
-            fish_top_k: 20,
-            cloned_voice_id: None,
             remote_base_url: String::new(),
             remote_model: "tts-1".to_string(),
             remote_voice: "alloy".to_string(),
@@ -798,31 +807,17 @@ impl TtsConfig {
         }
         self.kokoro_speed = self.kokoro_speed.clamp(0.5, 2.0);
         self.remote_speed = self.remote_speed.clamp(0.5, 2.0);
-        self.fish_temperature = self.fish_temperature.clamp(0.2, 1.2);
-        self.fish_top_p = self.fish_top_p.clamp(0.3, 1.0);
-        self.fish_top_k = self.fish_top_k.clamp(5, 100);
         if self.models_dir.as_os_str().is_empty() {
             self.models_dir = KovaPaths::resolve().models_dir();
         }
-        if self
-            .cloned_voice_id
-            .as_deref()
-            .is_some_and(|v| v.trim().is_empty())
-        {
-            self.cloned_voice_id = None;
-        }
     }
 
-    /// Returns the expressive TTS skill name for the active backend (also detecting remote
-    /// Fish S2 / Orpheus models served via `RemoteOpenAi`).
     pub fn active_skill_name(&self) -> &'static str {
         if self.backend != TtsBackendKind::RemoteOpenAi {
             return self.backend.skill_name();
         }
         let m = self.remote_model.trim().to_ascii_lowercase();
-        if m.contains("s2") || m.contains("fish") {
-            "tts-fish-s2"
-        } else if m.contains("orpheus") {
+        if m.contains("orpheus") {
             "tts-orpheus"
         } else {
             "tts-kokoro"
@@ -935,7 +930,7 @@ pub enum ListeningMode {
     #[default]
     WakeWord,
     WakeWordFollowUp,
-    AmbientShadow,
+    #[serde(alias = "ambient_shadow")]
     AmbientLive,
 }
 
@@ -944,7 +939,6 @@ impl ListeningMode {
         match self {
             Self::WakeWord => "wake_word",
             Self::WakeWordFollowUp => "wake_word_follow_up",
-            Self::AmbientShadow => "ambient_shadow",
             Self::AmbientLive => "ambient_live",
         }
     }
@@ -953,8 +947,7 @@ impl ListeningMode {
         match self {
             Self::WakeWord => "Wake word",
             Self::WakeWordFollowUp => "Wake word + follow-ups",
-            Self::AmbientShadow => "Ambient testing",
-            Self::AmbientLive => "Ambient listening",
+            Self::AmbientLive => "Always-on assistant",
         }
     }
 
@@ -962,13 +955,12 @@ impl ListeningMode {
         match self {
             Self::WakeWord => "Wake Word",
             Self::WakeWordFollowUp => "Follow-Up",
-            Self::AmbientShadow => "Shadow Dev",
-            Self::AmbientLive => "Assistant",
+            Self::AmbientLive => "Always-on",
         }
     }
 
     pub fn is_ambient(self) -> bool {
-        matches!(self, Self::AmbientShadow | Self::AmbientLive)
+        self == Self::AmbientLive
     }
 
     pub fn parse(s: &str) -> Option<Self> {
@@ -977,8 +969,7 @@ impl ListeningMode {
             "wake_word_follow_up" | "follow_up" | "followup" | "follow up" => {
                 Some(Self::WakeWordFollowUp)
             }
-            "ambient_shadow" | "shadow" | "monitor" => Some(Self::AmbientShadow),
-            "ambient_live" | "ambient" | "live" | "assistant" | "assistant_mode"
+            "always-on assistant" | "ambient_live" | "ambient" | "live" | "assistant" | "assistant_mode"
             | "person_beside_me" | "always_on" => Some(Self::AmbientLive),
             _ => None,
         }
@@ -988,8 +979,8 @@ impl ListeningMode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum GatekeeperBackend {
-    #[default]
     OpenAiCompatible,
+    #[default]
     OpenCode,
     HeuristicsOnly,
 }
@@ -1054,6 +1045,9 @@ impl TranscriptMode {
 #[serde(default)]
 pub struct AmbientConfig {
     pub mode: ListeningMode,
+    pub diagnostics_enabled: bool,
+    pub record_activity: bool,
+    pub wake_replay: bool,
     pub address_phrases: String,
     pub allow_follow_ups: bool,
     pub follow_up_window_secs: u64,
@@ -1073,6 +1067,7 @@ pub struct AmbientConfig {
     pub allow_clipboard_context: bool,
     pub max_screenshot_width: u32,
     pub speaker_verify_enabled: bool,
+    pub verify_wake_voice: bool,
     pub speaker_model: PathBuf,
     pub speaker_threshold: f32,
     pub dataset_logging_enabled: bool,
@@ -1084,6 +1079,9 @@ impl Default for AmbientConfig {
         let paths = KovaPaths::resolve();
         let models = paths.models_dir();
         Self {
+            diagnostics_enabled: true,
+            record_activity: true,
+            wake_replay: true,
             mode: ListeningMode::WakeWord,
             address_phrases: "Kova, Hey Kova, Hey Assistant, Assistant".to_string(),
             allow_follow_ups: true,
@@ -1092,7 +1090,7 @@ impl Default for AmbientConfig {
             context_window_secs: 120,
             ambient_end_silence_ms: 1_400,
             ambient_max_turn_secs: 45,
-            gate_backend: GatekeeperBackend::OpenAiCompatible,
+            gate_backend: GatekeeperBackend::default(),
             transcript_mode: TranscriptMode::Verbatim,
             openai_base_url: String::new(),
             openai_model: String::new(),
@@ -1104,6 +1102,7 @@ impl Default for AmbientConfig {
             allow_clipboard_context: true,
             max_screenshot_width: 1920,
             speaker_verify_enabled: false,
+            verify_wake_voice: false,
             speaker_model: models.join("wespeaker_en_voxceleb_resnet34_LM.onnx"),
             speaker_threshold: 0.25,
             dataset_logging_enabled: true,
@@ -1112,8 +1111,40 @@ impl Default for AmbientConfig {
     }
 }
 
+#[test]
+fn diagnostics_preserve_mode_and_recording_choices() {
+    let mut cfg: AmbientConfig = toml::from_str("mode = 'ambient_shadow'\nquiet_testing = true\nspeaker_verify_enabled = true").unwrap();
+    cfg.clamp();
+    assert_eq!(cfg.mode, ListeningMode::AmbientLive);
+    assert!(cfg.verify_wake_voice);
+    assert!(!toml::to_string(&cfg).unwrap().contains("quiet_testing"));
+    for mode in [ListeningMode::WakeWord, ListeningMode::WakeWordFollowUp, ListeningMode::AmbientLive] {
+        cfg.mode = mode;
+        cfg.record_activity = false;
+        for enabled in [false, true] {
+            cfg.diagnostics_enabled = enabled;
+            cfg.clamp();
+            assert_eq!(cfg.mode, mode);
+            assert_eq!(cfg.save_dataset(), enabled);
+            assert_eq!(cfg.save_wake_replay(), enabled);
+            assert!(!cfg.record_activity);
+        }
+    }
+}
+
 impl AmbientConfig {
+    pub fn save_dataset(&self) -> bool {
+        self.diagnostics_enabled && self.dataset_logging_enabled
+    }
+
+    pub fn save_wake_replay(&self) -> bool {
+        self.diagnostics_enabled && self.wake_replay
+    }
+
     pub fn clamp(&mut self) {
+        // Preserve protection when upgrading a profile with either filter on.
+        self.speaker_verify_enabled |= self.verify_wake_voice;
+        self.verify_wake_voice = self.speaker_verify_enabled;
         self.follow_up_window_secs = self.follow_up_window_secs.clamp(3, 120);
         self.conversation_window_secs = self.conversation_window_secs.clamp(5, 120);
         self.context_window_secs = self.context_window_secs.clamp(30, 300);
@@ -1150,6 +1181,7 @@ pub struct PanelPreferences {
     pub recent_models: Vec<String>,
     pub shortcuts: std::collections::BTreeMap<String, String>,
     pub setup_pending: bool,
+    pub foreground_only: bool,
 }
 
 impl Default for PanelPreferences {
@@ -1166,6 +1198,7 @@ impl Default for PanelPreferences {
             recent_models: vec![],
             shortcuts: Default::default(),
             setup_pending: false,
+            foreground_only: false,
         }
     }
 }
@@ -1173,6 +1206,7 @@ impl Default for PanelPreferences {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct KovaConfig {
+    pub project_routing: bool,
     pub dictation: crate::dictation::Settings,
     pub panel: PanelPreferences,
     pub connections: Vec<ServerConnection>,
@@ -1194,6 +1228,8 @@ pub struct KovaConfig {
 impl Default for KovaConfig {
     fn default() -> Self {
         Self {
+            // Existing installations retain their worker tools.
+            project_routing: true,
             dictation: Default::default(),
             connections: Vec::new(),
             panel: PanelPreferences::default(),
@@ -1228,8 +1264,31 @@ impl Default for KovaConfig {
 }
 
 #[test]
+fn listening_defaults_respect_saved_choices() {
+    let fresh = KovaConfig::default().voice;
+    assert!(fresh.cue_enabled && fresh.echo_cancel);
+    for cue in [true, false] {
+        for echo in [true, false] {
+            let raw = format!("[voice]\ncue_enabled = {cue}\necho_cancel = {echo}");
+            let saved = KovaConfig::parse_file(&raw).unwrap().voice;
+            assert_eq!((saved.cue_enabled, saved.echo_cancel), (cue, echo));
+        }
+    }
+}
+
+#[test]
+fn gatekeeper_follows_brain_unless_configured() {
+    let cfg = KovaConfig::default();
+    assert_eq!(cfg.ambient.gate_backend, GatekeeperBackend::OpenCode);
+    assert!(cfg.ambient.opencode_connection_id.is_none());
+    assert!(cfg.ambient.opencode_model.is_none());
+    let saved = KovaConfig::parse_file("[ambient]\ngate_backend='open_ai_compatible'").unwrap();
+    assert_eq!(saved.ambient.gate_backend, GatekeeperBackend::OpenAiCompatible);
+}
+
+#[test]
 fn removed_voice_engines_require_a_new_choice_without_losing_settings() {
-    for old in ["maya1", "qwen3_tts"] {
+    for old in ["maya1", "qwen3_tts", "fish_s2"] {
         let raw = format!("[tts]\nbackend = '{old}'\nvoice = 'leah'\nqwen3_mode = 'base'");
         let cfg = KovaConfig::parse_file(&raw).unwrap();
         assert_eq!(cfg.output_mode, OutputMode::ChatOnly);
@@ -1241,7 +1300,37 @@ fn removed_voice_engines_require_a_new_choice_without_losing_settings() {
 }
 
 impl KovaConfig {
-    fn parse_file(raw: &str) -> Result<Self, toml::de::Error> {
+    pub fn gatekeeper_active(&self) -> bool {
+        self.ambient.mode.is_ambient() && self.dictation.mode != crate::dictation::Mode::Dictation
+    }
+
+    pub fn set_models_folder(&mut self, root: PathBuf) {
+        self.voice.kws_model_dir = root.join("kws");
+        self.voice.wake_word_model = root.join("hey_jarvis_v0.1.onnx");
+        self.voice.wake_mel_model = root.join("melspectrogram.onnx");
+        self.voice.wake_embedding_model = root.join("embedding_model.onnx");
+        self.voice.vad_model = root.join("silero_vad.onnx");
+        self.voice.stt_model_dir = root.join("parakeet");
+        self.ambient.speaker_model = root.join("wespeaker_en_voxceleb_resnet34_LM.onnx");
+        self.tts.orpheus_gguf = root.join("orpheus-3b-q4_k_m.gguf");
+        self.tts.snac_model = root.join("snac.onnx");
+        self.tts.models_dir = root;
+    }
+
+    pub fn make_portable(&mut self, paths: &KovaPaths) {
+        self.autostart = false;
+        self.panel.foreground_only = true;
+        self.set_models_folder(paths.models_dir());
+        self.ambient.dataset_dir = paths.default_dataset_dir();
+        for brain in std::iter::once(&mut self.brain).chain(self.inactive_brain.iter_mut()) {
+            brain.project_dir = if brain.connection_id.as_deref() == Some("@managed") {
+                paths.data_dir.join("managed/assistant")
+            } else {
+                paths.default_brain_project_dir()
+            };
+        }
+    }
+    pub fn parse_file(raw: &str) -> Result<Self, toml::de::Error> {
         match toml::from_str(raw) {
             Ok(cfg) => Ok(cfg),
             Err(err) => {
@@ -1252,7 +1341,7 @@ impl KovaConfig {
                 };
                 if !matches!(
                     tts.get("backend").and_then(toml::Value::as_str),
-                    Some("maya1" | "qwen3_tts")
+                    Some("maya1" | "qwen3_tts" | "fish_s2")
                 ) {
                     return Err(err);
                 }
@@ -1270,6 +1359,9 @@ impl KovaConfig {
         if !path.exists() {
             let mut config = Self::default();
             config.panel.setup_pending = true;
+            if paths.is_portable() {
+                config.make_portable(paths);
+            }
             return Ok(config);
         }
         let raw = fs::read_to_string(&path).map_err(|source| ConfigError::Io {
@@ -1277,6 +1369,9 @@ impl KovaConfig {
             source,
         })?;
         let mut cfg = Self::parse_file(&raw)?;
+        if paths.is_portable() {
+            cfg.make_portable(paths);
+        }
         for model in [
             &mut cfg.brain.model,
             &mut cfg.target.model,
@@ -1326,7 +1421,7 @@ impl KovaConfig {
         match self.ambient.mode {
             ListeningMode::WakeWord => false,
             ListeningMode::WakeWordFollowUp => true,
-            ListeningMode::AmbientShadow | ListeningMode::AmbientLive => {
+            ListeningMode::AmbientLive => {
                 self.ambient.allow_follow_ups
             }
         }

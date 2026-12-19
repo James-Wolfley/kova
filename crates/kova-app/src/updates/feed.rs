@@ -373,7 +373,6 @@ mod tests {
                 .success()
         );
         assert_eq!(digest(&exe)?, old);
-        assert!(!root.join("install-tts-engines.py").exists());
         Ok(())
     }
 

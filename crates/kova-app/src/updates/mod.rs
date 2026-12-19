@@ -64,7 +64,7 @@ fn copy_hash(input: impl Read, mut output: impl Write, size: u64) -> Result<Stri
         .collect())
 }
 
-fn digest(path: &Path) -> Result<String> {
+pub(crate) fn digest(path: &Path) -> Result<String> {
     let file = File::open(path)?;
     copy_hash(&file, std::io::sink(), file.metadata()?.len())
 }
@@ -127,7 +127,7 @@ pub struct Status {
 }
 
 // Set alongside the workspace version before building a public release.
-const NEW_INSTALL_CHANNEL: Channel = Channel::Dev;
+pub(crate) const NEW_INSTALL_CHANNEL: Channel = Channel::Dev;
 
 impl Default for Status {
     fn default() -> Self {

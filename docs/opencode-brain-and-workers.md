@@ -102,6 +102,10 @@ Support custom endpoints through OpenCode provider configuration. Refresh invent
 
 Legacy `dispatch_task` requires an explicit session, an eligible project default or `new_session=true`. It still adds reporting instructions for managed work. Separate creation and cancellation tools below remain proposals.
 
+Both send paths default to OpenCode's `steer` mode. An idle chat starts immediately. A busy worker sees corrections before its next model call. A running tool continues until it returns. Use `delivery: "queue"` for separate work that should wait. The `steered` and `queued` flags reflect whether the chat was busy at inspection. Resolve pending questions and approvals before sending an update.
+
+Kova saves each dispatch under its OpenCode inbox ID. Steered updates can share an execution outcome while keeping separate reports. `kova_context` returns the dispatch ID for `report_to_kova`. Kova checks message history before accepting reports and when recovering after a restart. Background notifications preserve ownership. A later Desktop prompt prevents its response from being used as a worker result. Each completion goes to the Brain with a stable message ID so a retry can safely repeat the request.
+
 ### First test: start without a session ID
 
 The December 17 baseline found the Kova development thread by title. The first 50 project results included 42 child sessions. Searching for "overlay margin" did not find the discussion. Title search cannot establish which chat contains a specific transcript or which tab is focused.

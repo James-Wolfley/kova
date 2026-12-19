@@ -13,7 +13,13 @@ Open the [downloads page](https://github.com/James-Wolfley/kova/releases) and lo
 | Windows 64-bit | `kova-windows-x64-vulkan.zip` | Right-click the ZIP, choose **Extract All**, then open **Kova** in the extracted folder. Keep the files together. |
 | Linux 64-bit | `kova-linux-x86_64` | Follow the [file manager steps](docs/alpha.md#linux-x64). This build requires glibc 2.44 or newer. |
 
-Kova needs the Vulkan loader to open. On Windows, install the latest graphics driver for your card. On Linux, install the Vulkan loader through your software manager. Dictation and Kokoro run on the CPU.
+Kova needs the Vulkan loader to open. On Windows, install the latest graphics driver for your card. On Linux, install the Vulkan loader through your software manager.
+
+On Linux, choose **Input model** during setup. **Review and install** downloads the selected recognizer for both dictation and voice commands. You can choose Parakeet Unified English, Nemotron 3.5 ASR, Parakeet v2, Parakeet v3 or Sherpa on CPU.
+
+Setup and Settings use the dedicated memory on the Vulkan voice device to recommend models. With integrated graphics or no detected dedicated GPU, Kova suggests Sherpa CPU and Kokoro. Linux suggests Parakeet Unified English at 2 GiB and adds Orpheus at 6 GiB. Windows uses Sherpa CPU and suggests Orpheus at 4 GiB. These are estimates. You can change either voice, and upgrades keep your choices.
+
+To switch later, open **Listening → Speech recognition**. Select an installed model to use it immediately. For a new model, choose **Install model**, then **Use model** when the download finishes. **Auto** tries Vulkan first and falls back to CPU.
 
 Windows may show an unknown publisher warning. [Check your download](docs/alpha.md#windows-x64) before opening it. Leave your security settings on.
 
@@ -21,7 +27,7 @@ Windows may show an unknown publisher warning. [Check your download](docs/alpha.
 
 Choose **Dictation only** in setup, pick your microphone and install the listening models. Choose **Both** to keep the wake word for your assistant and use a shortcut for dictation.
 
-1. In **Dictation**, record a shortcut that another app isn't using. Press it once to start. In Dictation only, you can also say your wake word. With Sherpa KWS and wake word listening, turn on **Recording → Start dictation by voice** in any mode. Say "start typing", "take a note", "start dictation" or "begin dictation" and wait for the pill. This skips the assistant.
+1. In **Dictation**, choose **Kova mode** and record a shortcut that another app isn't using. Press it once to start. Select **Clear** to remove the shortcut. In Dictation only, you can also say your wake word. With Sherpa KWS, turn on **Recording → Start and stop dictation by voice** in any listening mode. Say "start typing", "take a note", "start dictation" or "begin dictation" and wait for the pill. This skips the assistant.
 2. Speak naturally. Say "new paragraph" for a break, "stop dictation" to finish or "cancel dictation" to discard. **Dictate raw** skips cleanup and signatures.
 3. Paste the result from your clipboard or choose **Keep in Kova** to leave your clipboard unchanged. **Paste** sends a paste shortcut to the original window on Windows, Hyprland and supported X11 desktops. Start with the field focused. If you switch windows, dictate multiple lines or use a recognized terminal, paste manually.
 
@@ -29,7 +35,7 @@ Choose **Dictation only** in setup, pick your microphone and install the listeni
 
 Change your microphone or speaker in **System → Audio devices**. **Test dictation** keeps the result in Kova even when you normally paste into another app.
 
-The pill shows up to three lines and scrolls as you speak. Turn on **Dictation → Recording → Preview diagnostics** to see how often live text changes earlier words. Counts reset with each recording. The diagnostic log excludes your words and audio.
+The pill shows up to three lines and scrolls as you speak. Turn on **System → Diagnostics → Preview diagnostics** to see how often live text changes earlier words. Counts reset with each recording. The diagnostic log excludes your words and audio.
 
 In **Dictation → Recording**, edit the lists for starting, stopping, canceling and deleting the last sentence. Separate phrases with commas and select **Save** beside each list. For example, use "stop dictation, finish dictation, stop typing" to finish. Say "scratch that" between pauses to delete the last sentence. Choose distinct start phrases that don't include your assistant wake word.
 
@@ -56,6 +62,12 @@ Under **Voice preview**, choose what you want to check:
 - **Test speed** checks the selected local voice silently. Kova tries six samples and tells you whether the voice can keep up. At 2×, it takes one second to prepare two seconds of speech. Select **Stop test** to cancel.
 
 To hear answers during a conversation, turn on spoken replies. To change how long Kova waits for a follow-up, open **Listening**.
+
+Choose **Wake word** for a phrase before each request, **Wake word + follow-ups** for a short reply window, or **Always-on assistant** to let Gatekeeper decide when you're addressing Kova.
+
+Choose **Both** in Dictation to keep assistant listening and dictation shortcuts available together. While dictating, you can say Kova's name or dictate a question without starting an assistant request. Starting dictation closes the follow-up window and discards pending voice decisions. Stop or cancel to resume listening. Work already sent to the Brain continues.
+
+**System → Diagnostics → Record diagnostics** controls preview statistics, listening activity history, the Gatekeeper dataset and local development wake replay. Turning it off preserves each choice and existing recordings. Regular service logs continue. Diagnostics never change listening, replies or dictation.
 
 ## Stay in control
 

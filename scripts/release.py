@@ -169,7 +169,7 @@ def check_contents(path, markers, pin=None, version=None, target=None):
 
 
 def check_windows(path, version, pin, markers):
-    required = {"kova.exe", "windows.md", "install-tts-engines.py", *package.RUNTIME, *package.TEXT_LIMITS}
+    required = {"kova.exe", "windows.md", *package.RUNTIME, *package.TEXT_LIMITS}
     with path.open("rb") as src:
         header = src.read(4)
         src.seek(-22, 2)
@@ -202,8 +202,6 @@ def check_windows(path, version, pin, markers):
                     raise ValueError("Wrong bundled license")
                 if file.name == "windows.md" and file.read_bytes() != (ROOT / "docs/windows.md").read_bytes():
                     raise ValueError("Wrong bundled documentation")
-                if file.name == "install-tts-engines.py" and file.read_bytes() != (ROOT / "scripts" / file.name).read_bytes():
-                    raise ValueError("Wrong bundled speech installer")
         pins = inventory("windows", ROOT / "target/native/windows/SHA256SUMS")
         for name in package.RUNTIME:
             if digest(root / name) != pins[name]:

@@ -199,7 +199,14 @@ impl UiState {
                         self.tasks.drafts.remove(handle);
                     }
                     self.panel.notice_due = None;
-                    self.notice = Some(("Message sent.".into(), false));
+                    let message = if data["queued"] == true {
+                        "Message queued after the current request."
+                    } else if data["steered"] == true {
+                        "Update sent for the worker's next model call."
+                    } else {
+                        "Message sent."
+                    };
+                    self.notice = Some((message.into(), false));
                 } else {
                     self.refresh_attachments();
                 }

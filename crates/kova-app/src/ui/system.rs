@@ -1,4 +1,5 @@
 use super::*;
+#[cfg(not(target_os = "linux"))]
 use kova_core::dictation::Mode;
 use kova_core::{KovaConfig, config::PanelPreferences};
 use serde_json::{Value, json};
@@ -10,6 +11,8 @@ use std::{
 
 #[derive(serde::Serialize, serde::Deserialize)]
 struct Backup {
+    #[serde(default)]
+    history: Option<Vec<ChatEntry>>,
     version: u8,
     preferences: Value,
     vocabulary: Option<Vec<VocabEntry>>,
@@ -20,9 +23,26 @@ const PORTABLE: &[(&str, &[&str])] = &[
     (
         "dictation",
         &[
-            "mode", "destination", "continuous", "wake", "formatting", "symbols",
-            "fillers", "history_days", "stop_phrase", "live_text",
-            "signature", "signature_text", "signature_same_line", "keep_clipboard", "send_phrase",
+            "mode",
+            "destination",
+            "continuous",
+            "wake",
+            "formatting",
+            "symbols",
+            "start_by_voice",
+            "start_phrases",
+            "cancel_phrases",
+            "delete_phrases",
+            "preview_stats",
+            "fillers",
+            "history_days",
+            "stop_phrase",
+            "live_text",
+            "signature",
+            "signature_text",
+            "signature_same_line",
+            "keep_clipboard",
+            "send_phrase",
         ],
     ),
     (
@@ -59,6 +79,9 @@ const PORTABLE: &[(&str, &[&str])] = &[
         "ambient",
         &[
             "mode",
+            "diagnostics_enabled",
+            "record_activity",
+            "wake_replay",
             "address_phrases",
             "allow_follow_ups",
             "follow_up_window_secs",
@@ -81,11 +104,6 @@ const PORTABLE: &[(&str, &[&str])] = &[
             "custom_persona",
             "kokoro_voice",
             "kokoro_speed",
-            "fish_quant",
-            "fish_temperature",
-            "fish_playback_mode",
-            "fish_top_p",
-            "fish_top_k",
             "remote_speed",
             "remote_format",
         ],
@@ -127,7 +145,143 @@ fn transfer(target: &mut Value, source: &Value, section: Option<&str>) {
             }
         }
     }
+    if section.is_none_or(|s| s == "tts" || s.is_empty())
+        && matches!(
+            source["tts"]["backend"].as_str(),
+            Some("maya1" | "qwen3_tts" | "fish_s2")
+        )
+    {
+        if let Some(tts) = target.get_mut("tts").and_then(Value::as_object_mut) {
+            tts.remove("backend");
+        }
+        target["output_mode"] = json!(OutputMode::ChatOnly);
+    }
 }
+fn read_backup(path: &Path) -> anyhow::Result<Backup> {
+    let folder = path.join("config.toml");
+    anyhow::ensure!(path.exists(), "That path doesn't exist or can't be opened.");
+    let from_folder = path.is_dir() || path.file_name().is_some_and(|f| f == "config.toml");
+    let path = if path.is_dir() {
+        folder.as_path()
+    } else {
+        path
+    };
+    anyhow::ensure!(path.is_file(), "This folder has no config.toml file.");
+    anyhow::ensure!(
+        path.metadata()?.len() <= 128 * 1024 * 1024,
+        "The backup exceeds 128 MiB."
+    );
+    let bytes = fs::read(path)?;
+    let backup: Backup = if from_folder || bytes.starts_with(b"PK") {
+        // Read one bounded entry in memory. A restore never extracts paths or imports server credentials.
+        let mut raw=String::new();
+        if from_folder {
+            raw = String::from_utf8(bytes)
+                .map_err(|_| anyhow::anyhow!("The config.toml file isn't readable text."))?;
+        } else {
+            let mut zip = zip::ZipArchive::new(std::io::Cursor::new(bytes))
+                .map_err(|_| anyhow::anyhow!("The ZIP is damaged or incomplete."))?;
+            let portable = zip.index_for_name("backup.json").is_some();
+            anyhow::ensure!(
+                portable || zip.index_for_name("config.toml").is_some(),
+                "The ZIP has no backup.json or config.toml at the top level."
+            );
+            zip.by_name(if portable {
+                "backup.json"
+            } else {
+                "config.toml"
+            })?
+            .take(64 * 1024 * 1024 + 1)
+            .read_to_string(&mut raw)?;
+            anyhow::ensure!(raw.len() <= 64 * 1024 * 1024, "Settings backup too large.");
+            if portable {
+                let b: Backup = serde_json::from_str(&raw)
+                    .map_err(|_| anyhow::anyhow!("The ZIP contains invalid Kova backup data."))?;
+                anyhow::ensure!(b.version == 1, "Unknown settings version.");
+                return Ok(b);
+            }
+        }
+        anyhow::ensure!(raw.len() <= 64 * 1024 * 1024, "Settings backup too large.");
+        anyhow::ensure!(
+            raw.lines().any(|l| matches!(
+                l.trim(),
+                "[panel]" | "[dictation]" | "[brain]" | "[voice]" | "[tts]"
+            )),
+            "The config.toml file has no recognizable Kova settings."
+        );
+        let cfg =
+            KovaConfig::parse_file(&raw).map_err(|_| anyhow::anyhow!("Invalid Kova settings."))?;
+        Backup {
+            version: 1,
+            preferences: serde_json::to_value(&cfg)?,
+            vocabulary: Some(cfg.vocabulary),
+            skills: vec![],
+            history: None,
+        }
+    } else {
+        serde_json::from_slice(&bytes)
+            .map_err(|_| anyhow::anyhow!("This file isn't a readable Kova backup."))?
+    };
+    anyhow::ensure!(backup.version == 1, "Unsupported backup version.");
+    Ok(backup)
+}
+
+fn write_backup(path: &Path, b: &Backup) -> anyhow::Result<()> {
+    use std::io::Write;
+    let bytes = serde_json::to_vec(b)?;
+    anyhow::ensure!(bytes.len() <= 64 * 1024 * 1024, "Backup exceeds 64 MiB.");
+    let mut file = tempfile::NamedTempFile::new_in(path.parent().unwrap_or(Path::new(".")))?;
+    let mut zip = zip::ZipWriter::new(file.as_file_mut());
+    zip.start_file(
+        "backup.json",
+        zip::write::SimpleFileOptions::default().unix_permissions(0o600),
+    )?;
+    zip.write_all(&bytes)?;
+    zip.finish()?.sync_all()?;
+    anyhow::ensure!(
+        serde_json::to_vec(&read_backup(file.path())?)? == bytes,
+        "Could not verify the backup."
+    );
+    file.persist(path)?;
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn import_setup(s: &mut UiState, path: &std::path::Path) -> anyhow::Result<()> {
+    let backup = read_backup(path)?;
+    anyhow::ensure!(
+        backup
+            .preferences
+            .as_object()
+            .is_some_and(|p| !p.is_empty()),
+        "Choose a backup containing settings. Restore chat-only backups in Preferences."
+    );
+    anyhow::ensure!(
+        backup
+            .history
+            .iter()
+            .flatten()
+            .all(|e| e.attachments.is_empty()),
+        "Only text chat can be restored."
+    );
+    let mut current = serde_json::to_value(&s.snapshot.config)?;
+    for section in ["dictation", "voice", "tts", ""] {
+        transfer(&mut current, &backup.preferences, Some(section));
+    }
+    let mut config:KovaConfig=serde_json::from_value(current)
+        .map_err(|_|anyhow::anyhow!("These settings are incompatible with Kova."))?;
+    config.voice.clamp();
+    config.tts.clamp();
+    if let Some(terms) = backup.vocabulary {
+        config.vocabulary = terms;
+    }
+    s.snapshot.config = config;
+    s.draft.mode_chosen = true;
+    s.draft.imported = true;
+    s.draft.history = backup.history;
+    Ok(())
+}
+
 fn apply_preferences(
     s: &mut UiState,
     data: &Value,
@@ -174,19 +328,179 @@ fn apply_preferences(
         .map_err(|_| anyhow::anyhow!("Daemon disconnected"))?;
     Ok(())
 }
+#[test]
+fn local_chat_and_settings_can_be_restored_independently() -> anyhow::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let path = tmp.path().join("combined.zip");
+    let entry = ChatEntry {
+        id: "example".into(),
+        timestamp_ms: 7,
+        role: TurnRole::User,
+        title: None,
+        markdown: "hello".into(),
+        attachments: vec![],
+        tools_used: vec![],
+        spoken: false,
+    };
+    let backup = Backup {
+        history: Some(vec![entry.clone()]),
+        version: 1,
+        preferences: json!({"voice":{"cue_volume":11}}),
+        vocabulary: None,
+        skills: vec![],
+    };
+    write_backup(&path, &backup)?;
+    for (settings, chat) in [(true, false), (false, true), (true, true)] {
+        let mut s = UiState::default();
+        s.panel.system.exclude_settings = !settings;
+        s.panel.system.include_chat = chat;
+        review_backup(&mut s, &path)?;
+        let data = s.panel.system.pending.unwrap();
+        assert_eq!(data.preferences.get("voice").is_some(), settings);
+        assert_eq!(data.history, chat.then(|| vec![entry.clone()]));
+    }
+    let log = tmp.path().join("chat.jsonl");
+    crate::daemon::replace_chat_log(&log, &[entry.clone()])?;
+    assert_eq!(
+        serde_json::from_str::<ChatEntry>(&fs::read_to_string(log)?)?,
+        entry
+    );
+    Ok(())
+}
+
+pub(super) fn source_picker(k: &Kit, select: fn(&mut UiState, TextEdit)) -> El {
+    Button::new("Browse…")
+        .on_press(move |_: &mut UiState, tx: &mut Tx| {
+            let opts = FileDialogOptions::default()
+                .filter("Kova backup ZIP or config.toml", &["zip", "toml"])
+                .allow_directories(true);
+            tx.open_file(opts, move |s: &mut UiState, r, _| {
+                dialog(s, r, |s, path| {
+                    select(s, TextEdit::new(path.to_string_lossy()));
+                    Ok(())
+                })
+            })
+        })
+        .build(k)
+        .key("browse-settings")
+}
+
+pub(super) fn source_hint(error: Option<&str>, ready: bool, k: &Kit) -> El {
+    let help =
+        "Browse for a Kova backup ZIP or config.toml, or paste the folder containing config.toml.";
+    if let Some(reason) = error {
+        text(format!("{reason} {help}"))
+            .font(k.ty.caption())
+            .color(k.c.danger.fg)
+            .wrap()
+            .key("settings-path-error")
+    } else {
+        hint(
+            if ready {
+                "Settings ready. Kova skips completed steps."
+            } else {
+                help
+            },
+            k,
+        )
+    }
+}
+
+fn check_restore(s: &mut UiState, input: TextEdit) {
+    let path = Path::new(input.text.trim());
+    s.panel.system.pending = None;
+    let error = if input.text.trim().is_empty() {
+        None
+    } else {
+        review_backup(s, path).err().map(|e| e.to_string())
+    };
+    s.panel.system.restore_error = error;
+    s.panel.system.restore_path = input;
+}
+
+fn recheck_restore(s: &mut UiState) {
+    let input = std::mem::take(&mut s.panel.system.restore_path);
+    check_restore(s, input);
+}
+
+fn review_backup(s: &mut UiState, path: &Path) -> anyhow::Result<()> {
+    let sys = &mut s.panel.system;
+    sys.pending = None;
+    let mut backup = read_backup(path)?;
+    if !sys.exclude_settings
+        && backup
+            .preferences
+            .as_object()
+            .is_some_and(|p| !p.is_empty())
+    {
+        let mut current = serde_json::to_value(&s.snapshot.config)?;
+        transfer(&mut current, &backup.preferences, None);
+        serde_json::from_value::<KovaConfig>(current)
+            .map_err(|_| anyhow::anyhow!("These settings are incompatible with Kova."))?;
+    }
+    if !sys.include_chat {
+        backup.history = None;
+    }
+    if sys.exclude_settings {
+        backup.preferences = json!({});
+        backup.vocabulary = None;
+        backup.skills.clear();
+    }
+    anyhow::ensure!(
+        backup
+            .preferences
+            .as_object()
+            .is_some_and(|p| !p.is_empty())
+            || backup.history.is_some(),
+        "Select settings or local chat available in this backup."
+    );
+    anyhow::ensure!(
+        backup
+            .history
+            .iter()
+            .flatten()
+            .all(|e| e.attachments.is_empty()),
+        "Only text chat can be restored."
+    );
+    sys.pending = Some(backup);
+    Ok(())
+}
+
 pub(super) fn general_controls(state: &UiState, k: &Kit, mut page: El) -> El {
     let sys = &state.panel.system;
     let options = row()
         .flex_wrap()
         .gap(12.)
         .child(
+            Switch::new(!sys.exclude_settings)
+                .label("Settings")
+                .on_toggle(|s: &mut UiState| {
+                    s.panel.system.pending = None;
+                    s.panel.system.exclude_settings ^= true;
+                    recheck_restore(s);
+                })
+                .build(k),
+        )
+        .child(
+            Switch::new(sys.include_chat)
+                .label("Local chat text")
+                .on_toggle(|s: &mut UiState| {
+                    s.panel.system.pending = None;
+                    s.panel.system.include_chat ^= true;
+                    recheck_restore(s);
+                })
+                .build(k),
+        )
+        .child(
             Switch::new(sys.backup_vocab)
+                .disabled(sys.exclude_settings)
                 .label("Include vocabulary")
                 .on_toggle(|s: &mut UiState| s.panel.system.backup_vocab ^= true)
                 .build(k),
         )
         .child(
             Switch::new(sys.backup_skills)
+                .disabled(sys.exclude_settings)
                 .label("Include enabled personal skills")
                 .on_toggle(|s: &mut UiState| s.panel.system.backup_skills ^= true)
                 .build(k),
@@ -196,65 +510,109 @@ pub(super) fn general_controls(state: &UiState, k: &Kit, mut page: El) -> El {
         .child(
             Button::new("Run setup")
                 .on_press(|s: &mut UiState| {
+                    #[cfg(target_os="linux")]
+                    onboarding::reopen(s);
+                    #[cfg(not(target_os="linux"))]
+                    {
                     s.check_system(false);
                     s.panel.wizard = Some(0);
+                    }
                 })
                 .build(k),
         )
         .child(
-            Button::new("Export settings")
+            Button::new("Export ZIP")
+                .disabled(sys.exclude_settings && !sys.include_chat)
                 .on_press(|_: &mut UiState, tx: &mut Tx| {
-                    tx.save_file(Default::default(), |s: &mut UiState, r, _| {
-                        dialog(s, r, |s, path| {
-                            let cfg = &s.snapshot.config;
-                            let mut preferences = json!({});
-                            transfer(&mut preferences, &serde_json::to_value(cfg)?, None);
-                            let backup = Backup {
-                                version: 1,
-                                preferences,
-                                vocabulary: s
-                                    .panel
-                                    .system
-                                    .backup_vocab
-                                    .then(|| cfg.vocabulary.clone()),
-                                skills: if s.panel.system.backup_skills {
-                                    Package::personal(cfg)?
+                    tx.save_file(
+                        FileDialogOptions {
+                            file_name: Some("Kova-backup.zip".into()),
+                            ..Default::default()
+                        },
+                        |s: &mut UiState, r, _| {
+                            dialog(s, r, |s, path| {
+                                let cfg = &s.snapshot.config;
+                                let mut preferences = json!({});
+                                let settings = !s.panel.system.exclude_settings;
+                                if settings {
+                                    transfer(&mut preferences, &serde_json::to_value(cfg)?, None);
+                                }
+                                let history = if s.panel.system.include_chat {
+                                    let log = KovaPaths::resolve().chat_log();
+                                    let mut entries = Vec::new();
+                                    if log.try_exists()? {
+                                        anyhow::ensure!(
+                                            log.metadata()?.len() <= 64 * 1024 * 1024,
+                                            "Chat exceeds 64 MiB."
+                                        );
+                                        for line in fs::read_to_string(log)?.lines() {
+                                            let mut entry: ChatEntry = serde_json::from_str(line)?;
+                                            entry.attachments.clear();
+                                            entries.push(entry);
+                                        }
+                                    }
+                                    Some(entries)
                                 } else {
-                                    vec![]
-                                },
-                            };
-                            fs::write(path, serde_json::to_vec(&backup)?)?;
-                            Ok(())
-                        })
-                    })
+                                    None
+                                };
+                                let backup = Backup {
+                                    history,
+                                    version: 1,
+                                    preferences,
+                                    vocabulary: (settings && s.panel.system.backup_vocab)
+                                        .then(|| cfg.vocabulary.clone()),
+                                    skills: if settings && s.panel.system.backup_skills {
+                                        Package::personal(cfg)?
+                                    } else {
+                                        vec![]
+                                    },
+                                };
+                                let mut output = path.to_owned();
+                                if output.extension().is_none() {
+                                    output.set_extension("zip");
+                                    anyhow::ensure!(
+                                        !output.exists(),
+                                        "Choose another name. That ZIP already exists."
+                                    );
+                                }
+                                write_backup(&output, &backup)?;
+                                s.notice = Some(("Backup saved and verified.".into(), false));
+                                Ok(())
+                            })
+                        },
+                    )
                 })
                 .build(k),
         )
         .child(
-            Button::new("Import settings")
-                .on_press(|_: &mut UiState, tx: &mut Tx| {
-                    tx.open_file(Default::default(), |s: &mut UiState, r, _| {
-                        dialog(s, r, |s, path| {
-                            anyhow::ensure!(
-                                path.metadata()?.len() <= 128 * 1024 * 1024,
-                                "Settings file exceeds 128 MB"
-                            );
-                            let backup: Backup = serde_json::from_slice(&fs::read(path)?)?;
-                            anyhow::ensure!(backup.version == 1, "Unknown settings version");
-                            s.panel.system.pending = Some(backup);
-                            Ok(())
-                        })
-                    })
-                })
-                .build(k),
+            Button::new(if sys.confirm == Some("chat") {
+                "Confirm clear local chat"
+            } else {
+                "Clear local chat"
+            })
+            .on_press(|s: &mut UiState| {
+                if s.panel.system.confirm == Some("chat") {
+                    s.panel.system.confirm = None;
+                    s.send(ControlRequest::ClearChat);
+                } else {
+                    s.panel.system.confirm = Some("chat");
+                }
+            })
+            .build(k),
         );
     page = page.child(section_card(
-        "Settings",
+        "Backup and restore",
         vec![
-            actions,
             options,
+            actions,
+            row().gap(6.).w_full()
+                .child(TextInput::new(&sys.restore_path).placeholder("Settings folder or backup ZIP")
+                    .on_edit(|s:&mut UiState| &mut s.panel.system.restore_path)
+                    .on_change(|s:&mut UiState,_|recheck_restore(s)).build(k).grow(1.).min_w(0.))
+                .child(source_picker(k,check_restore)),
+            source_hint(sys.restore_error.as_deref(),false,k),
             hint(
-                "Portable preferences only. Connections, credentials and device paths stay here.",
+                "Choose what to export or restore. ZIPs are unencrypted and exclude credentials, device paths and attachments. Clearing local chat leaves OpenCode sessions intact.",
                 k,
             ),
         ],
@@ -263,6 +621,12 @@ pub(super) fn general_controls(state: &UiState, k: &Kit, mut page: El) -> El {
     if let Some(b) = &sys.pending {
         let current = serde_json::to_value(&state.snapshot.config).unwrap_or_default();
         let mut changes = vec![];
+        if let Some(history) = &b.history {
+            changes.push(format!(
+                "Replace local chat with {} messages. OpenCode sessions stay unchanged.",
+                history.len()
+            ));
+        }
         for &(group, keys) in PORTABLE {
             for key in keys {
                 let path = if group.is_empty() {
@@ -294,15 +658,20 @@ pub(super) fn general_controls(state: &UiState, k: &Kit, mut page: El) -> El {
                         Button::new("Apply")
                             .on_press(|s: &mut UiState| {
                                 if let Some(b) = s.panel.system.pending.take() {
-                                    if let Err(err) = apply_preferences(
-                                        s,
-                                        &b.preferences,
-                                        None,
-                                        b.vocabulary,
-                                        &b.skills,
-                                    ) {
+                                    if b.preferences.as_object().is_some_and(|p| !p.is_empty())
+                                        && let Err(err) = apply_preferences(
+                                            s,
+                                            &b.preferences,
+                                            None,
+                                            b.vocabulary,
+                                            &b.skills,
+                                        )
+                                    {
                                         s.notice = Some((err.to_string(), true));
                                         return;
+                                    }
+                                    if let Some(entries) = b.history {
+                                        s.send(ControlRequest::RestoreChat { entries });
                                     }
                                 }
                             })
@@ -352,6 +721,10 @@ pub(super) fn general_controls(state: &UiState, k: &Kit, mut page: El) -> El {
 
 #[derive(Default)]
 pub(super) struct SystemState {
+    restore_path: TextEdit,
+    restore_error: Option<String>,
+    exclude_settings: bool,
+    include_chat: bool,
     mcp: TextEdit,
     mcp_synced: bool,
     recorders: HashMap<&'static str, ShortcutRecorderState>,
@@ -533,6 +906,11 @@ pub(super) struct Hardware {
     audio_ready: bool,
 }
 impl Hardware {
+    #[cfg(test)]
+    pub(super) fn test_gpu(bytes: u64) -> Self {
+        Self { gpu: Some(("Test GPU".into(), bytes)), disk: String::new(), audio_ready: true }
+    }
+
     pub fn detect() -> Self {
         let gpu = if kova_voice::HAS_ORPHEUS {
             kova_voice::voice_gpu()
@@ -620,7 +998,7 @@ fn health(state: &UiState, k: &Kit) -> El {
         .filter(|m| {
             [
                 "silero_vad",
-                "parakeet_stt",
+                snap.config.voice.stt_model.id(),
                 if snap.config.voice.wake_engine == WakeWordEngine::SherpaKws {
                     "kws"
                 } else {
@@ -661,15 +1039,12 @@ fn health(state: &UiState, k: &Kit) -> El {
 
 impl Hardware {
     pub(super) fn voice_summary(&self, state: &UiState) -> String {
-        let gpu = match &self.gpu {
-            Some((name, bytes)) => format!("{name} · {:.2} GiB dedicated VRAM.", *bytes as f64 / (1u64 << 30) as f64),
-            None => "Dedicated VRAM unconfirmed.".into(),
-        };
-        format!("{gpu} {}", recommendations::Advice::for_state(state).summary())
+        recommendations::Advice::for_state(state).summary()
     }
 }
 
 // Step IDs are shared with the setup, audio and voice controls.
+#[cfg(not(target_os = "linux"))]
 fn setup_route(mode: Mode) -> &'static [usize] {
     match mode {
         Mode::Dictation => &[0, 3, 7, 6],
@@ -678,6 +1053,7 @@ fn setup_route(mode: Mode) -> &'static [usize] {
     }
 }
 
+#[cfg(not(target_os = "linux"))]
 pub(super) fn wizard(state: &UiState, step: usize, k: &Kit, overlays: &mut Vec<El>) -> El {
     let mode = state.snapshot.config.dictation.mode;
     let route = setup_route(mode);
@@ -705,7 +1081,7 @@ pub(super) fn wizard(state: &UiState, step: usize, k: &Kit, overlays: &mut Vec<E
         0 => {
             let content = content.child(section_card("", vec![dictation::mode_row(state, k, overlays)], k));
             if mode == Mode::Dictation {
-                content.child(hint("You only need a microphone and the local listening models. You can add a voice later in Voice.", k))
+                content.child(hint("You only need a microphone and the local listening models. You can add a voice later in Assistant.", k))
             } else {
                 content.child(health(state, k)).child(
                     Button::new("Check again")
@@ -860,13 +1236,70 @@ pub(super) fn diagnostics(state: &UiState, k: &Kit, mut page: El) -> El {
         .find(|e| e.latency_ms > 0)
         .map(|e| e.latency_ms);
     let timing = |ms: Option<u64>| ms.map(|n| format!("{n} ms")).unwrap_or_else(|| "—".into());
-    page = page.child(health(state, k)).child(section_card(
+    let mut listening = vec![toggle(
+        "Record diagnostics",
+        if snap.config.ambient.diagnostics_enabled {
+            "Record the selected items below. Listening, replies and dictation work as usual."
+        } else {
+            "Recording is off. Your choices below are saved. Regular service logs continue."
+        },
+        snap.config.ambient.diagnostics_enabled,
+        |c, on| c.ambient.diagnostics_enabled = on,
+        k,
+    )];
+    listening.push(toggle(
+        "Preview diagnostics",
+        "Count live text revisions during dictation. The diagnostic log contains counts only.",
+        snap.config.dictation.preview_stats,
+        |c, v| c.dictation.preview_stats = v,
+        k,
+    ));
+    if snap.config.ambient.diagnostics_enabled && snap.config.dictation.preview_stats {
+        let stats = &snap.dictation.stats;
+        listening.push(hint(
+            &format!(
+                "{} updates · {} revisions · largest revision reached back {} words",
+                stats.updates, stats.revisions, stats.largest_backtrack
+            ),
+            k,
+        ));
+    }
+    if cfg!(feature = "local-dev") {
+        listening.push(toggle(
+            "Wake replay",
+            "Save up to 30 seconds of audio and a local transcript before each wake. Keep up to 200 clips for 72 hours.",
+            snap.config.ambient.wake_replay,
+            |c, on| c.ambient.wake_replay = on,
+            k,
+        ));
+    }
+    if snap.config.gatekeeper_active() {
+        listening.push(toggle(
+            "Listening activity history",
+            "Keep recent transcripts and Gatekeeper decisions in memory for this page.",
+            snap.config.ambient.record_activity,
+            |c, on| c.ambient.record_activity = on,
+            k,
+        ));
+        listening.push(toggle(
+            "Gatekeeper dataset",
+            "Save transcripts, recent context, voice match scores and decisions to local Parquet files until deleted.",
+            snap.config.ambient.dataset_logging_enabled,
+            |c, on| c.ambient.dataset_logging_enabled = on,
+            k,
+        ));
+    }
+    let gate_time = if snap.config.gatekeeper_active() {
+        format!("   ·   Gatekeeper {}", timing(gate))
+    } else { String::new() };
+    page = page.child(section_card("Listening diagnostics", listening, k))
+        .child(health(state, k)).child(section_card(
         "Last measured latency",
         vec![hint(
             &format!(
-                "Transcription {}   ·   Gatekeeper {}   ·   Brain {}   ·   Speech {}",
+                "Transcription {}{}   ·   Brain {}   ·   Speech {}",
                 timing(snap.timings.transcription),
-                timing(gate),
+                gate_time,
                 timing(snap.timings.brain),
                 timing(snap.timings.speech)
             ),
@@ -917,6 +1350,18 @@ pub(super) fn diagnostics(state: &UiState, k: &Kit, mut page: El) -> El {
     ))
 }
 
+fn save_shortcut(s: &mut UiState, id: &'static str, value: Option<String>) {
+    let mut config = s.snapshot.config.clone();
+    if id == "overlay" {
+        config.overlay.toggle_hotkey = value;
+    } else if let Some(v) = value {
+        config.panel.shortcuts.insert(id.into(), v);
+    } else {
+        config.panel.shortcuts.remove(id);
+    }
+    s.send(ControlRequest::UpdateConfig { config });
+}
+
 pub(super) fn shortcut_row(state: &UiState, id: &'static str, label: &str, k: &Kit) -> El {
     let fallback = ShortcutRecorderState::new(None);
     let rec = state.panel.system.recorders.get(id).unwrap_or(&fallback);
@@ -930,7 +1375,7 @@ pub(super) fn shortcut_row(state: &UiState, id: &'static str, label: &str, k: &K
     .label(label)
     .width(208.)
     .on_change(move |s: &mut UiState, shortcut, _| {
-        let mut config = s.snapshot.config.clone();
+        let config = &s.snapshot.config;
         let value = shortcut.map(|x| x.to_string());
         if let Some(v) = &value {
             if config
@@ -945,23 +1390,30 @@ pub(super) fn shortcut_row(state: &UiState, id: &'static str, label: &str, k: &K
                 return Err(rune::ShortcutError::Conflict);
             }
         }
-        if id == "overlay" {
-            config.overlay.toggle_hotkey = value;
-        } else if let Some(v) = value {
-            config.panel.shortcuts.insert(id.into(), v);
-        } else {
-            config.panel.shortcuts.remove(id);
-        }
-        s.send(ControlRequest::UpdateConfig { config });
+        save_shortcut(s, id, value);
         Ok(())
     })
     .build(k);
-    setting_row(
-        label,
-        "",
-        record.help("Record a shortcut. Backspace clears it."),
-        k,
-    )
+    let cfg = &state.snapshot.config;
+    let assigned = if id == "overlay" {
+        cfg.overlay.toggle_hotkey.is_some()
+    } else {
+        cfg.panel.shortcuts.contains_key(id)
+    };
+    let mut controls = row().gap(6.).center_y()
+        .child(record.help("Record a shortcut. Backspace clears it."));
+    if assigned {
+        controls = controls.child(
+            Button::new("Clear")
+                .on_press(move |s: &mut UiState| {
+                    s.panel.system.recorders.insert(id, ShortcutRecorderState::new(None));
+                    save_shortcut(s, id, None);
+                })
+                .build(k)
+                .key(format!("clear-hotkey-{id}")),
+        );
+    }
+    setting_row(label, "", controls, k)
 }
 pub(super) fn shortcuts_page(state: &UiState, k: &Kit, page: El) -> El {
     let mut rows: Vec<_> = KEYS
@@ -1040,13 +1492,6 @@ pub(super) fn privacy_storage(state: &UiState, k: &Kit, page: El) -> El {
     let mut rows = vec![
         hint(
             "Clearing local history removes the transcript. OpenCode sessions and cached attachment files are separate.",
-            k,
-        ),
-        toggle(
-            "Record training data",
-            "Store ambient transcripts and decisions locally for training.",
-            amb.dataset_logging_enabled,
-            |c, v| c.ambient.dataset_logging_enabled = v,
             k,
         ),
     ];
@@ -1131,19 +1576,6 @@ pub(super) fn advanced_controls(state: &UiState, k: &Kit, page: El) -> El {
                             })
                             .build(k),
                     ),
-                k,
-            ),
-            toggle(
-                "Ambient testing",
-                "Log listening decisions without responding.",
-                state.snapshot.config.ambient.mode == ListeningMode::AmbientShadow,
-                |c, on| {
-                    c.ambient.mode = if on {
-                        ListeningMode::AmbientShadow
-                    } else {
-                        ListeningMode::WakeWord
-                    }
-                },
                 k,
             ),
         ],
@@ -1345,10 +1777,6 @@ const FEATURES: &[(&str, &[&str])] = &[
     ("Speaker recognition", &["wespeaker"]),
     ("Kokoro", &["kokoro"]),
     ("Orpheus", &["orpheus", "snac"]),
-    ("Fish S2 · Q4", &["fish_s2_q4_k_m", "fish_s2_tokenizer"]),
-    ("Fish S2 · Q5", &["fish_s2_q5_k_m", "fish_s2_tokenizer"]),
-    ("Fish S2 · Q6", &["fish_s2_q6_k", "fish_s2_tokenizer"]),
-    ("Fish S2 · Q8", &["fish_s2_q8_0", "fish_s2_tokenizer"]),
 ];
 pub(super) fn voice_installer(state: &UiState, k: &Kit) -> El {
     let alternative =
@@ -1376,22 +1804,17 @@ fn feature_rows(state: &UiState, k: &Kit, features: &'static [(&str, &[&str])]) 
         ),
         k,
     )];
-    rows.push(setting_row(
-        "Model licenses",
-        "Review the terms before downloading. The pretrained openWakeWord models are for noncommercial use. Orpheus: Built with Llama. Fish S2: Built with Fish Audio.",
-        Button::new("Licenses")
-            .on_press(|_: &mut UiState| open_external_url(MODEL_LICENSES))
-            .build(k),
-        k,
-    ));
-    for &(label, ids) in features {
+    for &(label, deps) in features {
+        let ids: Vec<_> = deps.iter().map(|&id| {
+            if id == "parakeet_stt" { snap.config.voice.stt_model.id() } else { id }
+        }).collect();
         let mut bytes = 0;
         let mut done = 0;
         let mut missing = vec![];
         let mut active = vec![];
         let mut details = vec![];
         let mut error = None;
-        for id in ids {
+        for id in &ids {
             let Some(m) = snap.models.iter().find(|m| m.id == *id) else {
                 continue;
             };
@@ -1424,23 +1847,19 @@ fn feature_rows(state: &UiState, k: &Kit, features: &'static [(&str, &[&str])]) 
             continue;
         }
         let installed = missing.is_empty();
-        let manual = kova_core::find_model_spec(ids[0]).is_some_and(|s| s.manual_only());
         let running = !active.is_empty()
             && (active.iter().any(|id| id == ids[0]) || !missing.iter().any(|id| id == ids[0]));
         let mut status = if installed {
             "Installed".into()
-        } else if manual {
-            format!("Manual setup · {} · See Voice for instructions", human_bytes(bytes))
         } else if running {
             format!("{} / {}", human_bytes(done), human_bytes(bytes))
         } else {
             format!("{} to download", human_bytes(bytes))
         };
         let tier = match ids[0] {
-            "kokoro" => advice.label(TtsBackendKind::Kokoro, snap.config.tts.fish_quant),
-            "orpheus" => advice.label(TtsBackendKind::Orpheus, snap.config.tts.fish_quant),
-            id => id.strip_prefix("fish_s2_").and_then(FishS2Quant::parse)
-                .map_or("", |q| advice.label(TtsBackendKind::FishS2, q)),
+            "kokoro" => advice.label(TtsBackendKind::Kokoro),
+            "orpheus" => advice.label(TtsBackendKind::Orpheus),
+            _ => "",
         };
         if !tier.is_empty() {
             status.push_str(&format!(" · {tier}"));
@@ -1465,9 +1884,7 @@ fn feature_rows(state: &UiState, k: &Kit, features: &'static [(&str, &[&str])]) 
                     .build(k),
             )
             .child(
-                Button::new(if manual {
-                    "View files"
-                } else if installed {
+                Button::new(if installed {
                     "Remove"
                 } else if running {
                     "Cancel"
@@ -1475,11 +1892,9 @@ fn feature_rows(state: &UiState, k: &Kit, features: &'static [(&str, &[&str])]) 
                     "Install"
                 })
                 .on_press(move |s: &mut UiState| {
-                    if manual {
-                        open_external_url(FISH_FILES);
-                    } else if installed {
+                    if installed {
                         // Remove the unique model first. Keep dependencies while another variant is installed or downloading.
-                        for &id in ids {
+                        for &id in &ids {
                             if dependency_in_use(&s.snapshot, label, id) {
                                 continue;
                             }
@@ -1515,6 +1930,7 @@ fn feature_rows(state: &UiState, k: &Kit, features: &'static [(&str, &[&str])]) 
 }
 
 fn dependency_in_use(snap: &RuntimeSnapshot, label: &str, id: &str) -> bool {
+    let id = if id == snap.config.voice.stt_model.id() { "parakeet_stt" } else { id };
     FEATURES.iter().any(|&(other, deps)| {
         other != label
             && deps.contains(&id)
@@ -1600,39 +2016,19 @@ mod tests {
     #[test]
     fn voice_recommendations_render_without_switching_engines() {
         for dark in [true, false] {
-            let mut state = preview_state(NavPage::Voice);
+            let mut state = preview_state(NavPage::Assistant);
             state.snapshot.config.tts.backend = TtsBackendKind::Kokoro;
-            state.snapshot.native_engines.s2_installed = true;
-            state.panel.system.hardware = Some(Hardware {
-                gpu: Some(("Test GPU".into(), 8 << 30)),
-                disk: String::new(),
-                audio_ready: true,
-            });
+            state.panel.system.hardware = Some(Hardware::test_gpu(8 << 30));
             let mut rt = rune::Runtime::new(state, view, (890., 530.), rune::Env::new(dark, 1.0));
             rt.frame(0.);
             assert!(rt.find("voice-recommendation").is_some());
             assert_eq!(rt.state.snapshot.config.tts.backend, TtsBackendKind::Kokoro);
-            assert!(recommendations::Advice::for_state(&rt.state).summary().contains("Fish S2 Q8_0"));
-        }
-    }
-
-    #[test]
-    fn shared_tokenizer_survives_removing_a_fish_quantization() {
-        let mut snap = preview_state(NavPage::Models).snapshot;
-        let tokenizer = "fish_s2_tokenizer";
-        for m in &mut snap.models {
-            m.installed = matches!(
-                m.id.as_str(),
-                "fish_s2_q4_k_m" | "fish_s2_q5_k_m" | "fish_s2_tokenizer"
+            assert!(
+                recommendations::Advice::for_state(&rt.state)
+                    .summary()
+                    .contains("Orpheus")
             );
         }
-        assert!(dependency_in_use(&snap, "Fish S2 · Q4", tokenizer));
-        snap.models
-            .iter_mut()
-            .find(|m| m.id == "fish_s2_q5_k_m")
-            .unwrap()
-            .installed = false;
-        assert!(!dependency_in_use(&snap, "Fish S2 · Q4", tokenizer));
     }
 
     #[test]

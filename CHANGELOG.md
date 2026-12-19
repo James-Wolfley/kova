@@ -4,6 +4,56 @@ This changelog tracks changes after [v0.1.0](https://github.com/James-Wolfley/ko
 
 ## Unreleased
 
+## [0.3.0](https://github.com/James-Wolfley/kova/releases/tag/v0.3.0) · Dev · 2026-12-19
+
+- Dictation takes priority over Always-on assistant. Starting dictation closes follow-ups and drops pending voice requests. Listening resumes when you finish or cancel.
+- Windows setup now points to Assistant for voice settings.
+- Linux release notices include the licenses for transcribe.cpp, ggml, miniz and Silero VAD.
+
+- Start dictation by voice in Always-on assistant with Sherpa KWS. Assigned shortcuts now have a Clear button.
+
+- Renamed Ambient listening to Always-on assistant. Removed quiet testing so voice requests work normally. System > Diagnostics has one recording switch and separate controls for preview statistics, listening history, the Gatekeeper dataset and local development wake replay.
+- One Match my voice switch covers wake phrases and always-on speech. Gatekeeper settings appear only when the always-on assistant can use them.
+
+- Continuous dictation can double-check a short, misheard "scratch that" against the previous phrase and the keyword detector. Raw dictation skips this check.
+
+- Scroll up in the overlay without new replies pulling you back down. Dismiss hides the assistant until the next turn. Cancel stops the current response or discards active dictation.
+
+- Setup and Settings recommend models based on dedicated GPU memory. Fresh installs select Orpheus when there is room for it alongside speech recognition. Integrated graphics default to Sherpa CPU and Kokoro. Upgrades keep your choices.
+- On Linux, choose Parakeet Unified English, Nemotron 3.5 ASR, Parakeet v2, Parakeet v3 or Sherpa CPU during setup or in Listening.
+- Local developer builds can save the last 30 seconds of microphone audio and a transcript after a successful wake. Public builds leave this recorder out.
+- Assistant brings personality, voice and OpenCode settings together. Choose Default, Concise, Warm, Playful or Custom for both chat and spoken replies. Previous personalities stay active until you change them.
+- On Linux, Kova boosts quiet echo-cancelled audio for Sherpa wake words and dictation start phrases. Microphone volume and recorded speech stay unchanged.
+- In continuous dictation, pause about a second before and after "scratch that" to delete the last sentence. Stop, cancel and send phrases still wait for the full pause.
+- Find licenses and credits on the About page, just above Privacy in the sidebar.
+- Kova now flags repeated checks that show no worker progress and tells the Brain to wait for automatic updates. Voice settings guidance distinguishes sending dictation always, only with a phrase, or never.
+- Adjust pause tolerance and maximum recording time by voice or in the Control Panel. Wake commands and Assistant mode have separate settings that take effect immediately.
+- Wake-word commands and follow-ups now go straight to the Brain after local stop and sign-off checks. Only Assistant mode uses Gatekeeper.
+- Kova and active workers can inspect recent Kova diagnostic events without asking you to copy logs. The tool filters out transcript fields and private error details.
+- Ask Kova to change Control Panel preferences, select a voice, install models and check download progress.
+- Corrections sent by voice or from Tasks reach a busy worker before its next model call. Ask Kova to queue separate work for later.
+- Kova tracks each assignment separately across background notifications and restarts, even when several share a chat.
+- Kova remembers dispatched work across restarts, checks for missed results after reconnecting and retries completion notices until the Brain accepts them.
+- The overlay fits the latest interaction. Scroll up for earlier messages without making the overlay taller.
+- You can now ask Kova to match your voice before waking or starting dictation by voice. This uses your local voice samples and is off by default.
+- New installs play a chime when recording starts and stops. Linux also turns on PipeWire echo cancellation. Your saved choices stay the same.
+- New setups use your Brain server and model for Gatekeeper. You can choose a different model or keep the checks local.
+
+- Browse for a backup ZIP or config.toml, or paste a settings folder. Kova checks the path as you edit it.
+- Try your own words with installed voices. Expressive speech appears once Orpheus is installed. The retired speech engine and voice cloning have been removed for licensing reasons.
+- Monkey Speak now applies to chat and spoken explanations. The overlay shows your words, marks the message sent and reveals Kova's reply section by section.
+
+- Install Kova in your Linux applications menu or keep it portable beside its KovaData folder. Installed copies can use separate folders for the app, settings, models and chat.
+- Restore preferences from a settings folder or ZIP. Back up local chat text separately or include it with your settings.
+- Hear Kokoro and Orpheus samples before downloading models. Test installed voices to see how fast they run on your computer.
+- Provider sign-in now shows progress and links to the OpenCode guide. Find About and Licenses and credits beside Privacy.
+
+- Linux setup detects the running OpenCode app even when an older copy is also installed. Check the connection before installing and choose whether Kova can send work to projects.
+- Reuse previous settings or save a ZIP before starting fresh. Setup shows speech download sizes, downloads models together and lets you retry failed steps.
+- Start and stop dictation by voice with one switch. It defaults to off.
+- Linux setup now lets you try the microphone and hear 34 voice samples before installing. Choose whether Kova closes with its window or runs in the background at login.
+- Choose Monkey Speak in Voice for a very enthusiastic jungle companion.
+
 ## [0.2.1](https://github.com/James-Wolfley/kova/releases/tag/v0.2.1) · Dev · 2026-12-19
 
 ### Changed

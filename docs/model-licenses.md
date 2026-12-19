@@ -1,12 +1,10 @@
 # Model licenses and credits
 
-Kova offers separate model downloads. Users supply Fish weights, its tokenizer
-and any reference recordings themselves. Kova's MIT license
-covers its own code. Each model, recording and external helper keeps its own
+Kova offers separate model downloads. Kova's MIT license
+covers its own code. Each model and recording keeps its own
 terms, even when you download it directly from the author. These notices contain
 no model weights or audio.
 
-* **Built with Fish Audio** · Fish S2 Pro
 * **Built with Llama** · Orpheus 3B
 
 ## Choose downloads
@@ -20,9 +18,9 @@ files in place. Review the sections below before adding either optional download
 ./scripts/fetch-models.sh --with-orpheus       # Llama-based speech model
 ```
 
-You can combine the flags. The script does not fetch Kokoro, Fish or reference
-voices. The [model catalog](../crates/kova-core/src/models.rs) lists the exact
-download URLs. Keep weights, voice packs and external helpers out of Kova
+You can combine the flags. The script does not fetch Kokoro.
+The [model catalog](../crates/kova-core/src/models.rs) lists the exact
+download URLs. Keep weights and voice packs out of Kova
 release archives. Before mirroring or modifying an asset, check its upstream
 terms and any additional files in the download.
 
@@ -47,6 +45,21 @@ terms and any additional files in the download.
   [INT8 ONNX version](https://huggingface.co/csukuangfj/sherpa-onnx-nemo-parakeet-tdt-0.6b-v2-int8).
   Both use [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).
   NVIDIA does not endorse this package.
+* **Parakeet Unified English.** Handy Computer distributes NVIDIA's
+  [Q8 model](https://huggingface.co/handy-computer/parakeet-unified-en-0.6b-gguf)
+  under the [NVIDIA Open Model License](https://www.nvidia.com/en-us/agreements/enterprise-software/nvidia-open-model-license/).
+* **Nemotron 3.5 ASR.** Handy Computer distributes NVIDIA's
+  [Q8 model](https://huggingface.co/handy-computer/nemotron-3.5-asr-streaming-0.6b-gguf)
+  under [OpenMDW 1.1](https://huggingface.co/handy-computer/nemotron-3.5-asr-streaming-0.6b-gguf/blob/main/LICENSE).
+* **Parakeet GGUF.** Handy Computer converted and quantized NVIDIA's
+  [v2](https://huggingface.co/nvidia/parakeet-tdt-0.6b-v2) and
+  [v3](https://huggingface.co/nvidia/parakeet-tdt-0.6b-v3) models to
+  [Q8 v2](https://huggingface.co/handy-computer/parakeet-tdt-0.6b-v2-gguf)
+  and [Q8 v3](https://huggingface.co/handy-computer/parakeet-tdt-0.6b-v3-gguf).
+  Both use [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).
+  Kova links [transcribe.cpp at dac142a](https://github.com/James-Wolfley/transcribe.cpp/tree/dac142a6a81a5b2965ab148bcabb01613c26a946)
+  with its bundled ggml, miniz and Silero VAD code. Their
+  [MIT notices](transcribe-license.txt) apply.
 * **WeSpeaker.** The WeSpeaker team trained
   [ResNet34-LM on VoxCeleb](https://huggingface.co/WeSpeaker/wespeaker-voxceleb-resnet34-LM).
   Kova uses the [ONNX version hosted by sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/wespeaker_en_voxceleb_resnet34_LM.onnx).
@@ -101,44 +114,3 @@ It also requires the "Llama" prefix for AI models you create or improve using
 the materials or their outputs and make available. Section 2 specifies when
 organizations above the 700 million monthly active user threshold need
 separate authorization from Meta.
-
-### Fish S2 Pro
-
-**Built with Fish Audio**
-
-Read the [Fish Audio Research License](model-notices/fish/LICENSE.md) before
-accessing the [39 AI, INC. model](https://huggingface.co/fishaudio/s2-pro),
-[rodrigomt's GGUF quantizations and tokenizer](https://huggingface.co/rodrigomt/s2-pro-gguf/tree/a7320690b5585b03b20ed6484b55926f3015f48d)
-or [Rodrigo Matta's s2.cpp helper](https://github.com/rodrigomatta/s2.cpp/blob/2c33261938da1a41d713768b1b391b4d368d7d2c/LICENSE.md).
-All three carry the same March 7, 2026 agreement. Access, use or distribution
-constitutes acceptance. The helper installers require `--accept-fish-license`.
-
-* Research and noncommercial use are free under the agreement. **Commercial
-  use requires a separate written license** from [Fish Audio](mailto:business@fish.audio).
-  This includes commercial internal operations and revenue-generating services.
-* Section IV(a) also covers products and services that use the materials.
-  Provide the agreement and [Notice.txt](model-notices/fish/Notice.txt),
-  display "Built with Fish Audio" prominently and document any modifications
-  in the Notice. Separate installation does not remove these requirements.
-* Follow Fish Audio's acceptable use policy and applicable law, including for
-  outputs. Section IV(b) restricts using the materials or results to create
-  or improve other foundational generative AI models.
-
-## Reference recordings
-
-Check the recording source and the
-speaker's consent before cloning a voice. Recording licenses do not establish
-permission to impersonate someone. For existing presets and cached files:
-
-* Elena, Clara, Marcus and Daniel use Meta's Expresso recordings via
-  [Kyutai](https://huggingface.co/kyutai/tts-voices#expresso).
-  [CC BY-NC 4.0](https://creativecommons.org/licenses/by-nc/4.0/) permits
-  noncommercial use only and requires attribution when sharing.
-* Alba uses [Alba MacKenna's Casual recording](https://huggingface.co/kyutai/tts-voices#alba-mackenna)
-  under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).
-* Morgan uses [freeman.wav](https://github.com/ServeurpersoCom/qwentts.cpp/blob/master/examples/freeman.wav).
-  Recording rights and speaker consent are unverified. Avoid use or
-  redistribution without permission.
-
-Prefer a recording you own with explicit speaker consent or review
-[Kyutai's CC0 voice donations](https://huggingface.co/kyutai/tts-voices#voice-donations).

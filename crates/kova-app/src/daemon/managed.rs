@@ -48,7 +48,7 @@ pub(super) fn notebook(paths: &KovaPaths, managed: bool) -> Result<Notebook> {
 }
 
 #[cfg(any(target_os = "linux", all(windows, target_arch = "x86_64")))]
-fn switch(config: &mut KovaConfig, paths: &KovaPaths, enable: bool) -> Result<()> {
+pub(crate) fn switch(config: &mut KovaConfig, paths: &KovaPaths, enable: bool) -> Result<()> {
     if selected(config) == enable {
         return Ok(());
     }

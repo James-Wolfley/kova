@@ -5,16 +5,16 @@ use kova_core::KovaConfig;
 pub enum NavPage {
     #[default]
     General,
-    OpenCode,
+    Assistant,
     System,
     Chat,
     Tasks,
     Dictation,
     Ambient,
-    Voice,
     Vocabulary,
     Skills,
     Overlay,
+    About,
     Privacy,
     Connections,
     Brain,
@@ -29,11 +29,11 @@ pub enum NavPage {
     Advanced,
 }
 use NavPage::*;
-pub const SIDEBAR: &[NavPage] = &[General, Chat, Tasks, Dictation, Ambient, Voice, OpenCode, System];
+pub const SIDEBAR: &[NavPage] = &[General, Chat, Tasks, Dictation, Ambient, Assistant, System];
 impl NavPage {
     pub fn label(self) -> &'static str {
         match self {
-            OpenCode => "OpenCode",
+            Assistant => "Assistant",
             System => "System",
             Preferences => "Preferences",
             Updates => "Updates",
@@ -41,10 +41,10 @@ impl NavPage {
             Tasks => "Tasks",
             Dictation => "Dictation",
             Ambient => "Listening",
-            Voice => "Voice",
             Vocabulary => "Vocabulary",
             Skills => "Skills",
             Overlay => "Overlay",
+            About => "About Kova",
             Privacy => "Privacy",
             Connections => "Connections",
             Brain => "Brain",
@@ -63,7 +63,7 @@ impl NavPage {
     }
     fn parent(self) -> Option<Self> {
         match self {
-            Connections | Brain | Memory | Targets => Some(OpenCode),
+            Connections | Brain | Memory | Targets => Some(Assistant),
             Preferences | Appearance | Models | Diagnostics | Advanced | Updates => Some(System),
             Vocabulary | Skills | Overlay | Shortcuts => Some(General),
             _ => None,
@@ -76,10 +76,11 @@ impl NavPage {
             Tasks => &icons::TASKS,
             Dictation => &icons::KEYBOARD,
             Ambient => &icons::LISTENING,
-            Voice => &icons::VOICE,
-            OpenCode | Brain => &icons::OPENCODE,
+            Assistant => &icons::OPENCODE,
+            Brain => &icons::OPENCODE,
             System | Updates => &icons::SYSTEM,
             Privacy => &icons::PRIVACY,
+            About => &icons::GENERAL,
             Connections => &icons::CONNECTION,
             Targets => &icons::FOLDER,
             Appearance => &icons::APPEARANCE,
@@ -246,6 +247,7 @@ pub(super) fn navigation(state: &UiState, k: &Kit) -> El {
         .pt(12.)
         .gap(4.)
         .child(list)
+        .child(item(About))
         .child(item(Privacy))
         .child(
             row()
@@ -294,7 +296,7 @@ fn header(state: &UiState, k: &Kit) -> El {
                 .build(k),
         );
     }
-    if state.page == System {
+    if matches!(state.page, System | Assistant) {
         bar = bar.child(
             TextInput::new(&state.panel.search)
                 .leading_icon(&icons::SEARCH)
@@ -311,16 +313,23 @@ const SEARCH: &[(NavPage, &str, &str)] = &[
     (Dictation, "Kova mode", "assistant both dictation only local setup dictate test raw"),
     (Dictation, "Destination", "clipboard paste scratchpad keep in kova yolo enter send phrase"),
     (Dictation, "Signature", "attribution sent by same line"),
-    (Dictation, "Recording", "continuous pause start dictation by voice stop cancel discard delete last sentence shortcut phrases wake word preview diagnostics revisions"),
+    (Dictation, "Recording", "continuous pause start dictation by voice stop cancel discard delete last sentence shortcut phrases wake word"),
+    (Diagnostics, "Preview diagnostics", "dictation revisions live text"),
+    #[cfg(feature = "local-dev")]
+    (Diagnostics, "Wake replay", "audio failed wake recordings"),
     (Dictation, "Formatting", "punctuation symbols fillers"),
     (Dictation, "History", "transcripts retention clear delete copy"),
     (Ambient, "Live text", "dictation assistant brain chat preview pill"),
     (System, "Input device", "microphone mic audio devices"),
     #[cfg(unix)]
     (Ambient, "Echo cancellation", "aec noise"),
-    (Ambient, "Listening mode", "wake word ambient"),
+    (Ambient, "Listening mode", "wake word ambient always-on assistant"),
+    #[cfg(all(target_os = "linux", feature = "native-voice"))]
+    (Ambient, "Input model", "speech recognition parakeet unified nemotron sherpa processor vulkan cpu"),
+    (Diagnostics, "Record diagnostics", "listening logging recording"),
+    (Diagnostics, "Gatekeeper dataset", "training data transcripts"),
     (Ambient, "Activation", "wake sensitivity cue phrases"),
-    (Ambient, "Conversation", "silence follow up stop pause"),
+    (Ambient, "Conversation", "silence follow up stop pause timing recording maximum command turn duration grace"),
     (
         Ambient,
         "Gatekeeper",
@@ -328,11 +337,11 @@ const SEARCH: &[(NavPage, &str, &str)] = &[
     ),
     (Ambient, "Speaker recognition", "voiceprint sample"),
     (System, "Speaker", "audio playback output headphones"),
-    (Voice, "Speech engine", "tts voice model"),
-    (Voice, "Personality", "persona expressive speech"),
-    (Voice, "Voice preview", "test"),
-    (Voice, "Voice speed test", "performance benchmark silent"),
-    (Voice, "Voice cloning", "record profiles import"),
+    (Assistant, "OpenCode", "connections paired servers brain model targets project defaults working memory working notes revision limits sessions provider"),
+    (Assistant, "Speech engine", "tts voice model"),
+    (Assistant, "Personality", "persona expressive speech"),
+    (Assistant, "Voice preview", "test"),
+    (Assistant, "Voice speed test", "performance benchmark silent"),
     (Vocabulary, "Saved terms", "sounds like corrections csv"),
     (Skills, "Personal", "import bundled skills"),
     (Overlay, "Visibility", "pin preview"),
@@ -354,8 +363,22 @@ const SEARCH: &[(NavPage, &str, &str)] = &[
     (Targets, "Agent, model & effort", "reasoning"),
     (Preferences, "Chat & appearance", "width tools"),
     (Preferences, "Background service", "login startup"),
-    (Updates, "Kova updates", "version release rollback automatic daily check install"),
-    (Preferences, "Settings", "backup import export reset setup"),
+    (
+        Updates,
+        "Kova updates",
+        "version release rollback automatic daily check install",
+    ),
+    (
+        Preferences,
+        "Backup and restore",
+        "settings import export reset setup conversations clear chat",
+    ),
+    (About, "Kova", "version author project"),
+    (
+        About,
+        "Licenses and credits",
+        "terms speech models attribution",
+    ),
     (Appearance, "Theme", "colors dark light accent"),
     (Appearance, "Accessibility", "motion contrast text size"),
     #[cfg(feature = "labs")]
@@ -376,9 +399,12 @@ const SEARCH: &[(NavPage, &str, &str)] = &[
     (Advanced, "Training data", "dataset parquet"),
     (Advanced, "Developer options", "mcp endpoint testing"),
 ];
-pub(super) fn panel_body(state: &UiState, k: &Kit, overlays: &mut Vec<El>, width: f32) -> El {
+pub(super) fn panel_body(state: &UiState, k: &Kit, overlays: &mut Vec<El>, width: f32, _height: f32) -> El {
     let mut body = col().grow(1.).min_w(0.).h_full();
     if let Some(step) = state.panel.wizard {
+        #[cfg(target_os = "linux")]
+        return body.child(onboarding::wizard(state, step, k, overlays, _height));
+        #[cfg(not(target_os = "linux"))]
         return body.child(wizard(state, step, k, overlays));
     }
     if state.page != Chat {
@@ -398,6 +424,10 @@ pub(super) fn panel_body(state: &UiState, k: &Kit, overlays: &mut Vec<El>, width
             .scroll(ScrollSpec::default());
         let mut count = 0;
         for &(page, label, aliases) in SEARCH {
+            if matches!(label, "Gatekeeper" | "Gatekeeper dataset" | "Listening activity" | "Training data")
+                && !state.snapshot.config.gatekeeper_active() {
+                continue;
+            }
             let path = page
                 .parent()
                 .map(|p| format!("{} / {}", p.label(), page.label()))
@@ -549,7 +579,7 @@ pub(super) fn setting_icon(title: &str) -> Option<&'static rune::Icon> {
         _ => return None,
     })
 }
-fn link(from: NavPage, to: NavPage, title: &str, value: &str, description: &str, k: &Kit) -> El {
+pub(super) fn link(from: NavPage, to: NavPage, title: &str, value: &str, description: &str, k: &Kit) -> El {
     let mut labels = col()
         .grow(1.)
         .min_w(0.)
@@ -606,13 +636,11 @@ fn voice_name(snap: &RuntimeSnapshot) -> String {
     let name = match t.backend {
         TtsBackendKind::Orpheus => capitalize(&t.voice),
         TtsBackendKind::Kokoro => t.kokoro_voice.clone(),
-        TtsBackendKind::RemoteOpenAi => t.remote_voices.get(&t.remote_voice).unwrap_or(&t.remote_voice).clone(),
-        TtsBackendKind::FishS2 => snap
-            .cloned_voices
-            .iter()
-            .find(|v| Some(&v.id) == t.cloned_voice_id.as_ref())
-            .map(|v| v.name.clone())
-            .unwrap_or_default(),
+        TtsBackendKind::RemoteOpenAi => t
+            .remote_voices
+            .get(&t.remote_voice)
+            .unwrap_or(&t.remote_voice)
+            .clone(),
     };
     let engine = t.backend.short_label().trim_end_matches(" 3B");
     if name.is_empty() {
@@ -707,7 +735,7 @@ pub(super) fn home_page(state: &UiState, k: &Kit, overlays: &mut Vec<El>, mut pa
     page = page.child(section_card("Status", vec![status], k));
     let mode = Select::options(
         "overview-listening-mode",
-        listening_mode_options(cfg.ambient.mode),
+        listening_mode_options(),
     )
     .label("Listening mode")
     .menu_min_width(360.)
@@ -737,14 +765,13 @@ pub(super) fn home_page(state: &UiState, k: &Kit, overlays: &mut Vec<El>, mut pa
         ListeningMode::WakeWord => "Say a wake phrase before each request",
         ListeningMode::WakeWordFollowUp => "Reply without repeating the wake phrase",
         ListeningMode::AmbientLive => "Kova decides when you’re speaking to it",
-        ListeningMode::AmbientShadow => "Test listening decisions without a reply",
     };
     page = page.child(section_card(
         "",
         vec![
             setting_row("Listening mode", detail, mode, k),
             setting_row("Reply mode", "", output, k),
-            link(General, Voice, "Speaking voice", &voice_name(snap), "", k),
+            link(General, Assistant, "Speaking voice", &voice_name(snap), "", k),
             link(General, Brain, "Brain", &brain_name(snap), "", k),
         ],
         k,
@@ -787,8 +814,13 @@ pub(super) fn home_page(state: &UiState, k: &Kit, overlays: &mut Vec<El>, mut pa
             ),
             setting_row(
                 "Launch at login",
-                "",
+                if KovaPaths::resolve().is_portable() {
+                    "Portable mode runs only while this window is open."
+                } else {
+                    ""
+                },
                 Switch::new(cfg.autostart)
+                    .disabled(KovaPaths::resolve().is_portable())
                     .label("Launch at login")
                     .hide_label()
                     .on_toggle(|s: &mut UiState| {
@@ -803,37 +835,40 @@ pub(super) fn home_page(state: &UiState, k: &Kit, overlays: &mut Vec<El>, mut pa
         k,
     ))
 }
+pub(super) fn opencode_links(state: &UiState, k: &Kit, from: NavPage) -> El {
+    let snap = &state.snapshot;
+    let cfg = &snap.config;
+    let entry = |to: NavPage, value: &str, desc: &str| link(from, to, to.label(), value, desc, k);
+    let project = cfg
+        .target
+        .project_dir
+        .as_deref()
+        .map(project_name)
+        .unwrap_or_else(|| "Choose project".into());
+    section_card(
+        "OpenCode",
+        vec![
+            entry(
+                Connections,
+                &format!("{} paired", cfg.connections.len()),
+                "Pair or manage servers",
+            ),
+            entry(
+                Brain,
+                &brain_name(snap),
+                "Model, reasoning and assistant folder",
+            ),
+            entry(Targets, &project, "Choose where Kova starts tasks"),
+            entry(Memory, "", "Working notes, revision history and limits"),
+        ],
+        k,
+    )
+}
 pub(super) fn settings_index(state: &UiState, k: &Kit, overlays: &mut Vec<El>, page: El) -> El {
     let snap = &state.snapshot;
     let cfg = &snap.config;
     let entry =
         |to: NavPage, value: &str, desc: &str| link(state.page, to, to.label(), value, desc, k);
-    if state.page == OpenCode {
-        let project = cfg
-            .target
-            .project_dir
-            .as_deref()
-            .map(project_name)
-            .unwrap_or_else(|| "Choose project".into());
-        return page.child(section_card(
-            "",
-            vec![
-                entry(
-                    Connections,
-                    &format!("{} paired", cfg.connections.len()),
-                    "Pair or manage servers",
-                ),
-                entry(
-                    Brain,
-                    &brain_name(snap),
-                    "Model, reasoning and assistant folder",
-                ),
-                entry(Targets, &project, "Choose where Kova starts tasks"),
-                entry(Memory, "", "Working notes, revision history and limits"),
-            ],
-            k,
-        ));
-    }
     let health = &snap.health;
     let ready = health.voice.ok && health.tts.ok && health.brain.ok && health.mcp.ok;
     page.child(audio_devices(state, k, overlays)).child(section_card(

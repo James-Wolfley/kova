@@ -716,6 +716,36 @@ fn decode_snac_window(snac: &Mutex<Session>, window: &[SnacFrame]) -> Result<Dyn
         .ok_or_else(|| VoiceError::Onnx("SNAC decoder returned no audio".into()))
 }
 
+#[cfg(all(test, unix, feature = "transcribe"))]
+#[test]
+#[ignore = "requires installed Orpheus, SNAC and Parakeet v2 models with Vulkan"]
+fn native_recognition_during_orpheus_synthesis() {
+    struct Sink(Mutex<Vec<f32>>);
+    impl AudioSink for Sink {
+        fn push_samples(&self, samples: &[f32], _: &Arc<AtomicBool>) -> Result<(), VoiceError> {
+            self.0.lock().unwrap().extend_from_slice(samples);
+            Ok(())
+        }
+        fn finish_utterance(&self) {}
+    }
+    let mut cfg = kova_core::KovaConfig::default();
+    cfg.voice.stt_device = kova_core::config::SttDevice::Vulkan;
+    let stt = crate::stt::Recognizer::load(&cfg).unwrap();
+    let dir = &cfg.tts.models_dir;
+    let tts = OrpheusTts::load(&dir.join("orpheus-3b-q4_k_m.gguf"), &dir.join("snac.onnx")).unwrap();
+    let sink = Sink(Mutex::new(Vec::new()));
+    std::thread::scope(|scope| {
+        scope.spawn(|| tts.synthesize_stream(
+            &SpeakRequest::simple("The meeting starts at noon.".into(), "tara".into(), false),
+            &sink, &Arc::new(AtomicBool::new(false)),
+        ).unwrap());
+        stt.transcribe(&[0.; 16000]).unwrap();
+    });
+    let audio = crate::tts::resample_linear(&sink.0.into_inner().unwrap(), 24000, 16000);
+    let text = stt.transcribe(&audio).unwrap();
+    assert!(text.to_lowercase().contains("meeting"), "{text}");
+}
+
 #[test]
 #[ignore = "CPU streaming parity check, requires KOVA_SNAC_ONNX"]
 fn snac_stream_matches_owned_tensors_and_full_history() {

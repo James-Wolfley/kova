@@ -42,24 +42,8 @@ Orpheus is built with Llama. The optional openWakeWord pretrained models
 are for noncommercial use.
 
 The Voice page recommends Kokoro for CPU speech and Orpheus for standard
-speech on a supported GPU with at least 3 GiB of dedicated memory. Fish S2
-is the high-quality option when the `s2` helper is installed and the GPU has
-5 to 8 GiB, depending on quantization. These checks estimate which models
-fit. They leave your selection alone. Use **Test voice** to check playback.
+speech on a supported GPU with at least 3 GiB of dedicated memory. Use **Test voice** to hear the greeting or enter a custom sample after installing the model.
 In Chat Only, Kova unloads the preview engine after playback.
-
-### Optional Fish S2 setup
-
-Built with Fish Audio. Read the [Fish Audio Research License](https://huggingface.co/rodrigomt/s2-pro-gguf/blob/a7320690b5585b03b20ed6484b55926f3015f48d/LICENSE.md).
-Commercial use requires a separate written agreement. If the terms allow your use:
-
-1. Build the optional [Windows helper](windows.md#optional-fish-s2-engine)
-   or run `./scripts/build-tts-engines.sh s2 --accept-fish-license` on Linux.
-2. Select Fish S2 and a quantization in Voice. Open the [file list](https://huggingface.co/rodrigomt/s2-pro-gguf/tree/a7320690b5585b03b20ed6484b55926f3015f48d)
-   and save `tokenizer.json` and the one GGUF shown in Voice to the displayed
-   `fish-s2` directory. Create the directory if needed. Keep the original filenames.
-3. Restart Kova. Choose Random Voice or a recording you have permission to use,
-   then press **Test voice**. Kova never downloads Fish weights or recordings.
 
 For everyday testing, use **Voice → Voice preview → Test speed**. For repeatable developer comparisons with fixed voices, run:
 

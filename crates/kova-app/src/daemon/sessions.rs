@@ -3,6 +3,54 @@ use anyhow::{Context, bail, ensure};
 use futures_util::{StreamExt, stream};
 use kova_core::attachments::{Attachment, Attachments};
 
+/// Elapsed time changes on every poll even when no worker has made progress.
+#[derive(Default)]
+pub(super) struct StatusReads {
+    previous: Option<(u64, Instant)>,
+    repeats: u32,
+}
+
+impl StatusReads {
+    pub(super) fn response(&mut self, status: Value) -> Value {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+
+        // Keep no approval text or attachment data between calls.
+        let mut hash = DefaultHasher::new();
+        let mut snapshot = status.clone();
+        for worker in snapshot["workers"].as_array_mut().into_iter().flatten() {
+            if let Some(fields) = worker.as_object_mut() {
+                fields.remove("elapsed_secs");
+            }
+        }
+        snapshot.hash(&mut hash);
+        let key = hash.finish();
+        // Recover from missed inbox/idle events after a gap in polling.
+        let last = self.previous.replace((key, Instant::now()));
+        if last.is_none_or(|(old, at)| old != key || at.elapsed() >= Duration::from_secs(10)) {
+            self.repeats = 0;
+            return status;
+        }
+        self.repeats = self.repeats.saturating_add(1);
+        if self.repeats.is_power_of_two() {
+            warn!(repeats = self.repeats, "Repeated worker status request");
+        }
+        json!({"unchanged":true,"message":"Use the previous snapshot. Stop polling and finish this turn. Kova sends worker updates automatically."})
+    }
+}
+
+#[test]
+fn status_reads_distinguish_progress_from_elapsed_time() {
+    let mut reads = StatusReads::default();
+    let mut status = json!({"workers":[{"elapsed_secs":1}],"approvals":[]});
+    assert_eq!(reads.response(status.clone()), status);
+    status["workers"][0]["elapsed_secs"] = json!(2);
+    assert_eq!(reads.response(status.clone())["unchanged"], true);
+    status["approvals"] = json!([{"id":"new"}]);
+    assert_eq!(reads.response(status.clone()), status);
+    status["workers"][0]["progress"] = json!("done");
+    assert_eq!(reads.response(status.clone()), status);
+}
+
 fn field<'a>(args: &'a Value, name: &str) -> Result<&'a str> {
     args[name]
         .as_str()
@@ -178,6 +226,7 @@ impl DaemonCore {
             args.get("prompt").is_some() ^ args.get("relay_turn").is_some(),
             "Supply either prompt or relay_turn"
         );
+        let delivery = worker_delivery_mode(args).map_err(anyhow::Error::msg)?;
         let prompt = worker_prompt(args, &self.inner.read().await.recent_turns)
             .map_err(anyhow::Error::msg)?;
         // Serialize local sends without blocking inbox events during inspection.
@@ -204,8 +253,8 @@ impl DaemonCore {
             "The chat moved. Verify its new location before attaching again."
         );
         ensure!(
-            !live.busy && inspection.pending_permissions == 0 && inspection.pending_forms == 0,
-            "This chat is busy. Wait for it to finish before sending."
+            inspection.pending_permissions == 0 && inspection.pending_forms == 0,
+            "Resolve the pending question or approval before sending."
         );
         {
             let _send = self.worker_send.lock().await;
@@ -213,7 +262,7 @@ impl DaemonCore {
                 self.session_client(cid, sid).await?.base_url() == a.endpoint,
                 "Connection changed"
             );
-            let inbox = tokio::time::timeout(Duration::from_secs(20), client.prompt(sid, &prompt))
+            let inbox = tokio::time::timeout(Duration::from_secs(20), client.worker_prompt(sid, &prompt,delivery))
                 .await
                 .context("Delivery uncertain. Check the chat before retrying.")?
                 .context("Could not confirm delivery. Check the chat before retrying.")?;
@@ -230,7 +279,7 @@ impl DaemonCore {
         }
         self.publish_snapshot().await;
         Ok(
-            json!({"dispatched":true,"handle":handle,"connection":cid,"session_id":sid,"title":live.title}),
+            json!({"dispatched":true,"queued":live.busy && delivery=="queue","steered":live.busy && delivery=="steer","delivery":delivery,"handle":handle,"connection":cid,"session_id":sid,"title":live.title}),
         )
     }
 }

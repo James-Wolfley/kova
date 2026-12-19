@@ -4,8 +4,8 @@ use std::sync::{Arc, Mutex, atomic::AtomicBool};
 use anyhow::{Context, Result, bail, ensure};
 use clap::{Args, Subcommand};
 use kova_core::{
-    ClonedVoiceProfile, FishS2Quant, KOKORO_VOICES, KovaConfig, KovaPaths, ORPHEUS_VOICES,
-    TtsBackendKind as Backend, TtsConfig, missing_model_ids_for_tts, required_model_ids_for_tts,
+    KOKORO_VOICES, KovaConfig, KovaPaths, ORPHEUS_VOICES, TtsBackendKind as Backend, TtsConfig,
+    missing_model_ids_for_tts, required_model_ids_for_tts,
 };
 use kova_voice::{AudioSink, PLAYBACK_SAMPLE_RATE, SpeakRequest, VoiceError, write_wav_mono_f32};
 use serde::Deserialize;
@@ -61,7 +61,7 @@ struct Options {
     /// Kokoro or remote, 0.5 to 2.
     #[arg(long)]
     speed: Option<f32>,
-    /// Enable expression tags for Orpheus or Fish.
+    /// Enable expression tags for Orpheus.
     #[arg(long)]
     #[serde(default)]
     expressive: bool,
@@ -81,85 +81,11 @@ struct Model {
     missing: Vec<&'static str>,
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::fs;
-
-    #[test]
-    fn fish_tokenizer_rejects_truncated_files() {
-        let dir = tempfile::tempdir().unwrap();
-        let spec = kova_core::find_model_spec("fish_s2_tokenizer").unwrap();
-        let path = spec.target_path(dir.path());
-        fs::create_dir_all(path.parent().unwrap()).unwrap();
-        fs::write(&path, b"partial").unwrap();
-        assert!(!spec.is_installed(dir.path()));
-        assert!(!spec.sources[0].url.contains("/main/"));
-    }
-
-    #[test]
-    fn discovers_relocated_voices_for_fish_before_install() {
-        let dir = tempfile::tempdir().unwrap();
-        let paths = KovaPaths {
-            config_dir: dir.path().join("cfg"),
-            data_dir: dir.path().join("data"),
-            state_dir: dir.path().join("state"),
-            runtime_dir: dir.path().join("runtime"),
-        };
-        let root = paths.voices_dir();
-        fs::create_dir_all(root.join("presets")).unwrap();
-        for (slug, id) in [
-            ("presets/elena", "preset:elena"),
-            ("first", "first"),
-            ("second", "second"),
-            ("gone", "gone"),
-        ] {
-            let profile = json!({
-                "id": id, "name": id, "transcript": id, "duration_secs": 3.0,
-                "wav_path": dir.path().join("old").join(format!("{slug}.wav"))
-            });
-            fs::write(root.join(format!("{slug}.json")), profile.to_string()).unwrap();
-            if id != "gone" {
-                fs::write(root.join(format!("{slug}.wav")), b"fixture").unwrap();
-            }
-        }
-        let profiles = crate::model_manager::list_cloned_voices(&root);
-        let id = "fish_s2_q4_k_m";
-        let action = Action::Voices { model: id.into() };
-        let result = action.execute(&paths).unwrap();
-        let ids: Vec<_> = result["voices"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|v| v["id"].as_str().unwrap())
-            .collect();
-        assert_eq!(ids, ["preset:elena", "first", "second"]);
-        let model = catalog(&paths, &TtsConfig::default())
-            .into_iter()
-            .find(|m| m.id == id)
-            .unwrap();
-        for voice in ["first", "second"] {
-            let clip = Clip {
-                text: "Test".into(),
-                output: root.join("test.wav"),
-                options: Options {
-                    voice: Some(voice.into()),
-                    ..Default::default()
-                },
-            };
-            let (_, req) = model.request(clip, &profiles).unwrap();
-            assert_eq!(req.reference_text.as_deref(), Some(voice));
-            assert_eq!(req.reference_wav, Some(root.join(format!("{voice}.wav"))));
-        }
-    }
-}
-
-fn catalog(paths: &KovaPaths, settings: &TtsConfig) -> Vec<Model> {
+fn catalog(settings: &TtsConfig) -> Vec<Model> {
     let mut models = Vec::new();
-    let mut add = |backend, fish_quant| {
+    let mut add = |backend| {
         let tts = TtsConfig {
             backend,
-            fish_quant,
             models_dir: settings.models_dir.clone(),
             snac_model: settings.snac_model.clone(),
             orpheus_gguf: settings.orpheus_gguf.clone(),
@@ -172,16 +98,10 @@ fn catalog(paths: &KovaPaths, settings: &TtsConfig) -> Vec<Model> {
             "orpheus" => !tts.orpheus_gguf.is_file(),
             _ => true,
         });
-        if backend == Backend::FishS2 && kova_voice::find_native_engine(paths, "s2").is_none() {
-            missing.push("s2");
-        }
         models.push(Model { id, tts, missing });
     };
     for backend in [Backend::Kokoro, Backend::Orpheus] {
-        add(backend, FishS2Quant::default());
-    }
-    for quant in FishS2Quant::ALL {
-        add(Backend::FishS2, quant);
+        add(backend);
     }
     if !settings.remote_base_url.trim().is_empty() {
         let mut tts = settings.clone();
@@ -197,7 +117,7 @@ fn catalog(paths: &KovaPaths, settings: &TtsConfig) -> Vec<Model> {
 }
 
 impl Model {
-    fn voices<'a>(&'a self, profiles: &'a [ClonedVoiceProfile]) -> Vec<(&'a str, &'a str)> {
+    fn voices(&self) -> Vec<(&str, &str)> {
         match self.tts.backend {
             Backend::RemoteOpenAi => self
                 .tts
@@ -210,17 +130,13 @@ impl Model {
                 .map(|&(_, id, label)| (id, label))
                 .collect(),
             Backend::Orpheus => ORPHEUS_VOICES.iter().map(|&v| (v, v)).collect(),
-            Backend::FishS2 => profiles
-                .iter()
-                .map(|p| (p.id.as_str(), p.name.as_str()))
-                .collect(),
         }
     }
 
     fn controls(&self) -> Vec<&'static str> {
         match self.tts.backend {
             Backend::RemoteOpenAi => match self.tts.active_skill_name() {
-                "tts-fish-s2" | "tts-orpheus" => vec!["voice", "speed", "expressive"],
+                "tts-orpheus" => vec!["voice", "speed", "expressive"],
                 _ => vec!["voice", "speed"],
             },
             Backend::Kokoro => vec!["voice", "speed"],
@@ -228,11 +144,7 @@ impl Model {
         }
     }
 
-    fn request(
-        &self,
-        clip: Clip,
-        profiles: &[ClonedVoiceProfile],
-    ) -> Result<(PathBuf, SpeakRequest)> {
+    fn request(&self, clip: Clip) -> Result<(PathBuf, SpeakRequest)> {
         let Clip {
             text,
             output,
@@ -269,25 +181,12 @@ impl Model {
             .or_else(|| remote.then(|| self.tts.remote_voice.clone()))
             .context("Supply --voice from `kova tts voices --model <id>`")?;
         ensure!(
-            self.voices(profiles).iter().any(|v| v.0 == id),
+            self.voices().iter().any(|v| v.0 == id),
             "Unknown voice {id} for {}",
             self.id
         );
-        if self.uses_reference() {
-            let profile = profiles
-                .iter()
-                .find(|p| p.id == id)
-                .context("Missing voice reference")?;
-            req.reference_id = Some(id.clone());
-            req.reference_wav = Some(profile.wav_path.clone());
-            req.reference_text = Some(profile.transcript.clone());
-        }
         req.voice = id;
         Ok((output, req))
-    }
-
-    fn uses_reference(&self) -> bool {
-        self.tts.backend == Backend::FishS2
     }
 }
 
@@ -365,7 +264,7 @@ impl Action {
             return Ok(result);
         }
         let mut cfg = KovaConfig::load(paths)?;
-        let models = catalog(paths, &cfg.tts);
+        let models = catalog(&cfg.tts);
         let id = match &self {
             Self::InstallSkill => unreachable!(),
             Self::Models => return Ok(Value::Array(models.iter().map(|m| json!({
@@ -386,16 +285,10 @@ impl Action {
             id,
             model.missing.join(", ")
         );
-        let mut profiles = vec![];
-        if model.uses_reference() {
-            let dir = paths.voices_dir();
-            profiles = crate::model_manager::list_cloned_voices(&dir.join("presets"));
-            profiles.extend(crate::model_manager::list_cloned_voices(&dir));
-        }
         let clips: Vec<Clip> = match self {
             Self::Voices { .. } => {
                 let voices: Vec<_> = model
-                    .voices(&profiles)
+                    .voices()
                     .into_iter()
                     .map(|(id, label)| json!({"id":id,"label":label}))
                     .collect();
@@ -433,7 +326,7 @@ impl Action {
                     "Duplicate output {}",
                     clip.output.display()
                 );
-                model.request(clip, &profiles)
+                model.request(clip)
             })
             .collect::<Result<Vec<_>>>()?;
         cfg.tts = model.tts;

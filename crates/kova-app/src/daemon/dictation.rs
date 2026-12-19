@@ -87,8 +87,19 @@ impl DaemonCore {
     pub(super) async fn dictation_event(&self, ev: VoiceEvent) {
         match ev {
             VoiceEvent::Dictating { test } => {
-                let paste = !test
-                    && self.inner.read().await.config.dictation.destination == Destination::Paste;
+                let paste = {
+                    let mut ring = self.ambient_ring.lock().await;
+                    let mut inner = self.inner.write().await;
+                    ring.clear_follow_up_window();
+                    inner.follow_up_until_ms = None;
+                    inner.assistant_preview.clear();
+                    inner.dictation.test = test;
+                    inner.dictation.status.active = true;
+                    inner.dictation.status.stats = Default::default();
+                    inner.dictation.status.status = "Dictating…".into();
+                    inner.dictation.status.preview.clear();
+                    !test && inner.config.dictation.destination == Destination::Paste
+                };
                 let target = if paste {
                     tokio::task::spawn_blocking(dictation_output::target)
                         .await
@@ -96,19 +107,12 @@ impl DaemonCore {
                 } else {
                     None
                 };
-                let mut inner = self.inner.write().await;
-                inner.follow_up_until_ms = None;
-                inner.dictation.target = target;
-                inner.dictation.test = test;
-                inner.dictation.status.active = true;
-                inner.dictation.status.stats = Default::default();
-                inner.dictation.status.status = "Dictating…".into();
-                inner.dictation.status.preview.clear();
+                self.inner.write().await.dictation.target = target;
             }
             VoiceEvent::DictationPreview(text) => {
                 let mut inner = self.inner.write().await;
                 if inner.dictation.status.active && inner.config.dictation.live_text {
-                    let stats = inner.config.dictation.preview_stats;
+                    let stats = inner.config.ambient.diagnostics_enabled && inner.config.dictation.preview_stats;
                     let status = &mut inner.dictation.status;
                     if stats && status.preview != text {
                         status.stats.record(&status.preview, &text);

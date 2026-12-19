@@ -3,12 +3,13 @@ set -euo pipefail
 
 usage() {
     cat <<'EOF'
-Usage: scripts/fetch-models.sh [--with-openwakeword] [--with-orpheus]
+Usage: scripts/fetch-models.sh [--with-openwakeword] [--with-orpheus] [--sherpa-stt]
 
 Downloads Sherpa KWS, Silero VAD, WeSpeaker, Parakeet and SNAC.
   --with-openwakeword  Add Hey Jarvis and its inputs (CC BY-NC-SA 4.0,
                        noncommercial use only).
   --with-orpheus       Add Unsloth's Orpheus GGUF (Llama 3.2 base).
+  --sherpa-stt         Use the legacy ONNX model instead of Parakeet Unified English.
   -h, --help           Show this help without downloading models.
 
 Review docs/model-licenses.md before downloading or using these models.
@@ -17,10 +18,12 @@ EOF
 
 openwakeword=false
 orpheus=false
+sherpa=false
 for arg in "$@"; do
     case "$arg" in
         --with-openwakeword) openwakeword=true ;;
         --with-orpheus) orpheus=true ;;
+        --sherpa-stt) sherpa=true ;;
         -h|--help) usage; exit 0 ;;
         *) echo "Unknown option: $arg" >&2; usage >&2; exit 2 ;;
     esac
@@ -46,6 +49,9 @@ fetch_file() {
         headers=(--header "Accept: application/octet-stream")
     fi
     curl --fail --location --retry 4 "${headers[@]}" --progress-bar --output "$tmp" -- "$url"
+    if [[ -n ${3:-} ]]; then
+        echo "$3  $tmp" | sha256sum --check -
+    fi
     mv -f "$tmp" "$target"
     trap - RETURN
     echo "[ok] installed $name"
@@ -104,7 +110,13 @@ if [[ "$openwakeword" == true ]]; then
 fi
 fetch_file "silero_vad.onnx" "https://raw.githubusercontent.com/snakers4/silero-vad/57053ec6ef95ab4704d380e3ff5b98c2f093586c/src/silero_vad/data/silero_vad.onnx"
 fetch_file "wespeaker_en_voxceleb_resnet34_LM.onnx" "https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/wespeaker_en_voxceleb_resnet34_LM.onnx"
-fetch_parakeet
+if $sherpa; then
+    fetch_parakeet
+else
+    fetch_file parakeet-unified-en-0.6b-Q8_0.gguf \
+        https://huggingface.co/handy-computer/parakeet-unified-en-0.6b-gguf/resolve/7e948f21b7bdbac698d3318db9d350f1096f3b6c/parakeet-unified-en-0.6b-Q8_0.gguf \
+        4b50b6dd862bf6e346929aaf4f5eaacec003bfa3f56462d6c874b41ef2f38795
+fi
 fetch_file "snac.onnx" "https://huggingface.co/onnx-community/snac_24khz-ONNX/resolve/f317cdff7efb7b2a63148c9e68bbb0320fe629a1/onnx/decoder_model.onnx"
 if [[ "$orpheus" == true ]]; then
     fetch_file "orpheus-3b-q4_k_m.gguf" "https://huggingface.co/unsloth/orpheus-3b-0.1-ft-GGUF/resolve/e2b00302c46af8205f521f60016600aa25a068e6/orpheus-3b-0.1-ft-Q4_K_M.gguf"

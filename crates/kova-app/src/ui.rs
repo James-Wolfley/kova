@@ -4,13 +4,13 @@ use std::sync::{Arc, Mutex, mpsc as std_mpsc};
 use std::time::{Duration, Instant};
 
 use base64::Engine;
+use kova_core::config::{SttDevice, SttModel};
 use kova_core::{
-    ActiveTarget, AmbientDecisionKind, ApprovalAction, CLONE_VOICE_PRESETS, ChatEntry, ChatWidth,
-    ControlRequest, ControlResponse, DownloadState, FishPlaybackMode, FishS2Quant,
-    GatekeeperBackend, InventoryModel, KOKORO_VOICES, KovaPaths, ListeningMode,
-    ModelRef, ORPHEUS_VOICES, OutputMode, OverlayCorner,
-    RuntimeSnapshot, SessionReusePolicy, TranscriptMode, TtsBackendKind, TurnRole, VocabEntry,
-    VoicePersona, VoicePhase, WakeWordEngine, WorkerStatus, missing_model_ids_for_tts,
+    ActiveTarget, AmbientDecisionKind, ApprovalAction, ChatEntry, ChatWidth, ControlRequest,
+    ControlResponse, DownloadState, GatekeeperBackend, InventoryModel, KOKORO_VOICES, KovaPaths,
+    ListeningMode, ModelRef, ORPHEUS_VOICES, OutputMode, OverlayCorner, RuntimeSnapshot,
+    SessionReusePolicy, TranscriptMode, TtsBackendKind, TurnRole, VocabEntry, VoicePersona,
+    VoicePhase, WakeWordEngine, WorkerStatus, missing_model_ids_for_tts,
 };
 use rune::{
     Anim, App, AppSpec, ColorScheme, Cx, El, FileDialogOptions, Image, ImageCache, ScrollSpec,
@@ -30,6 +30,10 @@ mod library;
 mod memory;
 mod panel;
 mod recommendations;
+#[cfg(windows)]
+pub(crate) fn initial_windows_voice() -> TtsBackendKind {
+    recommendations::Advice::new(kova_voice::voice_gpu().map(|(_, size)| size), false).output()
+}
 mod setup;
 mod speed_test;
 mod system;
@@ -38,6 +42,10 @@ use crate::voice_preview;
 #[cfg(any(target_os = "linux", windows))]
 mod update_page;
 mod providers;
+#[cfg(target_os = "linux")]
+mod onboarding;
+#[cfg(target_os = "linux")]
+mod greetings;
 use library::*;
 use panel::*;
 pub(crate) use system::panel_kit;
@@ -45,6 +53,8 @@ use system::*;
 
 type UiCommand = (ControlRequest, Option<InstalledSkills>);
 pub struct UiState {
+    #[cfg(target_os = "linux")]
+    draft: onboarding::Draft,
     pub page: NavPage,
     pub compact_chat: bool,
     pub snapshot: RuntimeSnapshot,
@@ -85,8 +95,6 @@ pub struct UiState {
     pub remote_tts_model: TextEdit,
     pub remote_tts_voice: TextEdit,
     pub remote_tts_name: TextEdit,
-    pub clone_voice_name: TextEdit,
-    pub clone_voice_transcript: TextEdit,
     pub custom_persona_input: TextEdit,
     pub vocab_term: TextEdit,
     pub vocab_sounds_like: TextEdit,
@@ -129,10 +137,12 @@ pub struct UiState {
     pub speaker_dd: SelectState,
     pub wake_engine_dd: SelectState,
     pub tts_backend_dd: SelectState,
+    input_model_dd: SelectState,
+    processor_dd: SelectState,
+    // Browsing a missing model must leave the current recognizer running.
+    pending_input_model: Option<SttModel>,
     pub voice_dd: SelectState,
     pub kokoro_voice_dd: SelectState,
-    pub fish_quant_dd: SelectState,
-    pub cloned_voice_dd: SelectState,
     pub remote_tts_fmt_dd: SelectState,
     pub persona_dd: SelectState,
 
@@ -176,6 +186,8 @@ impl Default for UiState {
         let remote_name = snap.config.tts.remote_voices.get(&remote_voice).cloned().unwrap_or_default();
         let custom_persona = snap.config.tts.custom_persona.clone();
         Self {
+            #[cfg(target_os = "linux")]
+            draft: Default::default(),
             page: NavPage::General,
             compact_chat: false,
             snapshot: snap,
@@ -214,8 +226,6 @@ impl Default for UiState {
             remote_tts_model: TextEdit::new(remote_model),
             remote_tts_voice: TextEdit::new(remote_voice),
             remote_tts_name: TextEdit::new(remote_name),
-            clone_voice_name: TextEdit::new(""),
-            clone_voice_transcript: TextEdit::new(""),
             custom_persona_input: TextEdit::new(custom_persona),
             vocab_term: TextEdit::new(""),
             vocab_sounds_like: TextEdit::new(""),
@@ -254,10 +264,11 @@ impl Default for UiState {
             speaker_dd: SelectState::default(),
             wake_engine_dd: SelectState::default(),
             tts_backend_dd: SelectState::default(),
+            input_model_dd: SelectState::default(),
+            processor_dd: SelectState::default(),
+            pending_input_model: None,
             voice_dd: SelectState::default(),
             kokoro_voice_dd: SelectState::default(),
-            fish_quant_dd: SelectState::default(),
-            cloned_voice_dd: SelectState::default(),
             remote_tts_fmt_dd: SelectState::default(),
             persona_dd: SelectState::default(),
             ambient_mode_dd: SelectState::default(),
@@ -289,13 +300,31 @@ impl UiState {
     }
 
     fn send(&mut self, req: ControlRequest) {
+        #[cfg(target_os = "linux")]
+        if self.draft.offline {
+            if let ControlRequest::UpdateConfig { config } = req {
+                if self.snapshot.config.voice.input_device != config.voice.input_device {
+                    self.draft.stop_test();
+                }
+                self.snapshot.config = config;
+            }
+            return;
+        }
         if let Some(tx) = &self.cmd_tx {
             let _ = tx.send((req, None));
         }
     }
 
     fn apply_snapshot(&mut self, snap: RuntimeSnapshot) {
+        #[cfg(target_os="linux")]
+        if self.draft.offline { return; }
         let first = !self.connected_to_daemon;
+        if first || self.snapshot.config.voice.stt_model != snap.config.voice.stt_model {
+            self.pending_input_model = None;
+        }
+        if first || voice_preview::line(&self.snapshot) != voice_preview::line(&snap) {
+            self.test_speech = TextEdit::new(voice_preview::line(&snap));
+        }
         if first
             && !self.compact_chat
             && !snap.config.panel.setup_pending
@@ -350,6 +379,29 @@ impl UiState {
             self.brain_dir = TextEdit::new(snap.config.brain.project_dir.to_string_lossy());
             self.brain_dir_synced = true;
         }
+        // Refresh saved values from MCP without overwriting unsaved edits.
+        let previous = &self.snapshot.config;
+        let sync = |field: &mut TextEdit, old: &str, new: &str| {
+            if old != new && field.text == old {
+                *field = TextEdit::new(new);
+            }
+        };
+        sync(&mut self.wake_phrases, &previous.voice.wake_phrases, &snap.config.voice.wake_phrases);
+        sync(&mut self.stop_phrases, &previous.voice.stop_phrases, &snap.config.voice.stop_phrases);
+        sync(&mut self.wake_model_path, &previous.voice.wake_word_model.to_string_lossy(), &snap.config.voice.wake_word_model.to_string_lossy());
+        let (a,b) = (&previous.ambient, &snap.config.ambient);
+        sync(&mut self.address_phrases, &a.address_phrases, &b.address_phrases);
+        sync(&mut self.gate_base_url, &a.openai_base_url, &b.openai_base_url);
+        sync(&mut self.gate_model_custom, &a.openai_model, &b.openai_model);
+        sync(&mut self.dataset_dir, &a.dataset_dir.to_string_lossy(), &b.dataset_dir.to_string_lossy());
+        let (a,b) = (&previous.tts, &snap.config.tts);
+        sync(&mut self.models_dir_input, &a.models_dir.to_string_lossy(), &b.models_dir.to_string_lossy());
+        sync(&mut self.remote_tts_url, &a.remote_base_url, &b.remote_base_url);
+        sync(&mut self.remote_tts_model, &a.remote_model, &b.remote_model);
+        sync(&mut self.remote_tts_voice, &a.remote_voice, &b.remote_voice);
+        sync(&mut self.remote_tts_name, a.remote_voices.get(&a.remote_voice).map_or("", String::as_str),
+            b.remote_voices.get(&b.remote_voice).map_or("", String::as_str));
+        sync(&mut self.custom_persona_input, &a.custom_persona, &b.custom_persona);
         if !self.wake_phrases_synced {
             self.wake_phrases = TextEdit::new(&snap.config.voice.wake_phrases);
             self.wake_phrases_synced = true;
@@ -400,7 +452,14 @@ impl UiState {
         {
             self.panel.library.refresh(&snap.config);
         }
-        self.panel.sync(&snap, !self.connected_to_daemon);
+        self.panel.sync(&snap, !self.connected_to_daemon && self.panel.wizard.is_none());
+        #[cfg(target_os = "linux")]
+        if self.panel.wizard == Some(6) && !snap.config.panel.setup_pending {
+            self.panel.wizard = None;
+            self.page = if snap.config.dictation.mode == kova_core::dictation::Mode::Dictation {
+                NavPage::Dictation
+            } else { NavPage::General };
+        }
         if !self.connected_to_daemon {
             self.check_system(false);
         }
@@ -488,6 +547,12 @@ fn run_window(paths: KovaPaths, compact_chat: bool) {
     });
     spec.poll = Some(|s, now, tx| {
         let mut changed = false;
+        #[cfg(target_os = "linux")]
+        if s.draft.busy {
+            s.draft.log_progress();
+            tx.wake_at(now + 0.15);
+            changed = true;
+        }
         if matches!(s.page, NavPage::General | NavPage::Tasks)
             && s.snapshot.workers.iter().any(|w| {
                 matches!(
@@ -547,7 +612,7 @@ fn run_window(paths: KovaPaths, compact_chat: bool) {
         ("overlay", |s| *s = preview_state(NavPage::Overlay)),
         ("targets", |s| *s = preview_state(NavPage::Targets)),
         ("connections", |s| *s = preview_state(NavPage::Connections)),
-        ("voice", |s| *s = preview_state(NavPage::Voice)),
+        ("voice", |s| *s = preview_state(NavPage::Assistant)),
         ("dictation", |s| *s = preview_state(NavPage::Dictation)),
         ("ambient", |s| *s = preview_state(NavPage::Ambient)),
         ("vocabulary", |s| *s = preview_state(NavPage::Vocabulary)),
@@ -561,7 +626,7 @@ fn run_window(paths: KovaPaths, compact_chat: bool) {
         }),
         ("general", |s| *s = preview_state(NavPage::General)),
         ("system", |s| *s = preview_state(NavPage::System)),
-        ("opencode", |s| *s = preview_state(NavPage::OpenCode)),
+        ("opencode", |s| *s = preview_state(NavPage::Assistant)),
         ("preferences", |s| *s = preview_state(NavPage::Preferences)),
         ("updates", |s| *s = preview_state(NavPage::Updates)),
         ("appearance", |s| *s = preview_state(NavPage::Appearance)),
@@ -587,7 +652,10 @@ fn run_window(paths: KovaPaths, compact_chat: bool) {
 
     let cmd_tx_init = cmd_tx.clone();
     let mut cmd_rx_slot = Some(cmd_rx);
-    app.init(move || UiState {
+    #[cfg(target_os = "linux")]
+    let (draft, gate) = onboarding::prepare(&paths);
+    app.init(move || {
+    let mut state = UiState {
         page: if compact_chat {
             NavPage::Chat
         } else {
@@ -604,6 +672,12 @@ fn run_window(paths: KovaPaths, compact_chat: bool) {
             img_handle.update(|_, _| {});
         }))),
         ..UiState::default()
+    };
+    #[cfg(target_os = "linux")]
+    if let Some((cfg, start)) = draft {
+        onboarding::begin(&mut state, cfg, Some(start));
+    }
+    state
     })
     .on_ready(move |_| {
         let Some(cmd_rx) = cmd_rx_slot.take() else {
@@ -611,14 +685,23 @@ fn run_window(paths: KovaPaths, compact_chat: bool) {
         };
         let handle = handle.clone();
         let paths = paths.clone();
+        #[cfg(target_os = "linux")]
+        let gate = gate.clone();
         std::thread::Builder::new()
             .name("kova-ui-bridge".into())
             .spawn(move || {
+                #[cfg(target_os = "linux")]
+                if let Some(gate) = gate {
+                    onboarding::discover(&paths, &handle);
+                    if gate.lock().unwrap().recv().is_err() { return; }
+                }
                 let rt = tokio::runtime::Builder::new_multi_thread()
                     .worker_threads(2)
                     .enable_all()
                     .build()
                     .expect("tokio runtime for UI bridge");
+                #[cfg(target_os = "linux")]
+                let paths = KovaPaths::resolve();
                 rt.block_on(run_ui_bridge(paths, handle, cmd_rx));
             })
             .ok();
@@ -799,7 +882,7 @@ pub fn view(state: &UiState, cx: &mut Cx<UiState>) -> El {
             shell = shell.pl(10.);
         }
         shell.child(
-            panel_body(state, k, &mut overlays, width)
+            panel_body(state, k, &mut overlays, width, cx.window_size().1)
                 .fill(k.c.bg_base)
                 .radius(8.)
                 .clip_rounded(8.)
@@ -857,12 +940,14 @@ fn detail_pane(state: &UiState, k: &Kit, overlays: &mut Vec<El>, width: f32) -> 
     inner = match state.page {
         NavPage::General => home_page(state, k, overlays, inner),
         NavPage::Tasks => tasks_page(state, k, overlays, inner),
-        NavPage::OpenCode | NavPage::System => settings_index(state, k, overlays, inner),
+        NavPage::System => settings_index(state, k, overlays, inner),
         NavPage::Chat => unreachable!(),
         NavPage::Overlay => overlay_page(state, k, overlays, inner),
         NavPage::Targets => targets_page(state, k, overlays, inner),
         NavPage::Connections => connections_page(state, k, overlays, inner),
-        NavPage::Voice => voice_page(state, k, overlays, inner),
+        NavPage::Assistant => {
+            assistant_page(state, k, overlays, inner)
+        }
         NavPage::Dictation => dictation::page(state, k, overlays, inner),
         NavPage::Ambient => ambient_page(state, k, overlays, inner),
         NavPage::Vocabulary => vocabulary_page(state, k, inner),
@@ -870,6 +955,25 @@ fn detail_pane(state: &UiState, k: &Kit, overlays: &mut Vec<El>, width: f32) -> 
         NavPage::Brain => brain_page(state, k, overlays, inner),
         NavPage::Memory => memory::page(state, k, inner),
         NavPage::Privacy => privacy_page(state, k, inner),
+        NavPage::About => {
+            let mut rows = Vec::new();
+            for (name,desc,url) in [
+                ("Kova","MIT License","https://github.com/James-Wolfley/kova/blob/main/LICENSE"),
+                ("OpenCode","Assistant sessions and provider connections","https://github.com/anomalyco/opencode/blob/dev/LICENSE"),
+                ("Speech models","Orpheus: Built with Llama. Pretrained openWakeWord models are for noncommercial use. See terms for Kokoro, Parakeet, Nemotron and speech detection.", MODEL_LICENSES),
+            ] {
+                rows.push(setting_row(name,desc,Button::new("View terms ↗").on_press(move|_:&mut UiState|open_external_url(url)).build(k),k));
+            }
+            #[cfg(all(target_os = "linux", feature = "native-voice"))]
+            rows.push(hint(include_str!("../../../docs/transcribe-license.txt"), k));
+            inner
+                .child(section_card("Kova", vec![
+                    setting_row(concat!("Version ", env!("CARGO_PKG_VERSION")), "Voice assistant and dictation by James Wolfley. Released under the MIT License.",
+                        Button::new("Project ↗").on_press(|_:&mut UiState|open_external_url("https://github.com/James-Wolfley/kova")).build(k),k),
+                    hint("Built with Rust, Rune, OpenCode, sherpa-onnx and llama.cpp.",k),
+                ],k))
+                .child(section_card("Licenses and credits",rows,k))
+        }
         NavPage::Models => models_page(state, k, inner),
         NavPage::Skills => skills_page(state, k, inner),
         NavPage::Diagnostics => diagnostics_page(state, k, inner),
@@ -1193,9 +1297,8 @@ fn submit_chat_composer(s: &mut UiState, tx: &mut Tx) {
     });
 }
 
-const MODEL_LICENSES: &str = "https://github.com/James-Wolfley/kova/blob/main/docs/model-licenses.md";
-const FISH_FILES: &str = "https://huggingface.co/rodrigomt/s2-pro-gguf/tree/a7320690b5585b03b20ed6484b55926f3015f48d";
-const FISH_LICENSE: &str = "https://huggingface.co/rodrigomt/s2-pro-gguf/blob/a7320690b5585b03b20ed6484b55926f3015f48d/LICENSE.md";
+const MODEL_LICENSES: &str =
+    "https://github.com/James-Wolfley/kova/blob/main/docs/model-licenses.md";
 
 fn open_external_url(url: &str) {
     let trimmed = url.trim();
@@ -2254,8 +2357,8 @@ fn overlay_page(state: &UiState, k: &Kit, overlays: &mut Vec<El>, mut page: El) 
                 k,
             ),
             setting_row(
-                "Recent exchanges",
-                &format!("Show {max_msgs} recent exchanges with all replies. Scroll when the screen fills."),
+                "Messages per turn",
+                "The overlay fits the latest interaction. Scroll up for earlier messages.",
                 row()
                     .gap(6.0)
                     .center_y()
@@ -2732,6 +2835,16 @@ fn brain_page(state: &UiState, k: &Kit, overlays: &mut Vec<El>, mut page: El) ->
         return page;
     }
     let snap = &state.snapshot;
+    #[cfg(target_os="linux")]
+    {
+        page = page.child(section_card("", vec![panel::toggle(
+            "Allow project tasks",
+            "Let the Brain find projects and send work to OpenCode sessions.",
+            snap.config.project_routing,
+            |cfg, on| cfg.project_routing = on,
+            k,
+        )], k));
+    }
     let brain_inv = snap
         .config
         .brain
@@ -3032,6 +3145,71 @@ fn audio_devices(state: &UiState, k: &Kit, overlays: &mut Vec<El>) -> El {
     section_card("Audio devices", rows, k)
 }
 
+fn personality_card(state: &UiState, k: &Kit, overlays: &mut Vec<El>) -> El {
+    let cfg = &state.snapshot.config;
+    let persona_opts: Vec<SelectOption> = VoicePersona::choices(cfg.tts.persona)
+        .into_iter()
+        .map(|p| SelectOption::new(p.as_str(), p.label()))
+        .collect();
+    let persona_select = Select::options("voice-persona", persona_opts)
+        .label("Personality")
+        .appearance(SelectAppearance::Inline)
+        .width(340.0)
+        .current(Some(cfg.tts.persona.as_str()))
+        .open_state(&state.persona_dd, |s: &mut UiState| &mut s.persona_dd)
+        .on_choose(|s: &mut UiState, id, _| {
+            if let Some(p) = VoicePersona::parse(id) {
+                let mut next = s.snapshot.config.clone();
+                next.tts.persona = p;
+                s.send(ControlRequest::UpdateConfig { config: next });
+            }
+        })
+        .build(k, overlays);
+    let mut rows = vec![setting_row(
+        "Personality",
+        "Choose how Kova replies in chat and out loud.",
+        persona_select,
+        k,
+    )];
+    if cfg.tts.persona == VoicePersona::Custom {
+        let cfg_cp = cfg.clone();
+        rows.push(setting_row(
+            "Custom personality",
+            "Describe how Kova should act and speak (e.g. 'grumpy medieval blacksmith who reluctantly helps with Rust').",
+            row()
+                .gap(6.0)
+                .center_y()
+                .child(
+                    TextInput::new(&state.custom_persona_input)
+                        .placeholder("Describe Kova's persona…")
+                        .on_edit(|s: &mut UiState| &mut s.custom_persona_input)
+                        .build(k)
+                        .w(280.0),
+                )
+                .child(
+                    Button::new("Save")
+                        .variant(ButtonVariant::Neutral)
+                        .on_press(move |s: &mut UiState| {
+                            let cp = s.custom_persona_input.text.trim().to_string();
+                            let mut next = cfg_cp.clone();
+                            next.tts.custom_persona = cp;
+                            s.send(ControlRequest::UpdateConfig { config: next });
+                        })
+                        .build(k),
+                ),
+            k,
+        ));
+    }
+    section_card("Replies", rows, k)
+}
+
+fn assistant_page(state: &UiState, k: &Kit, overlays: &mut Vec<El>, page: El) -> El {
+    let page = page
+        .child(personality_card(state, k, overlays))
+        .child(opencode_links(state, k, NavPage::Assistant));
+    voice_page(state, k, overlays, page)
+}
+
 fn voice_page(state: &UiState, k: &Kit, overlays: &mut Vec<El>, mut page: El) -> El {
     let snap = &state.snapshot;
     let cfg = &snap.config;
@@ -3054,7 +3232,7 @@ fn voice_page(state: &UiState, k: &Kit, overlays: &mut Vec<El>, mut page: El) ->
     let tts_backend_opts: Vec<SelectOption> = TtsBackendKind::ALL
         .iter()
         .map(|b| {
-            let tier = advice.label(*b, cfg.tts.fish_quant);
+            let tier = advice.label(*b);
             let label = if tier.is_empty() {
                 b.label().to_owned()
             } else {
@@ -3112,44 +3290,8 @@ fn voice_page(state: &UiState, k: &Kit, overlays: &mut Vec<El>, mut page: El) ->
 
     // Inline 1-click download prompt if the selected TTS tier is missing weights.
     let missing_tts = missing_model_ids_for_tts(&cfg.tts, &cfg.tts.models_dir);
-    if cfg.tts.backend == TtsBackendKind::FishS2 {
-        let files = kova_core::required_model_ids_for_tts(&cfg.tts)
-            .into_iter()
-            .filter_map(kova_core::find_model_spec)
-            .filter_map(|s| s.rel_path.strip_prefix("fish-s2/"))
-            .collect::<Vec<_>>()
-            .join(" and ");
-        tts_rows.push(setting_row(
-            "Built with Fish Audio",
-            "Review the Research License first. Commercial use requires a separate written agreement.",
-            Button::new("License")
-                .on_press(|_: &mut UiState| open_external_url(FISH_LICENSE))
-                .build(k),
-            k,
-        ));
-        tts_rows.push(setting_row(
-            if missing_tts.is_empty() { "Files detected" } else { "Manual setup" },
-            &format!(
-                "Save {files} in {}. Restart Kova after copying.",
-                cfg.tts.models_dir.join("fish-s2").display()
-            ),
-            Button::new("View files")
-                .on_press(|_: &mut UiState| open_external_url(FISH_FILES))
-                .build(k),
-            k,
-        ));
-    } else if !missing_tts.is_empty() {
+    if !missing_tts.is_empty() {
         let backend_now = cfg.tts.backend;
-        if backend_now == TtsBackendKind::Orpheus {
-            tts_rows.push(setting_row(
-                "Built with Llama",
-                "Review the Llama 3.2 terms before downloading Orpheus.",
-                Button::new("Model licenses")
-                    .on_press(|_: &mut UiState| open_external_url(MODEL_LICENSES))
-                    .build(k),
-                k,
-            ));
-        }
         let downloading_any = missing_tts.iter().any(|mid| {
             snap.model_downloads.iter().any(|d| {
                 d.model_id == *mid
@@ -3162,8 +3304,14 @@ fn voice_page(state: &UiState, k: &Kit, overlays: &mut Vec<El>, mut page: El) ->
         tts_rows.push(setting_row(
             "Model download required",
             &format!(
-                "Missing {} for {}. Download directly in Kova (no bundled weights).",
-                missing_tts.join(", "),
+                "Install {} to use {} for replies. Review terms under About.",
+                human_bytes(
+                    missing_tts
+                        .iter()
+                        .filter_map(|id| kova_core::find_model_spec(id))
+                        .map(|m| m.expected_bytes)
+                        .sum()
+                ),
                 backend_now.short_label()
             ),
             Button::new(if downloading_any {
@@ -3206,7 +3354,7 @@ fn voice_page(state: &UiState, k: &Kit, overlays: &mut Vec<El>, mut page: El) ->
                 .build(k, overlays);
             tts_rows.push(setting_row(
                 "Kokoro voice",
-                "Natural CPU-only speaker identity (0 MB VRAM).",
+                "Choose a voice for quick spoken replies.",
                 k_sel,
                 k,
             ));
@@ -3262,183 +3410,11 @@ fn voice_page(state: &UiState, k: &Kit, overlays: &mut Vec<El>, mut page: El) ->
                 .build(k, overlays);
             tts_rows.push(setting_row("Orpheus voice", "", voice_select, k));
         }
-        TtsBackendKind::FishS2 => {
-            let quant_opts: Vec<SelectOption> = FishS2Quant::ALL
-                .iter()
-                .map(|q| SelectOption::new(q.as_str(), q.label()))
-                .collect();
-            let quant_sel = Select::options("fish-s2-quant", quant_opts)
-                .label("Fish S2 quant")
-                .appearance(SelectAppearance::Inline)
-                .width(340.0)
-                .current(Some(cfg.tts.fish_quant.as_str()))
-                .open_state(&state.fish_quant_dd, |s: &mut UiState| &mut s.fish_quant_dd)
-                .on_choose(|s: &mut UiState, id, _| {
-                    if let Some(q) = FishS2Quant::parse(id) {
-                        let mut next = s.snapshot.config.clone();
-                        next.tts.fish_quant = q;
-                        s.send(ControlRequest::UpdateConfig { config: next });
-                    }
-                })
-                .build(k, overlays);
-            tts_rows.push(setting_row(
-                "Quantization",
-                "Pick the Fish Audio S2 Pro GGUF quantization (default Q8_0).",
-                quant_sel,
-                k,
-            ));
-            tts_rows.push(cloned_voice_selector_row(state, cfg, snap, k, overlays));
-            let fish_temp = cfg.tts.fish_temperature;
-            let cfg_cons = cfg.clone();
-            let cfg_bal = cfg.clone();
-            let cfg_expr = cfg.clone();
-            tts_rows.push(setting_row(
-                "Voice consistency",
-                &format!(
-                    "Current: {:.2} (lower = tighter voice lock & less variation; higher = wilder delivery).",
-                    fish_temp
-                ),
-                row()
-                    .gap(6.0)
-                    .child(
-                        Button::new("Consistent (0.45)")
-                            .variant(if fish_temp <= 0.50 {
-                                ButtonVariant::Contrast
-                            } else {
-                                ButtonVariant::Neutral
-                            })
-                            .on_press(move |s: &mut UiState| {
-                                let mut next = cfg_cons.clone();
-                                next.tts.fish_temperature = 0.45;
-                                next.tts.fish_top_p = 0.65;
-                                next.tts.fish_top_k = 16;
-                                s.send(ControlRequest::UpdateConfig { config: next });
-                            })
-                            .build(k),
-                    )
-                    .child(
-                        Button::new("Balanced (0.60)")
-                            .variant(if fish_temp > 0.50 && fish_temp <= 0.68 {
-                                ButtonVariant::Contrast
-                            } else {
-                                ButtonVariant::Neutral
-                            })
-                            .on_press(move |s: &mut UiState| {
-                                let mut next = cfg_bal.clone();
-                                next.tts.fish_temperature = 0.60;
-                                next.tts.fish_top_p = 0.70;
-                                next.tts.fish_top_k = 20;
-                                s.send(ControlRequest::UpdateConfig { config: next });
-                            })
-                            .build(k),
-                    )
-                    .child(
-                        Button::new("Expressive (0.75)")
-                            .variant(if fish_temp > 0.68 {
-                                ButtonVariant::Contrast
-                            } else {
-                                ButtonVariant::Neutral
-                            })
-                            .on_press(move |s: &mut UiState| {
-                                let mut next = cfg_expr.clone();
-                                next.tts.fish_temperature = 0.75;
-                                next.tts.fish_top_p = 0.80;
-                                next.tts.fish_top_k = 30;
-                                s.send(ControlRequest::UpdateConfig { config: next });
-                            })
-                            .build(k),
-                    ),
-                k,
-            ));
-            let play_mode = cfg.tts.fish_playback_mode;
-            let cfg_full = cfg.clone();
-            let cfg_sent = cfg.clone();
-            let cfg_live = cfg.clone();
-            tts_rows.push(setting_row(
-                "Playback buffering",
-                match play_mode {
-                    FishPlaybackMode::FullUtterance => {
-                        "Renders the full reply before playing — zero mid-speech pauses even when slower than real-time."
-                    }
-                    FishPlaybackMode::SentenceBySentence => {
-                        "Renders each sentence completely before playing — starts sooner on long replies without mid-sentence chops."
-                    }
-                    FishPlaybackMode::LiveStream => {
-                        "Live chunked streaming with a 3 s startup buffer — best only if your GPU runs faster than real-time."
-                    }
-                },
-                row()
-                    .gap(6.0)
-                    .child(
-                        Button::new(FishPlaybackMode::FullUtterance.label())
-                            .variant(if play_mode == FishPlaybackMode::FullUtterance {
-                                ButtonVariant::Contrast
-                            } else {
-                                ButtonVariant::Neutral
-                            })
-                            .on_press(move |s: &mut UiState| {
-                                let mut next = cfg_full.clone();
-                                next.tts.fish_playback_mode = FishPlaybackMode::FullUtterance;
-                                s.send(ControlRequest::UpdateConfig { config: next });
-                            })
-                            .build(k),
-                    )
-                    .child(
-                        Button::new(FishPlaybackMode::SentenceBySentence.label())
-                            .variant(if play_mode == FishPlaybackMode::SentenceBySentence {
-                                ButtonVariant::Contrast
-                            } else {
-                                ButtonVariant::Neutral
-                            })
-                            .on_press(move |s: &mut UiState| {
-                                let mut next = cfg_sent.clone();
-                                next.tts.fish_playback_mode = FishPlaybackMode::SentenceBySentence;
-                                s.send(ControlRequest::UpdateConfig { config: next });
-                            })
-                            .build(k),
-                    )
-                    .child(
-                        Button::new(FishPlaybackMode::LiveStream.label())
-                            .variant(if play_mode == FishPlaybackMode::LiveStream {
-                                ButtonVariant::Contrast
-                            } else {
-                                ButtonVariant::Neutral
-                            })
-                            .on_press(move |s: &mut UiState| {
-                                let mut next = cfg_live.clone();
-                                next.tts.fish_playback_mode = FishPlaybackMode::LiveStream;
-                                s.send(ControlRequest::UpdateConfig { config: next });
-                            })
-                            .build(k),
-                    ),
-                k,
-            ));
-            tts_rows.push(setting_row(
-                "Fish voice helper",
-                if snap.native_engines.s2_installed {
-                    "Kova found the Fish voice helper."
-                } else {
-                    "Fish needs a separate helper. Choose Kokoro or Orpheus for setup inside Kova."
-                },
-                Badge::new(if snap.native_engines.s2_installed {
-                    "Installed"
-                } else {
-                    "Missing"
-                })
-                .variant(if snap.native_engines.s2_installed {
-                    BadgeVariant::Success
-                } else {
-                    BadgeVariant::Warning
-                })
-                .build(k),
-                k,
-            ));
-        }
         TtsBackendKind::RemoteOpenAi => {
             let cfg_rem = cfg.clone();
             tts_rows.push(setting_row(
                 "Remote Server URL",
-                "Base URL of any OpenAI-compatible /v1/audio/speech TTS server (Kokoro-FastAPI, Fish, vLLM-Omni, OpenAI).",
+                "Base URL of any OpenAI-compatible /v1/audio/speech TTS server (Kokoro-FastAPI, vLLM-Omni, OpenAI).",
                 row()
                     .gap(6.0)
                     .center_y()
@@ -3628,8 +3604,8 @@ fn voice_page(state: &UiState, k: &Kit, overlays: &mut Vec<El>, mut page: El) ->
         }
     }
 
-    // Expressive speech and persona
-    if cfg.tts.backend.supports_expressive_tags() {
+    // Expressive speech
+    if cfg.tts.backend.supports_expressive_tags() && missing_tts.is_empty() {
         let expr = cfg.tts.expressive;
         let expr_desc = "Let Kova add sounds like laughter or sighs to spoken replies.";
         tts_rows.push(setting_row(
@@ -3646,76 +3622,46 @@ fn voice_page(state: &UiState, k: &Kit, overlays: &mut Vec<El>, mut page: El) ->
         ));
     }
 
-    let persona_opts: Vec<SelectOption> = VoicePersona::ALL
-        .iter()
-        .map(|p| SelectOption::new(p.as_str(), p.label()))
-        .collect();
-    let persona_select = Select::options("voice-persona", persona_opts)
-        .label("Personality")
-        .appearance(SelectAppearance::Inline)
-        .width(340.0)
-        .current(Some(cfg.tts.persona.as_str()))
-        .open_state(&state.persona_dd, |s: &mut UiState| &mut s.persona_dd)
-        .on_choose(|s: &mut UiState, id, _| {
-            if let Some(p) = VoicePersona::parse(id) {
-                let mut next = s.snapshot.config.clone();
-                next.tts.persona = p;
-                s.send(ControlRequest::UpdateConfig { config: next });
-            }
-        })
-        .build(k, overlays);
-    tts_rows.push(setting_row(
-        "Personality",
-        "Choose how Kova speaks to you.",
-        persona_select,
-        k,
-    ));
-
-    if cfg.tts.persona == VoicePersona::Custom {
-        let cfg_cp = cfg.clone();
-        tts_rows.push(setting_row(
-            "Custom personality",
-            "Describe how Kova should act and speak (e.g. 'grumpy medieval blacksmith who reluctantly helps with Rust').",
-            row()
-                .gap(6.0)
-                .center_y()
-                .child(
-                    TextInput::new(&state.custom_persona_input)
-                        .placeholder("Describe Kova's persona…")
-                        .on_edit(|s: &mut UiState| &mut s.custom_persona_input)
-                        .build(k)
-                        .w(280.0),
-                )
-                .child(
-                    Button::new("Save")
-                        .variant(ButtonVariant::Neutral)
-                        .on_press(move |s: &mut UiState| {
-                            let cp = s.custom_persona_input.text.trim().to_string();
-                            let mut next = cfg_cp.clone();
-                            next.tts.custom_persona = cp;
-                            s.send(ControlRequest::UpdateConfig { config: next });
-                        })
-                        .build(k),
-                ),
-            k,
-        ));
-    }
-
+    let bundled = cfg!(target_os = "linux")
+        && matches!(
+            cfg.tts.backend,
+            TtsBackendKind::Kokoro | TtsBackendKind::Orpheus
+        );
+    #[cfg(target_os = "linux")]
+    let playing = state.draft.playing;
+    #[cfg(not(target_os = "linux"))]
+    let playing = false;
+    let greeting = TextEdit::new(voice_preview::line(snap));
+    let recorded = bundled && !missing_tts.is_empty();
+    let play_greeting = bundled
+        && (recorded
+            || state.test_speech.text.trim().is_empty()
+            || state.test_speech.text.trim() == greeting.text);
     let test_row = row()
         .w_full()
         .gap(8.0)
         .center_y()
         .child(
-            TextInput::new(&state.test_speech)
-                .placeholder(voice_preview::line(snap))
-                .on_edit(|s: &mut UiState| &mut s.test_speech)
-                .build(k)
-                .grow(1.0),
+            TextInput::new(if recorded {
+                &greeting
+            } else {
+                &state.test_speech
+            })
+            .disabled(recorded)
+            .placeholder(voice_preview::line(snap))
+            .on_edit(|s: &mut UiState| &mut s.test_speech)
+            .build(k)
+            .grow(1.0),
         )
         .child(
-            Button::new("Test voice")
+            Button::new(if playing { "Playing…" } else { "Test voice" })
+                .disabled(playing || (!bundled && !missing_tts.is_empty()))
                 .variant(ButtonVariant::Contrast)
-                .on_press(|s: &mut UiState| {
+                .on_press(move |s: &mut UiState| {
+                    #[cfg(target_os = "linux")]
+                    if play_greeting {
+                        return onboarding::play(s);
+                    }
                     let t = voice_preview::text(&s.snapshot, &s.test_speech.text);
                     s.send(ControlRequest::SpeakTest { text: t });
                 })
@@ -3730,136 +3676,6 @@ fn voice_page(state: &UiState, k: &Kit, overlays: &mut Vec<El>, mut page: El) ->
     page = page
         .child(section_card("Voice", tts_rows, k))
         .child(section_card("Voice preview", preview_rows, k));
-
-    // Saved voices for Fish S2 Pro
-    let mut clone_rows = vec![
-        row()
-            .w_full()
-            .gap(8.0)
-            .center_y()
-            .child(
-                TextInput::new(&state.clone_voice_name)
-                    .placeholder("Voice name (e.g. Jarvis)")
-                    .on_edit(|s: &mut UiState| &mut s.clone_voice_name)
-                    .build(k)
-                    .w(180.0),
-            )
-            .child(
-                TextInput::new(&state.clone_voice_transcript)
-                    .placeholder("Optional transcript (auto-transcribed via Parakeet if blank)")
-                    .on_edit(|s: &mut UiState| &mut s.clone_voice_transcript)
-                    .build(k)
-                    .grow(1.0),
-            )
-            .child(if snap.voice_sample_recording {
-                Button::new("Cancel Rec")
-                    .variant(ButtonVariant::Danger)
-                    .on_press(|s: &mut UiState| s.send(ControlRequest::CancelClonedVoiceRecord))
-                    .build(k)
-            } else {
-                Button::new("Record 3–8s")
-                    .variant(ButtonVariant::Contrast)
-                    .on_press(|s: &mut UiState| {
-                        let name = s.clone_voice_name.text.trim().to_string();
-                        s.clone_voice_name = TextEdit::new("");
-                        s.send(ControlRequest::RecordClonedVoice { name });
-                    })
-                    .build(k)
-            })
-            .child(
-                Button::new("Import .wav")
-                    .variant(ButtonVariant::Neutral)
-                    .on_press(|_s: &mut UiState, tx: &mut Tx| {
-                        let opts = FileDialogOptions {
-                            title: "Import Reference Voice WAV (3–10 seconds)".into(),
-                            ..Default::default()
-                        };
-                        tx.open_files::<UiState>(opts, |s, res, _| {
-                            if let Ok(Some(paths)) = res {
-                                if let Some(wav_path) = paths.into_iter().next() {
-                                    let name = s.clone_voice_name.text.trim().to_string();
-                                    let tr = s.clone_voice_transcript.text.trim().to_string();
-                                    s.clone_voice_name = TextEdit::new("");
-                                    s.clone_voice_transcript = TextEdit::new("");
-                                    s.send(ControlRequest::ImportClonedVoice {
-                                        name,
-                                        wav_path,
-                                        transcript: if tr.is_empty() { None } else { Some(tr) },
-                                    });
-                                }
-                            }
-                        });
-                    })
-                    .build(k),
-            ),
-    ];
-
-    if snap.voice_sample_recording {
-        clone_rows.push(
-            text("Recording voice reference — speak naturally for 3–8 seconds, then pause. Parakeet will auto-transcribe it.")
-                .font(k.ty.caption())
-                .color(k.c.info.fg)
-                .wrap(),
-        );
-    }
-
-    if snap.cloned_voices.is_empty() {
-        clone_rows.push(
-            text("No cloned voices saved yet. Record a 3–8s sample or import a clean .wav file for zero-shot cloning in Fish S2 Pro.")
-                .font(k.ty.caption())
-                .color(k.c.text_faint)
-                .wrap(),
-        );
-    } else {
-        for prof in &snap.cloned_voices {
-            let is_active = cfg.tts.cloned_voice_id.as_deref() == Some(prof.id.as_str());
-            let pid_use = prof.id.clone();
-            let pid_del = prof.id.clone();
-            let cfg_use = cfg.clone();
-            let snippet: String = prof.transcript.chars().take(72).collect();
-            let desc = if snippet.is_empty() {
-                format!(
-                    "{:.1}s · {}",
-                    prof.duration_secs,
-                    short_path(&prof.wav_path.to_string_lossy())
-                )
-            } else {
-                format!("{:.1}s · \"{snippet}\"", prof.duration_secs)
-            };
-            clone_rows.push(setting_row(
-                &prof.name,
-                &desc,
-                row()
-                    .gap(6.0)
-                    .center_y()
-                    .child(if is_active {
-                        Badge::new("Active").variant(BadgeVariant::Success).build(k)
-                    } else {
-                        Button::new("Use")
-                            .variant(ButtonVariant::Neutral)
-                            .on_press(move |s: &mut UiState| {
-                                let mut next = cfg_use.clone();
-                                next.tts.cloned_voice_id = Some(pid_use.clone());
-                                s.send(ControlRequest::UpdateConfig { config: next });
-                            })
-                            .build(k)
-                    })
-                    .child(
-                        Button::new("Delete")
-                            .variant(ButtonVariant::Ghost)
-                            .on_press(move |s: &mut UiState| {
-                                s.send(ControlRequest::DeleteClonedVoice {
-                                    voice_id: pid_del.clone(),
-                                });
-                            })
-                            .build(k),
-                    ),
-                k,
-            ));
-        }
-    }
-
-    page = page.child(section_card("Voice cloning", clone_rows, k));
 
     page
 }
@@ -3888,7 +3704,7 @@ fn models_page(state: &UiState, k: &Kit, mut page: El) -> El {
                         let raw = s.models_dir_input.text.trim().to_string();
                         if !raw.is_empty() {
                             let mut next = cfg_mdir_save.clone();
-                            next.tts.models_dir = PathBuf::from(raw);
+                            next.set_models_folder(PathBuf::from(raw));
                             s.send(ControlRequest::UpdateConfig { config: next });
                         }
                     })
@@ -3901,7 +3717,7 @@ fn models_page(state: &UiState, k: &Kit, mut page: El) -> El {
                         let def = KovaPaths::resolve().models_dir();
                         s.models_dir_input = TextEdit::new(def.to_string_lossy());
                         let mut next = cfg_mdir_reset.clone();
-                        next.tts.models_dir = def;
+                        next.set_models_folder(def);
                         s.send(ControlRequest::UpdateConfig { config: next });
                     })
                     .build(k),
@@ -3909,6 +3725,12 @@ fn models_page(state: &UiState, k: &Kit, mut page: El) -> El {
         k,
     )];
 
+    if KovaPaths::resolve().is_portable() {
+        model_rows = vec![hint(
+            &format!("Portable models: {}", cfg.tts.models_dir.display()),
+            k,
+        )];
+    }
     model_rows.extend(model_groups(state, k));
     model_rows.push(
         row()
@@ -3917,7 +3739,7 @@ fn models_page(state: &UiState, k: &Kit, mut page: El) -> El {
             .center_y()
             .child(
                 text(if snap.models_loaded {
-                    "Models are loaded in memory/VRAM."
+                    "Your speech models are ready."
                 } else {
                     "Models are currently unloaded."
                 })
@@ -3946,69 +3768,12 @@ fn models_page(state: &UiState, k: &Kit, mut page: El) -> El {
     page
 }
 
-fn cloned_voice_selector_row(
-    state: &UiState,
-    cfg: &kova_core::KovaConfig,
-    snap: &RuntimeSnapshot,
-    k: &Kit,
-    overlays: &mut Vec<El>,
-) -> El {
-    let mut opts = Vec::new();
-    let cur = cfg.tts.cloned_voice_id.as_deref().map(str::trim)
-        .filter(|id| !id.is_empty()).unwrap_or("random");
-    let presets = kova_core::KovaPaths::resolve().voices_dir().join("presets");
-    for preset in CLONE_VOICE_PRESETS {
-        if presets.join(format!("{}.wav", preset.slug)).is_file()
-            && presets.join(format!("{}.json", preset.slug)).is_file()
-        {
-            opts.push(SelectOption::new(preset.id, preset.label));
-        } else if cur == preset.id {
-            opts.push(SelectOption::new(preset.id, "Missing reference · choose a voice"));
-        }
-    }
-    for p in &snap.cloned_voices {
-        opts.push(SelectOption::new(
-            &p.id,
-            format!("Cloned · {} ({:.1}s)", p.name, p.duration_secs),
-        ));
-    }
-    opts.push(SelectOption::new("random", "Random Voice (Unconditioned)"));
-
-    let sel = Select::options("cloned-voice-select", opts)
-        .label("Voice / reference")
-        .appearance(SelectAppearance::Inline)
-        .width(340.0)
-        .current(Some(cur))
-        .open_state(&state.cloned_voice_dd, |s: &mut UiState| {
-            &mut s.cloned_voice_dd
-        })
-        .on_choose(|s: &mut UiState, id, _| {
-            let mut next = s.snapshot.config.clone();
-            next.tts.cloned_voice_id = Some(id.to_owned());
-            s.send(ControlRequest::UpdateConfig { config: next });
-        })
-        .build(k, overlays);
-
-    setting_row(
-        "Fish voice",
-        "Choose Random Voice or a local recording you have permission to use.",
-        sel,
-        k,
-    )
-}
-
 // ---------------------------------------------------------------------------
 // 5. Ambient Mode ("Person Beside Me" + Follow-Up + Shadow Monitor)
 // ---------------------------------------------------------------------------
 
-fn show_dev_modes() -> bool {
-    cfg!(debug_assertions)
-        || std::env::var("KOVA_DEV_MODES")
-            .is_ok_and(|v| matches!(v.trim(), "1" | "true" | "yes" | "on"))
-}
-
-fn listening_mode_options(current: ListeningMode) -> Vec<SelectOption> {
-    let mut opts = vec![
+fn listening_mode_options() -> Vec<SelectOption> {
+    vec![
         SelectOption::new(
             ListeningMode::WakeWord.as_str(),
             ListeningMode::WakeWord.label(),
@@ -4024,17 +3789,7 @@ fn listening_mode_options(current: ListeningMode) -> Vec<SelectOption> {
             ListeningMode::AmbientLive.label(),
         )
         .detail("Responds naturally when addressed without needing a wake word"),
-    ];
-    if show_dev_modes() || current == ListeningMode::AmbientShadow {
-        opts.push(
-            SelectOption::new(
-                ListeningMode::AmbientShadow.as_str(),
-                ListeningMode::AmbientShadow.label(),
-            )
-            .detail("Dev dry-run — logs gate decisions without responding"),
-        );
-    }
-    opts
+    ]
 }
 
 fn microphone_select(state: &UiState, k: &Kit, overlays: &mut Vec<El>) -> El {
@@ -4059,6 +3814,116 @@ fn microphone_select(state: &UiState, k: &Kit, overlays: &mut Vec<El>) -> El {
         })
         .build(k, overlays)
 }
+fn choose_input_model(s: &mut UiState, model: SttModel) {
+    if s.snapshot.dictation.active || !s.connected_to_daemon {
+        return;
+    }
+    let installed = s.snapshot.models.iter().any(|m| m.id == model.id() && m.installed);
+    s.pending_input_model = (!installed).then_some(model);
+    if installed && model != s.snapshot.config.voice.stt_model {
+        let mut config = s.snapshot.config.clone();
+        config.voice.stt_model = model;
+        s.send(ControlRequest::UpdateConfig { config });
+    }
+}
+
+fn input_model_picker(state: &UiState, selected: SttModel, setup: bool) -> Select {
+    let cfg = &state.snapshot.config;
+    let recommended = recommendations::Advice::for_state(state).input();
+    let options = SttModel::ALL.into_iter().map(|model| {
+        let spec = kova_core::find_model_spec(model.id()).expect("input model in catalog");
+        let installed = if setup {
+            spec.is_installed(&cfg.tts.models_dir)
+        } else {
+            state.snapshot.models.iter().any(|a| a.id == spec.id && a.installed)
+        };
+        let status = if !installed {
+            human_bytes(spec.expected_bytes)
+        } else if !setup && cfg.voice.stt_model == model {
+            "In use".into()
+        } else {
+            "Installed".into()
+        };
+        let badge = if model == recommended { " · Recommended" } else { "" };
+        SelectOption::new(model.id(), format!("{}{badge} · {status}", model.label()))
+    }).collect::<Vec<_>>();
+    Select::options("input-model", options)
+        .label("Input model")
+        .appearance(SelectAppearance::Inline)
+        .width(if setup { 278. } else { 340. })
+        .menu_min_width(445.)
+        .current(Some(selected.id()))
+        .current_label(Some(selected.label()))
+        .open_state(&state.input_model_dd, |s: &mut UiState| &mut s.input_model_dd)
+}
+
+fn recognition_card(state: &UiState, k: &Kit, overlays: &mut Vec<El>) -> El {
+    let snap = &state.snapshot;
+    let voice = &snap.config.voice;
+    let locked = snap.dictation.active || !state.connected_to_daemon;
+    let model = state.pending_input_model.unwrap_or(voice.stt_model);
+    let id = model.id();
+    let picker = input_model_picker(state, model, false)
+        .disabled(locked)
+        .on_choose(|s: &mut UiState, id, _| {
+            if let Some(m) = SttModel::ALL.into_iter().find(|m| m.id() == id) {
+                choose_input_model(s, m);
+            }
+        }).build(k, overlays);
+    let detail = if model != voice.stt_model {
+        format!("Still using {} for commands and dictation.", voice.stt_model.label())
+    } else {
+        format!("Recommended for this computer: {}.", recommendations::Advice::for_state(state).input().label())
+    };
+    let mut rows = vec![setting_row("Input model", &detail, picker, k)];
+    if let Some(asset) = snap.models.iter().find(|m| m.id == id)
+        && (!asset.installed || model != voice.stt_model)
+    {
+        let installed = asset.installed;
+        let dl = snap.model_downloads.iter().find(|d| d.model_id == id);
+        let running = dl.is_some_and(|d| matches!(d.state, DownloadState::Downloading | DownloadState::Extracting));
+        let detail = if running {
+            format!("{} of {}", human_bytes(dl.unwrap().downloaded_bytes), human_bytes(asset.expected_bytes))
+        } else if installed {
+            "Ready for voice commands and dictation.".into()
+        } else {
+            dl.and_then(|d| d.error.clone()).unwrap_or_else(|| format!("{} to download", human_bytes(asset.expected_bytes)))
+        };
+        let label = if running { "Cancel" } else if installed { "Use model" } else { "Install model" };
+        rows.push(setting_row(if installed { "Model installed" } else { "Model download" }, &detail, Button::new(label)
+            .variant(ButtonVariant::Contrast)
+            .disabled(locked && !running)
+            .on_press(move |s: &mut UiState| {
+                if running {
+                    s.send(ControlRequest::CancelModelDownload { model_id: id.into() });
+                } else if !installed {
+                    s.send(ControlRequest::DownloadModel { model_id: id.into() });
+                } else {
+                    choose_input_model(s, model);
+                }
+            }).build(k), k));
+    }
+    if model != SttModel::Sherpa {
+        const DEVICES: [(SttDevice, &str); 3] = [(SttDevice::Auto, "Auto"), (SttDevice::Vulkan, "Vulkan"), (SttDevice::Cpu, "CPU")];
+        let devices = Select::options("input-processor", DEVICES.map(|(_, name)| SelectOption::new(name, name)).to_vec())
+            .label("Processor")
+            .appearance(SelectAppearance::Inline)
+            .width(240.)
+            .disabled(locked || model != voice.stt_model)
+            .current(DEVICES.iter().find(|(d, _)| *d == voice.stt_device).map(|(_, name)| *name))
+            .open_state(&state.processor_dd, |s: &mut UiState| &mut s.processor_dd)
+            .on_choose(|s: &mut UiState, id, _| {
+                if let Some((device, _)) = DEVICES.into_iter().find(|(_, name)| *name == id) {
+                    let mut config = s.snapshot.config.clone();
+                    config.voice.stt_device = device;
+                    s.send(ControlRequest::UpdateConfig { config });
+                }
+            }).build(k, overlays);
+        rows.push(setting_row("Processor", "Auto tries Vulkan first and falls back to CPU.", devices, k));
+    }
+    section_card("Speech recognition", rows, k)
+}
+
 fn ambient_page(state: &UiState, k: &Kit, overlays: &mut Vec<El>, mut page: El) -> El {
     let snap = &state.snapshot;
     let amb = &snap.config.ambient;
@@ -4108,8 +3973,11 @@ fn ambient_page(state: &UiState, k: &Kit, overlays: &mut Vec<El>, mut page: El) 
             k,
         ));
     }
+    if cfg!(all(target_os = "linux", feature = "native-voice")) && state.panel.wizard.is_none() {
+        page = page.child(recognition_card(state, k, overlays));
+    }
     // Listening mode
-    let mode_select = Select::options("ambient-mode-select", listening_mode_options(amb.mode))
+    let mode_select = Select::options("ambient-mode-select", listening_mode_options())
         .label("Listening mode")
         .appearance(SelectAppearance::Inline)
         .width(340.0)
@@ -4290,43 +4158,6 @@ fn ambient_page(state: &UiState, k: &Kit, overlays: &mut Vec<El>, mut page: El) 
         k,
     );
 
-    let pause_ms = amb.ambient_end_silence_ms;
-    let max_turn_s = amb.ambient_max_turn_secs;
-    let cfg_p_dec = snap.config.clone();
-    let cfg_p_inc = snap.config.clone();
-    let pause_row = setting_row(
-        "Pause and duration",
-        &format!(
-            "Wait {:.1} s of silence before ending a turn (max {max_turn_s} s per turn so long thoughts aren't cut off).",
-            pause_ms as f32 / 1000.0
-        ),
-        row()
-            .gap(6.0)
-            .child(
-                Button::new("− 0.2s")
-                    .variant(ButtonVariant::Neutral)
-                    .on_press(move |s: &mut UiState| {
-                        let mut next = cfg_p_dec.clone();
-                        next.ambient.ambient_end_silence_ms =
-                            next.ambient.ambient_end_silence_ms.saturating_sub(200);
-                        s.send(ControlRequest::UpdateConfig { config: next });
-                    })
-                    .build(k),
-            )
-            .child(
-                Button::new("+ 0.2s")
-                    .variant(ButtonVariant::Neutral)
-                    .on_press(move |s: &mut UiState| {
-                        let mut next = cfg_p_inc.clone();
-                        next.ambient.ambient_end_silence_ms =
-                            next.ambient.ambient_end_silence_ms.saturating_add(200);
-                        s.send(ControlRequest::UpdateConfig { config: next });
-                    })
-                    .build(k),
-            ),
-        k,
-    );
-
     let thr = amb.confidence_threshold;
     let threshold_row = setting_row(
         "Response threshold",
@@ -4382,7 +4213,11 @@ fn ambient_page(state: &UiState, k: &Kit, overlays: &mut Vec<El>, mut page: El) 
 
     let wake_engine_row = setting_row(
         "Wake word engine",
-        "Use custom text wake phrases locally via Sherpa KWS, or a pretrained openWakeWord .onnx model.",
+        if amb.mode.is_ambient() {
+            "Choose Sherpa KWS for spoken dictation starts. The assistant uses your address phrases."
+        } else {
+            "Use custom text wake phrases locally via Sherpa KWS, or a pretrained openWakeWord .onnx model."
+        },
         wake_engine_select,
         k,
     );
@@ -4559,65 +4394,6 @@ fn ambient_page(state: &UiState, k: &Kit, overlays: &mut Vec<El>, mut page: El) 
         k,
     );
 
-    let grace_ms = cfg.voice.wake_grace_ms;
-    let end_ms = cfg.voice.end_silence_ms;
-    let cfg_g_dec = cfg.clone();
-    let cfg_g_inc = cfg.clone();
-    let cfg_e_dec = cfg.clone();
-    let cfg_e_inc = cfg.clone();
-
-    let timing_row = setting_row(
-        "Timing",
-        &format!(
-            "Wake grace: {:.1} s  ·  End silence: {:.1} s",
-            grace_ms as f32 / 1000.0,
-            end_ms as f32 / 1000.0
-        ),
-        row()
-            .gap(6.0)
-            .child(
-                Button::new("Grace −")
-                    .variant(ButtonVariant::Neutral)
-                    .on_press(move |s: &mut UiState| {
-                        let mut next = cfg_g_dec.clone();
-                        next.voice.wake_grace_ms = next.voice.wake_grace_ms.saturating_sub(1000);
-                        s.send(ControlRequest::UpdateConfig { config: next });
-                    })
-                    .build(k),
-            )
-            .child(
-                Button::new("Grace +")
-                    .variant(ButtonVariant::Neutral)
-                    .on_press(move |s: &mut UiState| {
-                        let mut next = cfg_g_inc.clone();
-                        next.voice.wake_grace_ms = next.voice.wake_grace_ms.saturating_add(1000);
-                        s.send(ControlRequest::UpdateConfig { config: next });
-                    })
-                    .build(k),
-            )
-            .child(
-                Button::new("Silence −")
-                    .variant(ButtonVariant::Neutral)
-                    .on_press(move |s: &mut UiState| {
-                        let mut next = cfg_e_dec.clone();
-                        next.voice.end_silence_ms = next.voice.end_silence_ms.saturating_sub(300);
-                        s.send(ControlRequest::UpdateConfig { config: next });
-                    })
-                    .build(k),
-            )
-            .child(
-                Button::new("Silence +")
-                    .variant(ButtonVariant::Neutral)
-                    .on_press(move |s: &mut UiState| {
-                        let mut next = cfg_e_inc.clone();
-                        next.voice.end_silence_ms = next.voice.end_silence_ms.saturating_add(300);
-                        s.send(ControlRequest::UpdateConfig { config: next });
-                    })
-                    .build(k),
-            ),
-        k,
-    );
-
     let stop_phrases_row = col()
         .w_full()
         .gap(6.0)
@@ -4659,7 +4435,7 @@ fn ambient_page(state: &UiState, k: &Kit, overlays: &mut Vec<El>, mut page: El) 
         return page.child(voice_installer(state, k));
     }
     let mut activation = if amb.mode.is_ambient() {
-        vec![address_row]
+        vec![address_row, wake_engine_row]
     } else {
         vec![wake_engine_row, wake_config_row, sensitivity_row]
     };
@@ -4676,34 +4452,41 @@ fn ambient_page(state: &UiState, k: &Kit, overlays: &mut Vec<El>, mut page: El) 
     if amb.mode != ListeningMode::WakeWord {
         conversation.push(follow_up_row);
     }
-    conversation.push(if amb.mode.is_ambient() {
-        pause_row
+    if amb.mode.is_ambient() {
+        conversation.push(setting_row(
+            "End silence (seconds)", "How long you can pause before Kova treats your turn as complete.",
+            slider(state, "ambient-pause", amb.ambient_end_silence_ms as f32 / 1000., 0.6, 3.5, 0.1,
+                |c, v| c.ambient.ambient_end_silence_ms = (v * 1000.).round() as u64, k), k,
+        ));
+        conversation.push(setting_row(
+            "Maximum turn (seconds)", "Stop recording even if you're still speaking.",
+            slider(state, "ambient-duration", amb.ambient_max_turn_secs as f32, 15., 90., 1.,
+                |c, v| c.ambient.ambient_max_turn_secs = v.round() as u64, k), k,
+        ));
     } else {
-        timing_row
-    });
+        conversation.push(setting_row(
+            "Wake grace (seconds)", "Time to start speaking after the wake word.",
+            slider(state, "wake-grace", cfg.voice.wake_grace_ms as f32 / 1000., 1., 15., 1.,
+                |c, v| c.voice.wake_grace_ms = (v * 1000.).round() as u64, k), k,
+        ));
+        conversation.push(setting_row(
+            "End silence (seconds)", "How long you can pause in a command or follow-up.",
+            slider(state, "command-pause", cfg.voice.end_silence_ms as f32 / 1000., 0.3, 5., 0.1,
+                |c, v| c.voice.end_silence_ms = (v * 1000.).round() as u64, k), k,
+        ));
+        conversation.push(setting_row(
+            "Maximum command (seconds)", "Stop recording even if you're still speaking.",
+            slider(state, "command-duration", cfg.voice.max_command_ms as f32 / 1000., 10., 180., 1.,
+                |c, v| c.voice.max_command_ms = (v * 1000.).round() as u64, k), k,
+        ));
+    }
     conversation.push(stop_phrases_row);
     page = page.child(section_card("Conversation", conversation, k));
-    if !amb.mode.is_ambient() {
-        if let Some((key, _)) = &state.panel.highlight
-            && matches!(
-                key.as_str(),
-                "setting-Speaker recognition"
-            )
-        {
-            page = page.child(section_card(
-                key.trim_start_matches("setting-"),
-                vec![hint("Select Ambient listening to use this setting.", k)],
-                k,
-            ));
-        }
-    }
     const ENROLL_SCRIPTS: &[&str] = &[
         "Hey Kova, can you check on my current project and tell me what's running?",
         "What's the weather looking like today, and do I have any builds still going?",
         "Switch our active project, start a new agent, and let me know when the tests pass.",
     ];
-    let spk_on = amb.speaker_verify_enabled;
-    let cfg_spk = snap.config.clone();
     let speaker_model_installed = snap
         .models
         .iter()
@@ -4752,8 +4535,8 @@ fn ambient_page(state: &UiState, k: &Kit, overlays: &mut Vec<El>, mut page: El) 
     };
 
     let voiceprint_row = setting_row(
-        "Voiceprint filter",
-        "Ignore voices that don’t match your samples.",
+        "Voice samples",
+        "Record your voice for local matching.",
         row()
             .gap(8.0)
             .center_y()
@@ -4802,17 +4585,6 @@ fn ambient_page(state: &UiState, k: &Kit, overlays: &mut Vec<El>, mut page: El) 
                     .variant(ButtonVariant::Ghost)
                     .disabled(snap.speaker_enrolling || !snap.speaker_enrolled)
                     .on_press(|s: &mut UiState| s.send(ControlRequest::ClearSpeaker))
-                    .build(k),
-            )
-            .child(
-                Switch::new(spk_on)
-                    .label("Voiceprint filter")
-                    .hide_label()
-                    .on_toggle(move |s: &mut UiState| {
-                        let mut next = cfg_spk.clone();
-                        next.ambient.speaker_verify_enabled = !spk_on;
-                        s.send(ControlRequest::UpdateConfig { config: next });
-                    })
                     .build(k),
             ),
         k,
@@ -4869,6 +4641,30 @@ fn ambient_page(state: &UiState, k: &Kit, overlays: &mut Vec<El>, mut page: El) 
         safeguard_rows.push(script_card);
     }
 
+    let ready = speaker_model_installed && samples_n > 0;
+    safeguard_rows.push(setting_row(
+        "Match my voice",
+        if amb.verify_wake_voice && !ready {
+            "Voice activation is paused. Restore the model and samples or turn this off."
+        } else if !ready {
+            "Install the model and record a sample to enable this."
+        } else {
+            "Check wake phrases, spoken dictation starts and always-on speech against your samples."
+        },
+        Switch::new(amb.verify_wake_voice)
+            .label("Match my voice")
+            .hide_label()
+            .disabled(!ready && !amb.verify_wake_voice)
+            .on_toggle(|s: &mut UiState| {
+                let mut next = s.snapshot.config.clone();
+                next.ambient.verify_wake_voice = !next.ambient.verify_wake_voice;
+                next.ambient.speaker_verify_enabled = next.ambient.verify_wake_voice;
+                s.send(ControlRequest::UpdateConfig { config: next });
+            })
+            .build(k)
+            .key("verify-wake-voice"),
+        k,
+    ));
     let spk_thr = amb.speaker_threshold;
     safeguard_rows.push(setting_row(
         "Voice match threshold",
@@ -4886,8 +4682,10 @@ fn ambient_page(state: &UiState, k: &Kit, overlays: &mut Vec<El>, mut page: El) 
         k,
     ));
 
-    if amb.mode.is_ambient() {
-        page = page.child(section_card("Speaker recognition", safeguard_rows, k));
+    page = page.child(section_card("Speaker recognition", safeguard_rows, k));
+
+    if !cfg.gatekeeper_active() {
+        return page;
     }
 
     // Card 2: Pluggable Gatekeeper Backend
@@ -4928,7 +4726,7 @@ fn ambient_page(state: &UiState, k: &Kit, overlays: &mut Vec<El>, mut page: El) 
 
     let mut gate_rows = vec![setting_row(
         "Gatekeeper Backend",
-        "Recognizes sign-offs and dismissals in wake-word requests and selects relevant speech in Assistant mode.",
+        "Decides when you're addressing the always-on assistant.",
         backend_select,
         k,
     )];
@@ -5196,17 +4994,18 @@ fn ambient_page(state: &UiState, k: &Kit, overlays: &mut Vec<El>, mut page: El) 
                 oc_cid.and_then(|cid| snap.inventories.iter().find(|i| i.connection_id == cid));
             let oc_models: &[InventoryModel] = oc_inv.map(|i| i.models.as_slice()).unwrap_or(&[]);
 
-            let srv_opts: Vec<SelectOption> = snap
+            let mut srv_opts: Vec<SelectOption> = snap
                 .config
                 .connections
                 .iter()
                 .map(|c| SelectOption::new(&c.id, &c.name).detail(&c.base_url))
                 .collect();
+            srv_opts.insert(0, SelectOption::new("", "Use Brain server"));
             let oc_srv_select = Select::options("gate-oc-server", srv_opts)
                 .label("Gatekeeper OpenCode server")
                 .appearance(SelectAppearance::Inline)
                 .width(340.0)
-                .current(oc_cid)
+                .current(Some(amb.opencode_connection_id.as_deref().unwrap_or("")))
                 .open_state(&state.gate_oc_server_dd, |s: &mut UiState| {
                     &mut s.gate_oc_server_dd
                 })
@@ -5221,7 +5020,7 @@ fn ambient_page(state: &UiState, k: &Kit, overlays: &mut Vec<El>, mut page: El) 
                     {
                         next.ambient.opencode_model = None;
                     }
-                    next.ambient.opencode_connection_id = Some(id.to_owned());
+                    next.ambient.opencode_connection_id = (!id.is_empty()).then(|| id.to_owned());
                     s.send(ControlRequest::UpdateConfig { config: next });
                 })
                 .build(k, overlays);
@@ -5257,7 +5056,7 @@ fn ambient_page(state: &UiState, k: &Kit, overlays: &mut Vec<El>, mut page: El) 
 
             gate_rows.push(setting_row(
                 "OpenCode server",
-                "Gatekeeper checks speech on this server without creating chat sessions.",
+                "Gatekeeper sends transcripts to the selected model. Your Brain provider may be online.",
                 oc_srv_select,
                 k,
             ));
@@ -5320,9 +5119,7 @@ fn ambient_page(state: &UiState, k: &Kit, overlays: &mut Vec<El>, mut page: El) 
     }
 
     gate_rows.push(threshold_row);
-    if amb.mode.is_ambient() {
-        gate_rows.push(buffer_row);
-    }
+    gate_rows.push(buffer_row);
     page = page.child(section_card("Gatekeeper", gate_rows, k));
 
     page
@@ -5390,25 +5187,9 @@ fn privacy_page(state: &UiState, k: &Kit, mut page: El) -> El {
 }
 fn advanced_page(state: &UiState, k: &Kit, mut page: El) -> El {
     let snap = &state.snapshot;
-    let amb = &snap.config.ambient;
-    // Card 4: Training Data (ZSTD-compressed daily Parquet dataset)
-    let ds_on = amb.dataset_logging_enabled;
-    let cfg_ds_toggle = snap.config.clone();
-    let ds_toggle_row = setting_row(
-        "Record Gatekeeper Dataset",
-        "Permanently save ambient utterances, rolling buffers, voiceprint scores, and Gatekeeper decisions to daily ZSTD-compressed Parquet files for future local model training.",
-        Switch::new(ds_on)
-            .label("Record Gatekeeper Dataset")
-            .hide_label()
-            .on_toggle(move |s: &mut UiState| {
-                let mut next = cfg_ds_toggle.clone();
-                next.ambient.dataset_logging_enabled = !ds_on;
-                s.send(ControlRequest::UpdateConfig { config: next });
-            })
-            .build(k),
-        k,
-    );
-
+    if !snap.config.gatekeeper_active() {
+        return advanced_controls(state, k, page);
+    }
     let cfg_ds_save = snap.config.clone();
     let cfg_ds_reset = snap.config.clone();
     let ds_dir_row = setting_row(
@@ -5478,7 +5259,6 @@ fn advanced_page(state: &UiState, k: &Kit, mut page: El) -> El {
         )
     };
     let mut ds_rows = vec![
-        ds_toggle_row,
         ds_dir_row,
         setting_row(
             "Stored Dataset",
@@ -5507,6 +5287,9 @@ fn diagnostics_page(state: &UiState, k: &Kit, mut page: El) -> El {
     let snap = &state.snapshot;
     let amb = &snap.config.ambient;
     page = diagnostics(state, k, page);
+    if !snap.config.gatekeeper_active() {
+        return page;
+    }
     let ctx_secs = amb.context_window_secs;
     let ctx_label = if ctx_secs % 60 == 0 {
         format!("{} min", ctx_secs / 60)
@@ -5540,7 +5323,7 @@ fn diagnostics_page(state: &UiState, k: &Kit, mut page: El) -> El {
 
     if snap.ambient_events.is_empty() {
         monitor_rows.push(
-            text("No utterances yet. Switch to Assistant Mode and talk normally to see gatekeeper decisions here.")
+            text("No speech yet. Talk normally to see Gatekeeper decisions here.")
                 .font(k.ty.caption())
                 .color(k.c.text_faint)
                 .wrap(),
@@ -5816,6 +5599,7 @@ fn preferences_page(state: &UiState, k: &Kit, overlays: &mut Vec<El>, mut page: 
                 "Start at login",
                 "Launch the Kova background service automatically when your desktop starts.",
                 Switch::new(autostart)
+                    .disabled(KovaPaths::resolve().is_portable())
                     .label("Start at login")
                     .hide_label()
                     .on_toggle(move |s: &mut UiState| {
@@ -5828,8 +5612,12 @@ fn preferences_page(state: &UiState, k: &Kit, overlays: &mut Vec<El>, mut page: 
             ),
             setting_row(
                 "Control panel window",
-                "Closing this window keeps Kova listening in the background tray.",
-                Badge::new("Background")
+                if snap.config.panel.foreground_only {
+                    "Kova stops when you close the window that started it."
+                } else {
+                    "Kova stays in the tray when you close the window."
+                },
+                Badge::new(if snap.config.panel.foreground_only {"Window only"} else {"Background"})
                     .variant(BadgeVariant::Subtle)
                     .build(k),
                 k,
@@ -6047,9 +5835,24 @@ fn setting_row(title: &str, description: &str, control: El, k: &Kit) -> El {
 }
 
 pub(crate) fn live_message_row(draft: &str, k: &Kit) -> El {
-    col().key("live-message").w_full().min_w(0.).items_end().gap(3.)
-        .child(text("You · Listening").font(k.ty.caption()).color(k.c.text_muted))
-        .child(text(draft).font(k.ty.ui).color(k.c.text_base).wrap())
+    col()
+        .key("live-message")
+        .w_full()
+        .min_w(0.)
+        .items_end()
+        .gap(3.)
+        .child(
+            text("You · Listening")
+                .font(k.ty.caption())
+                .color(k.c.text_muted),
+        )
+        .child(
+            text(draft)
+                .font(k.ty.ui)
+                .color(k.c.text_base)
+                .wrap()
+                .reveal(0.18),
+        )
 }
 
 pub(crate) fn status_dot(color: rune::Color, size: f32) -> El {
@@ -6248,7 +6051,7 @@ fn preview_state(page: NavPage) -> UiState {
         .map(|spec| {
             let installed = matches!(
                 spec.id,
-                "kws" | "silero_vad" | "parakeet_stt" | "orpheus" | "snac"
+                "kws" | "silero_vad" | "parakeet_stt" | "parakeet_v2" | "parakeet_unified_en" | "orpheus" | "snac"
             );
             kova_core::ModelAssetStatus {
                 id: spec.id.into(),
@@ -6456,10 +6259,60 @@ mod tests {
     }
 
     #[test]
+    fn assistant_combines_personality_voice_and_opencode_links() {
+        let mut state = preview_state(NavPage::Assistant);
+        state.snapshot.config.tts.persona = VoicePersona::Custom;
+        state.custom_persona_input = TextEdit::new("Calm coach");
+        let mut rt = rune::Runtime::new(state, view, (960., 4200.), rune::Env::new(true, 1.));
+        rt.frame(0.);
+        assert!(rt.find("nav-Assistant").is_some());
+        assert!(rt.find("nav-Voice").is_none());
+        assert!(rt.find("nav-OpenCode").is_none());
+        let personality = rt.find("setting-Personality").expect("personality");
+        let voice = rt.find("setting-Speech engine").expect("speech engine");
+        assert!(personality.1 < voice.1);
+        for key in [
+            "setting-Custom personality",
+            "setting-Voice preview",
+            "open-Connections",
+            "open-Brain",
+            "open-Targets",
+            "open-Memory",
+        ] {
+            assert!(rt.find(key).is_some(), "{key}");
+        }
+    }
+
+    #[test]
+    fn personality_offers_presets_and_preserves_saved_legacy_values() {
+        assert_eq!(
+            VoicePersona::choices(VoicePersona::Default),
+            vec![
+                VoicePersona::Default,
+                VoicePersona::Concise,
+                VoicePersona::Warm,
+                VoicePersona::Playful,
+                VoicePersona::Custom,
+            ]
+        );
+        let legacy = VoicePersona::choices(VoicePersona::Jarvis);
+        assert!(legacy.contains(&VoicePersona::Jarvis));
+        assert!(!legacy.contains(&VoicePersona::MonkeySpeak));
+        assert_eq!(
+            serde_json::from_str::<VoicePersona>("\"jarvis\"").unwrap(),
+            VoicePersona::Jarvis
+        );
+        assert_eq!(
+            serde_json::from_str::<VoicePersona>("\"playful\"").unwrap(),
+            VoicePersona::Playful
+        );
+    }
+
+    #[test]
     fn nested_settings_return_to_the_page_that_opened_them() {
         for (from, to) in [
             (NavPage::General, NavPage::Brain),
-            (NavPage::OpenCode, NavPage::Brain),
+            (NavPage::Assistant, NavPage::Brain),
             (NavPage::System, NavPage::Shortcuts),
             (NavPage::General, NavPage::Shortcuts),
             (NavPage::System, NavPage::Models),
@@ -6483,7 +6336,125 @@ mod tests {
     }
 
     #[test]
-    fn setup_separates_device_and_listening_steps() {
+    fn listening_settings_follow_mode_and_keep_diagnostics_separate() {
+        assert_eq!(listening_mode_options().len(), 3);
+        for (mode, dictation_only, visible) in [
+            (ListeningMode::WakeWord, false, false),
+            (ListeningMode::WakeWordFollowUp, false, false),
+            (ListeningMode::AmbientLive, false, true),
+            (ListeningMode::AmbientLive, true, false),
+        ] {
+            for (page, name) in [
+                (NavPage::Ambient, "Gatekeeper"),
+                (NavPage::Diagnostics, "Listening activity"),
+                (NavPage::Advanced, "Training data"),
+            ] {
+                let mut state = preview_state(page);
+                state.snapshot.config.ambient.mode = mode;
+                state.snapshot.config.ambient.diagnostics_enabled = false;
+                if dictation_only {
+                    state.snapshot.config.dictation.mode = kova_core::dictation::Mode::Dictation;
+                }
+                let mut rt = rune::Runtime::new(state, view, (1200., 3000.), rune::Env::new(true, 1.));
+                rt.frame(0.);
+                assert_eq!(rt.find(&format!("setting-{name}")).is_some(), visible, "{mode:?} {name}");
+                if page == NavPage::Diagnostics {
+                    assert!(rt.find("setting-Record diagnostics").is_some());
+                    assert_eq!(rt.find("setting-Gatekeeper dataset").is_some(), visible);
+                    assert_eq!(rt.find("setting-Wake replay").is_some(), cfg!(feature = "local-dev"));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn shared_voiceprint_is_recoverable() {
+        for (installed, samples, enabled, allowed) in [
+            (false, 0, false, false),
+            (true, 0, false, false),
+            (true, 1, false, true),
+            (false, 0, true, true),
+        ] {
+            let mut s = preview_state(NavPage::Ambient);
+            s.snapshot.config.ambient.mode = ListeningMode::WakeWord;
+            assert!(!s.snapshot.config.ambient.verify_wake_voice);
+            s.snapshot.config.ambient.verify_wake_voice = enabled;
+            s.snapshot.config.ambient.speaker_verify_enabled = enabled;
+            s.snapshot.speaker_samples = samples;
+            s.snapshot.models.iter_mut().find(|m| m.id == "wespeaker").unwrap().installed = installed;
+            let (tx, rx) = std_mpsc::channel();
+            s.cmd_tx = Some(tx);
+            let mut rt = rune::Runtime::new(s, view, (1280., 2800.), rune::Env::new(true, 1.));
+            rt.frame(0.);
+            let (x, y) = rt.find("verify-wake-voice").unwrap();
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+            rt.frame(0.1);
+            assert_eq!(rx.try_iter().any(|(req, _)| matches!(req,
+                ControlRequest::UpdateConfig {config} if config.ambient.verify_wake_voice != enabled
+                    && config.ambient.speaker_verify_enabled != enabled)), allowed);
+        }
+    }
+
+    #[cfg(all(target_os = "linux", feature = "native-voice"))]
+    #[test]
+    fn input_picker_keeps_current_model_until_install_and_use() {
+        let mut s = preview_state(NavPage::Ambient);
+        let (tx, rx) = std_mpsc::channel();
+        s.cmd_tx = Some(tx);
+        let new = SttModel::Nemotron35;
+        s.snapshot.config.voice.stt_model = SttModel::ParakeetUnified;
+        choose_input_model(&mut s, new);
+        assert_eq!(s.pending_input_model, Some(new));
+        assert!(rx.try_recv().is_err());
+        let mut rt = rune::Runtime::new(s, view, (1050., 820.), rune::Env::new(true, 1.));
+        rt.frame(0.);
+        assert!(rt.find("setting-Input model").is_some());
+        assert!(rt.find("setting-Model download").is_some());
+        assert!(rt.find("setting-Processor").is_some());
+        rt.update(|s, _| {
+            let mut snap = s.snapshot.clone();
+            snap.models.iter_mut().find(|m| m.id == new.id()).unwrap().installed = true;
+            s.apply_snapshot(snap);
+            assert_eq!(s.pending_input_model, Some(new));
+            s.snapshot.dictation.active = true;
+            choose_input_model(s, new);
+            assert!(rx.try_recv().is_err());
+            s.snapshot.dictation.active = false;
+            choose_input_model(s, new);
+        });
+        assert!(matches!(rx.try_recv(), Ok((ControlRequest::UpdateConfig { config }, _)) if config.voice.stt_model == new));
+    }
+
+    #[cfg(all(target_os = "linux", feature = "native-voice"))]
+    #[test]
+    fn setup_input_model_in_all_modes() {
+        use kova_core::dictation::Mode;
+        for mode in [Mode::Both, Mode::Assistant, Mode::Dictation] {
+            let mut s = preview_state(NavPage::General);
+            s.snapshot.config.dictation.mode = mode;
+            s.panel.wizard = Some(3);
+            let mut rt = rune::Runtime::new(s, view, (890., 530.), rune::Env::new(false, 1.));
+            rt.frame(0.);
+            assert!(rt.find("setting-Input model").is_some());
+            assert_eq!(rt.find("setting-Output voice model").is_some(), mode != Mode::Dictation);
+            for (key, time) in [("input-model-trigger", 0.2), ("input-model-option-nemotron_3_5_asr", 0.5)] {
+                let (x, y) = rt.find(key).unwrap_or_else(|| panic!("missing {key}"));
+                rt.pointer_down(x, y);
+                rt.pointer_up(x, y);
+                rt.frame(time);
+                rt.frame(time + 0.15);
+            }
+            assert_eq!(rt.state.snapshot.config.voice.stt_model, SttModel::Nemotron35);
+            let plan = crate::install::models(&rt.state.snapshot.config);
+            assert!(plan.iter().any(|spec| spec.id == "nemotron_3_5_asr"));
+            assert!(!plan.iter().any(|spec| spec.id == "parakeet_unified_en"));
+        }
+    }
+
+    #[test]
+    #[cfg(target_os="linux")]
+    fn setup_groups_audio_and_defers_install() {
         let mut state = preview_state(NavPage::General);
         state.snapshot.config.dictation.mode = kova_core::dictation::Mode::Assistant;
         state.panel.wizard = Some(3);
@@ -6491,23 +6462,26 @@ mod tests {
         rt.frame(0.);
         assert!(rt.find("setting-Input device").is_some());
         assert!(rt.find("setting-Speaker").is_some());
-        assert!(rt.find("setting-Listening mode").is_none());
+        assert!(rt.find("setting-Listening mode").is_some());
+        assert!(rt.find("setting-Voice").is_some());
+        assert!(rt.find("setting-Install listening models").is_none());
+        assert!(rt.find("setup-Skip setup").is_none());
         let (x, y) = rt.find("setup-Next").unwrap();
         rt.pointer_down(x, y);
         rt.pointer_up(x, y);
         rt.frame(0.1);
-        assert!(rt.find("setting-Listening mode").is_some());
-        assert!(rt.find("setting-Install listening models").is_some());
+        assert!(rt.find("setup-Install").is_some());
+        assert!(rt.find("accept-licenses").is_some());
         assert!(rt.find("setting-Input device").is_none());
     }
 
     #[test]
-    fn chat_only_local_voice_buttons_and_manual_fish_setup() {
-        use TtsBackendKind::{FishS2, Kokoro, Orpheus};
+    fn chat_only_local_voice_buttons_without_models() {
+        use TtsBackendKind::{Kokoro, Orpheus};
         let empty = tempfile::tempdir().unwrap();
-        for backend in [Kokoro, Orpheus, FishS2] {
+        for backend in [Kokoro, Orpheus] {
             for dark in [true, false] {
-                let mut state = preview_state(NavPage::Voice);
+                let mut state = preview_state(NavPage::Assistant);
                 state.snapshot.config.output_mode = OutputMode::ChatOnly;
                 state.snapshot.config.tts.backend = backend;
                 state.snapshot.config.tts.models_dir = empty.path().to_owned();
@@ -6515,23 +6489,24 @@ mod tests {
                 state.cmd_tx = Some(tx);
                 let input = if dark { "" } else { "A custom preview." };
                 state.test_speech = TextEdit::new(input);
-                let expected = voice_preview::text(&state.snapshot, input);
                 let mut rt = rune::Runtime::new(state, view, (960., 4200.), rune::Env::new(dark, 1.0));
                 rt.frame(0.);
                 for (label, visible) in [
-                    ("Manual setup", backend == FishS2),
-                    ("Built with Fish Audio", backend == FishS2),
-                    ("Built with Llama", backend == Orpheus),
-                    ("Model download required", backend != FishS2),
+                    ("Built with Llama", false),
+                    ("Model download required", true),
+                    ("Expressive speech", false),
                 ] {
-                    assert_eq!(rt.find(&format!("setting-{label}")).is_some(), visible, "{label}");
+                    assert_eq!(
+                        rt.find(&format!("setting-{label}")).is_some(),
+                        visible,
+                        "{label}"
+                    );
                 }
                 let (x, y) = rt.find("test-voice").unwrap();
                 assert!(rt.find("test-speed").is_some());
                 rt.pointer_down(x, y);
                 rt.pointer_up(x, y);
                 rt.frame(0.);
-                assert!(matches!(rx.try_recv(), Ok((ControlRequest::SpeakTest { text }, None)) if text == expected));
                 assert!(rx.try_recv().is_err());
                 assert_eq!(rt.state.snapshot.config.output_mode, OutputMode::ChatOnly);
             }
@@ -6539,9 +6514,41 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "linux")]
+    fn installed_orpheus_only_synthesizes_changed_previews() {
+        let root = tempfile::tempdir().unwrap();
+        for file in ["snac.onnx", "orpheus-3b-q4_k_m.gguf"] {
+            std::fs::write(root.path().join(file), b"fixture").unwrap();
+        }
+        for custom in [false, true] {
+            let mut state = preview_state(NavPage::Assistant);
+            state.snapshot.config.tts.backend = TtsBackendKind::Orpheus;
+            state.snapshot.config.set_models_folder(root.path().into());
+            let (tx, rx) = std_mpsc::channel();
+            state.cmd_tx = Some(tx);
+            state.test_speech = TextEdit::new(if custom {
+                "Try this.".to_owned()
+            } else {
+                voice_preview::line(&state.snapshot)
+            });
+            let mut rt = rune::Runtime::new(state, view, (960., 4200.), rune::Env::new(true, 1.));
+            rt.frame(0.);
+            assert!(rt.find("setting-Expressive speech").is_some());
+            let (x, y) = rt.find("test-voice").unwrap();
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+            rt.frame(0.);
+            assert_eq!(
+                matches!(rx.try_recv(), Ok((ControlRequest::SpeakTest{text},_)) if text=="Try this."),
+                custom
+            );
+        }
+    }
+
+    #[test]
     fn remote_voice_picker_in_both_themes() {
         for dark in [true, false] {
-            let mut state = preview_state(NavPage::Voice);
+            let mut state = preview_state(NavPage::Assistant);
             let tts = &mut state.snapshot.config.tts;
             tts.backend = TtsBackendKind::RemoteOpenAi;
             tts.remote_voices.insert("voice-2".into(), "Narrator".into());
@@ -6570,13 +6577,17 @@ mod tests {
 
             for &page in SIDEBAR
                 .iter()
-                .chain([NavPage::Privacy, NavPage::Chat].iter())
+                .chain([NavPage::About, NavPage::Privacy, NavPage::Chat].iter())
             {
                 let (x, y) = rt.find(&page.key()).expect("sidebar destination");
                 rt.pointer_down(x, y);
                 rt.pointer_up(x, y);
                 rt.frame(0.);
                 assert_eq!(rt.state.page, page);
+                if page == NavPage::About {
+                    assert!(rt.find("setting-Kova").is_some());
+                    assert!(rt.find("setting-Speech models").is_some());
+                }
             }
             // Verify in-place collapse from full Control Panel to Chat-Only and back!
             let (cx, cy) = rt

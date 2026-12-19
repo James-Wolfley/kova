@@ -22,20 +22,23 @@ fn legacy_autostart_file() -> PathBuf {
 }
 
 fn resolve_kova_binary() -> String {
-    if let Some(home) = dirs::home_dir() {
-        let installed = home.join(".local/bin/kova");
+    if !KovaPaths::resolve().is_portable() {
+        let installed = kova_core::paths::Locations::installed().bin.join("kova");
         if installed.is_file() {
             return installed.to_string_lossy().into_owned();
         }
     }
-    std::env::current_exe()
+    crate::install::installer_binary()
         .ok()
         .and_then(|p| p.to_str().map(ToString::to_string))
         .unwrap_or_else(|| "kova".to_string())
 }
 
 fn unit_contents() -> String {
-    let exe = resolve_kova_binary();
+    let exe = resolve_kova_binary()
+        .replace('%', "%%")
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"");
     format!(
         "[Unit]\n\
          Description=Kova Voice Assistant & OpenCode Orchestrator\n\
@@ -44,7 +47,7 @@ fn unit_contents() -> String {
          \n\
          [Service]\n\
          Type=simple\n\
-         ExecStart={exe} daemon\n\
+         ExecStart=\"{exe}\" daemon\n\
          Restart=on-failure\n\
          RestartSec=2\n\
          Environment=RUST_LOG=info\n\
@@ -55,6 +58,9 @@ fn unit_contents() -> String {
 }
 
 fn has_systemd_user() -> bool {
+    if KovaPaths::resolve().is_portable() {
+        return false;
+    }
     Command::new("systemctl")
         .args(["--user", "show-environment"])
         .stdout(Stdio::null())
@@ -79,6 +85,10 @@ fn run_systemctl(args: &[&str]) -> Result<String> {
 }
 
 pub fn install_unit() -> Result<PathBuf> {
+    anyhow::ensure!(
+        !KovaPaths::resolve().is_portable(),
+        "Portable Kova runs only while open."
+    );
     let path = unit_file_path();
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
@@ -148,7 +158,26 @@ pub fn set_enabled(enabled: bool) -> Result<()> {
     Ok(())
 }
 
+// Only this window owns the write end. Even a crashed UI closes it.
+#[cfg(target_os = "linux")]
+pub fn start_foreground(paths: &KovaPaths) -> Result<()> {
+    let mut child = Command::new(resolve_kova_binary())
+        .arg("daemon")
+        .env("KOVA_WINDOW_PIPE", "1")
+        .stdin(Stdio::piped())
+        .spawn()?;
+    let pipe = child.stdin.take().context("Missing window lifetime pipe")?;
+    std::thread::spawn(move || {
+        let _pipe = pipe;
+        let _ = child.wait();
+    });
+    wait_for_ready(paths);
+    anyhow::ensure!(daemon_running_sync(paths), "Could not start Kova");
+    Ok(())
+}
+
 pub fn start_service(paths: &KovaPaths) -> Result<()> {
+    anyhow::ensure!(!paths.is_portable(), "Portable Kova runs only while open.");
     if has_systemd_user() {
         install_unit()?;
         // If an unmanaged daemon was started manually outside systemd, quit it cleanly first.

@@ -33,7 +33,7 @@ pub(super) fn mode_row(state: &UiState, k: &Kit, overlays: &mut Vec<El>) -> El {
         ),
         Mode::Both => (
             "both",
-            "Use a shortcut for dictation and the wake word for your assistant.",
+            "Use dictation shortcuts alongside your assistant.",
         ),
     };
     let select = picker(
@@ -87,7 +87,7 @@ fn missing_models(snap: &RuntimeSnapshot) -> bool {
     };
     snap.models
         .iter()
-        .any(|m| !m.installed && ["silero_vad", "parakeet_stt", wake].contains(&m.id.as_str()))
+        .any(|m| !m.installed && ["silero_vad", snap.config.voice.stt_model.id(), wake].contains(&m.id.as_str()))
 }
 
 pub(super) fn test(state: &UiState, k: &Kit) -> El {
@@ -287,7 +287,7 @@ fn phrase_editor(state: &UiState, k: &Kit, kind: Phrase) -> El {
         ),
         Delete => (
             "Delete last sentence phrases",
-            "Separate phrases with commas. Pause before and after the phrase to remove the last sentence.",
+            "Separate phrases with commas. In continuous dictation, pause about a second before and after the phrase.",
             "delete last sentence, scratch that",
             &cfg.delete_phrases,
             &state.panel.delete_phrases,
@@ -378,6 +378,9 @@ pub(super) fn recording(state: &UiState, k: &Kit) -> El {
             k,
         ),
     ];
+    if cfg.mode == Mode::Assistant {
+        rows.push(hint("Choose Both in Kova mode to use dictation shortcuts alongside the assistant.", k));
+    }
     if cfg.mode == Mode::Dictation {
         rows.push(toggle(
             "Wake word",
@@ -387,44 +390,26 @@ pub(super) fn recording(state: &UiState, k: &Kit) -> El {
             k,
         ));
     }
-    if state.snapshot.config.voice.wake_engine == WakeWordEngine::SherpaKws
-        && (cfg.mode == Mode::Dictation || !state.snapshot.config.ambient.mode.is_ambient())
-    {
+    if state.snapshot.config.voice.wake_engine == WakeWordEngine::SherpaKws {
         rows.push(toggle(
-            "Start dictation by voice",
-            "Use a start phrase to dictate without waking the assistant.",
+            "Start and stop dictation by voice",
+            "Use spoken phrases to begin and finish dictation.",
             cfg.start_by_voice,
             |c, v| c.dictation.start_by_voice = v,
             k,
         ));
         if cfg.start_by_voice {
             rows.push(phrase_editor(state, k, Phrase::Start));
+            rows.push(phrase_editor(state, k, Phrase::Stop));
         }
     } else {
         rows.push(hint(
-            "Voice starts require Sherpa KWS and wake word listening.",
+            "Choose Sherpa KWS in Listening to start dictation by voice.",
             k,
         ));
     }
-    for kind in [Phrase::Stop, Phrase::Cancel, Phrase::Delete] {
+    for kind in [Phrase::Cancel, Phrase::Delete] {
         rows.push(phrase_editor(state, k, kind));
-    }
-    rows.push(toggle(
-        "Preview diagnostics",
-        "Count live text revisions during dictation. The diagnostic log contains counts only.",
-        cfg.preview_stats,
-        |c, v| c.dictation.preview_stats = v,
-        k,
-    ));
-    if cfg.preview_stats {
-        let stats = &state.snapshot.dictation.stats;
-        rows.push(hint(
-            &format!(
-                "{} updates · {} revisions · largest revision reached back {} words",
-                stats.updates, stats.revisions, stats.largest_backtrack
-            ),
-            k,
-        ));
     }
     section_card("Recording", rows, k)
 }
@@ -592,6 +577,10 @@ fn history(state: &UiState, k: &Kit, overlays: &mut Vec<El>) -> El {
 pub(super) fn page(state: &UiState, k: &Kit, overlays: &mut Vec<El>, page: El) -> El {
     let cfg = &state.snapshot.config.dictation;
     let mut page = page.child(output(state, k, overlays, true));
+    if cfg!(all(target_os = "linux", feature = "native-voice")) {
+        page = page.child(panel::link(NavPage::Dictation, NavPage::Ambient,
+            "Speech recognition", "Listening", "Choose the model and processor shared with voice commands.", k));
+    }
     if cfg.mode != Mode::Assistant || cfg.start_by_voice || state.snapshot.dictation.active {
         page = page.child(test(state, k));
     }
@@ -674,6 +663,39 @@ pub(super) fn page(state: &UiState, k: &Kit, overlays: &mut Vec<El>, page: El) -
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn always_on_shows_voice_controls_and_clear_removes_only_its_binding() {
+        for (page, id) in [(NavPage::Dictation, "dictate"), (NavPage::Shortcuts, "overlay")] {
+            let mut state = preview_state(page);
+            let cfg = &mut state.snapshot.config;
+            cfg.ambient.mode = ListeningMode::AmbientLive;
+            cfg.voice.wake_engine = WakeWordEngine::SherpaKws;
+            cfg.dictation.mode = Mode::Both;
+            cfg.dictation.start_by_voice = true;
+            cfg.panel.shortcuts.insert("dictate".into(), "F7".into());
+            cfg.overlay.toggle_hotkey = Some("F10".into());
+            state.panel.system.sync(&state.snapshot);
+            let (tx, rx) = std_mpsc::channel();
+            state.cmd_tx = Some(tx);
+            let mut rt = rune::Runtime::new(state, view, (980., 2400.), rune::Env::new(false, 1.));
+            rt.frame(0.);
+            if page == NavPage::Dictation {
+                for key in ["dictation-mode-trigger", "save-start-phrases", "save-stop-phrases"] {
+                    assert!(rt.find(key).is_some(), "{key}");
+                }
+            }
+            let (x, y) = rt.find(&format!("clear-hotkey-{id}")).unwrap();
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+            rt.frame(0.1);
+            let (ControlRequest::UpdateConfig { config }, _) = rx.try_recv().unwrap() else {
+                panic!("expected shortcut update")
+            };
+            assert_eq!(config.panel.shortcuts.contains_key("dictate"), id != "dictate");
+            assert_eq!(config.overlay.toggle_hotkey.is_some(), id != "overlay");
+        }
+    }
 
     #[test]
     fn dictation_phrase_lists_save_independently() {
@@ -800,7 +822,7 @@ mod tests {
         for page in [
             NavPage::General,
             NavPage::Ambient,
-            NavPage::Voice,
+            NavPage::Assistant,
             NavPage::Dictation,
             NavPage::System,
         ] {
@@ -871,6 +893,61 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os="linux")]
+    fn local_setup_skips_brain_and_spoken_replies() {
+        let mut state = UiState::default();
+        state.snapshot.config.dictation.mode = Mode::Dictation;
+        state.panel.wizard = Some(0);
+        state.draft.mode_chosen = true;
+        state.draft.background = Some(false);
+        let mut rt = rune::Runtime::new(state, view, (890.,530.), rune::Env::new(false,1.));
+        rt.frame(0.);
+        for expected in ["setting-How will you use Kova?", "setting-Input device", "accept-licenses"] {
+            assert!(rt.find(expected).is_some(), "{expected}");
+            assert!(rt.find("setting-Speaker").is_none());
+            assert!(rt.find("setting-OpenCode").is_none());
+            let key = if expected=="accept-licenses" {"setup-Install"} else {"setup-Next"};
+            let (x,y) = rt.find(key).unwrap();
+            assert!(y < 530., "{key} at {y}");
+            rt.pointer_down(x,y);
+            rt.pointer_up(x,y);
+            rt.frame(0.);
+        }
+        assert_eq!(rt.state.panel.wizard,Some(5));
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn windows_setup_routes_finish_and_persist() {
+        for (mode, steps) in [
+            (Mode::Assistant, &[0, 1, 2, 3, 4, 5, 6][..]),
+            (Mode::Both, &[0, 1, 2, 3, 4, 7, 5, 6][..]),
+            (Mode::Dictation, &[0, 3, 7, 6][..]),
+        ] {
+            let mut state = preview_state(NavPage::General);
+            state.snapshot.config.dictation.mode = mode;
+            state.snapshot.config.panel.setup_pending = true;
+            state.panel.wizard = Some(0);
+            let (tx, rx) = std_mpsc::channel();
+            state.cmd_tx = Some(tx);
+            let mut rt = rune::Runtime::new(state, view, (980., 760.), rune::Env::new(true, 1.));
+            rt.frame(0.);
+            for &step in steps {
+                assert_eq!(rt.state.panel.wizard, Some(step));
+                let key = if step == 6 { "setup-Finish" } else { "setup-Next" };
+                let (x, y) = rt.find(key).unwrap();
+                rt.pointer_down(x, y);
+                rt.pointer_up(x, y);
+                rt.frame(0.);
+            }
+            assert!(rt.state.panel.wizard.is_none());
+            assert!(rx.try_iter().any(|(req, _)| matches!(req,
+                ControlRequest::UpdateConfig {config} if !config.panel.setup_pending && config.dictation.mode == mode)));
+        }
+    }
+
+    #[test]
+    #[cfg(not(target_os="linux"))]
     fn local_setup_skips_brain_and_spoken_replies() {
         let mut state = preview_state(NavPage::General);
         state.snapshot.config.dictation.mode = Mode::Dictation;

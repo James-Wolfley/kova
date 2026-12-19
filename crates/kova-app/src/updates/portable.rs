@@ -19,10 +19,9 @@ const REQUIRED: [&str; 5] = [
     "sherpa-onnx-cxx-api.dll",
 ];
 const DOC: &str = "windows.md";
-const INSTALLER: &str = "install-tts-engines.py";
 const LICENSE: &str = "LICENSE";
 const NOTICES: &str = "THIRD-PARTY-NOTICES.txt";
-const DATA: [&str; 4] = [DOC, INSTALLER, LICENSE, NOTICES];
+const DATA: [&str; 3] = [DOC, LICENSE, NOTICES];
 type Files = BTreeMap<String, String>;
 
 #[cfg(windows)]
@@ -717,7 +716,6 @@ mod tests {
             fs::write(root.join(dll), image(dll, 1))?;
             rollback(dir, root)?;
             assert_eq!(inventory(root)?, old);
-            assert!(!root.join(INSTALLER).exists());
             assert_eq!(fs::read(root.join("user.txt"))?, b"user");
             assert!(rollback(dir, root).is_err());
         }

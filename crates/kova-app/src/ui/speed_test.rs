@@ -74,17 +74,39 @@ fn measure(
     first.sort_by(f64::total_cmp);
     let median = (speeds[2] + speeds[3]) / 2.;
     let delay = (first[2] + first[3]) / 2.;
-    let verdict = if speeds[0] >= 1. {
-        "Keeps up with speech."
-    } else if median >= 1. {
-        "Some replies may need a short pause."
-    } else {
-        "Expect a wait before longer replies."
-    };
+    let verdict = rating(cfg.tts.backend, median, speeds[0]);
     Ok(format!(
         "{verdict} Typical speed: {median:.2}× real time. Slowest: {:.2}×. Load: {load:.1} s. First sound after loading: {delay:.2} s.",
         speeds[0]
     ))
+}
+
+fn rating(engine: TtsBackendKind, median: f64, slowest: f64) -> &'static str {
+    if median < 1. {
+        if engine == TtsBackendKind::Kokoro {
+            "Bad. Keep Kokoro and close other apps, or use text replies."
+        } else {
+            "Bad. Try Kokoro for faster replies."
+        }
+    } else if slowest < 1. || median < 1.25 {
+        "Okay. Keep this model if occasional pauses are fine."
+    } else if median >= 2. && engine == TtsBackendKind::Kokoro {
+        "Good. Keep Kokoro or try Orpheus and test it on this computer."
+    } else {
+        "Good. Keep this model. All six samples were faster than playback."
+    }
+}
+
+#[test]
+fn rates_sustained_speed_and_slow_samples() {
+    for (median, low, label) in [
+        (0.9, 0.8, "Bad"),
+        (1., 1., "Okay"),
+        (2., 0.8, "Okay"),
+        (2., 1.5, "Good"),
+    ] {
+        assert!(rating(TtsBackendKind::Kokoro, median, low).starts_with(label));
+    }
 }
 
 fn toggle(s: &mut UiState) {
@@ -126,11 +148,6 @@ pub(super) fn view(s: &UiState, k: &Kit, installed: bool) -> El {
             ("Stopping…", "Waiting for the voice to stop.", true)
         }
         Some(_) => ("Stop test", t.progress.as_str(), false),
-        None if cfg.backend == TtsBackendKind::FishS2
-            && !s.snapshot.native_engines.s2_installed =>
-        {
-            ("Test speed", "The Fish voice helper is missing.", true)
-        }
         None if !installed => ("Test speed", "Install the selected voice first.", true),
         None => match &t.result {
             Some((tested, message)) if tested == cfg => ("Test again", message.as_str(), false),
@@ -159,7 +176,7 @@ mod tests {
 
     #[test]
     fn silent_test_blocks_remote_and_supports_stop() {
-        let mut s = preview_state(NavPage::Voice);
+        let mut s = preview_state(NavPage::Assistant);
         s.snapshot.config.tts.backend = TtsBackendKind::RemoteOpenAi;
         let cancel = Arc::new(AtomicBool::new(false));
         assert!(measure(&s.snapshot.config, &cancel, |_| panic!()).is_err());

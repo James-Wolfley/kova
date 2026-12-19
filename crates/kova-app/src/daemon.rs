@@ -8,12 +8,12 @@ use anyhow::Result;
 use kova_core::memory::MemoryAction;
 use kova_core::{
     AmbientDecisionKind, AmbientEvent, ApprovalAction, ApprovalKind, ChatAttachment, ChatEntry,
-    ChatWidth, ConnectionInventory, ControlRequest, ControlResponse, FishS2Quant,
-    GatekeeperBackend, HealthMap, KovaConfig, KovaPaths, ListeningMode, ModelCategory, ModelRef,
-    OutputMode, OverlayCorner, PendingApproval, RecentTurn, RuntimeSnapshot,
-    ServerConnection, SessionReusePolicy, SubsystemHealth, TtsBackendKind, TurnRole, VocabEntry,
-    VoicePersona, VoicePhase, WorkerStatus, delete_token, find_model_spec, load_token,
-    matches_confirm_phrase, missing_model_ids_for_tts, save_token,
+    ChatWidth, ConnectionInventory, ControlRequest, ControlResponse, GatekeeperBackend, HealthMap,
+    KovaConfig, KovaPaths, ListeningMode, ModelCategory, ModelRef, OutputMode, OverlayCorner,
+    PendingApproval, RecentTurn, RuntimeSnapshot, ServerConnection, SessionReusePolicy,
+    SubsystemHealth, TtsBackendKind, TurnRole, VocabEntry, VoicePersona, VoicePhase, WorkerStatus,
+    delete_token, find_model_spec, load_token, matches_confirm_phrase, missing_model_ids_for_tts,
+    save_token,
 };
 use kova_opencode::tracker::PendingWorker;
 use kova_opencode::{
@@ -21,8 +21,7 @@ use kova_opencode::{
     redeem_and_verify, run_sse_watcher,
 };
 use kova_voice::{
-    VoiceEvent, VoiceHandle, inspect_models, inspect_native_engines, list_audio_devices,
-    voiceprint_sample_count,
+    VoiceEvent, VoiceHandle, inspect_models, list_audio_devices, voiceprint_sample_count,
 };
 use serde_json::{Value, json};
 use tokio::sync::{Mutex, RwLock, mpsc, watch};
@@ -46,16 +45,17 @@ use crate::gatekeeper::{
 use crate::ipc::{ControlHandler, serve_ipc};
 use crate::mcp::{McpBackend, McpContentBlock, ReplyImageArg, serve_mcp};
 use crate::memory::Notebook;
-use crate::model_manager::{
-    ModelManager, delete_cloned_voice, delete_model_files, import_cloned_voice_wav,
-    list_cloned_voices, save_cloned_voice_meta,
-};
+use crate::model_manager::{ModelManager, delete_model_files};
 use crate::service;
 
 mod sessions;
+mod workers;
+mod settings;
 mod providers;
 mod housekeeping;
 mod managed;
+#[cfg(target_os = "linux")]
+pub(crate) use managed::switch as select_setup_brain;
 mod dictation;
 use kova_core::dictation::Mode as VoiceMode;
 
@@ -75,6 +75,22 @@ const MAX_CHAT_ENTRIES: usize = 80;
 const MAX_AMBIENT_EVENTS: usize = 30;
 const GATEKEEPER_TOKEN_ID: &str = "gatekeeper";
 const REMOTE_TTS_TOKEN_ID: &str = "tts_remote";
+
+fn worker_delivery_mode(args: &Value) -> Result<&'static str, String> {
+    match args.get("delivery") {
+        None => Ok("steer"),
+        Some(v) if v == "queue" => Ok("queue"),
+        Some(v) if v == "steer" => Ok("steer"),
+        _ => Err("Expected steer or queue delivery".into()),
+    }
+}
+
+#[test]
+fn updates_steer_unless_explicitly_queued() {
+    assert_eq!(worker_delivery_mode(&json!({})).unwrap(), "steer");
+    assert_eq!(worker_delivery_mode(&json!({"delivery":"queue"})).unwrap(), "queue");
+    assert!(worker_delivery_mode(&json!({"delivery":"interrupt"})).is_err());
+}
 
 fn worker_prompt(args: &Value, turns: &[RecentTurn]) -> Result<String, String> {
     if let Some(id) = args.get("relay_turn") {
@@ -200,6 +216,17 @@ fn continuing_without_a_target_never_creates_a_session() {
 }
 
 #[test]
+fn wake_commands_need_only_local_controls() {
+    use kova_voice::ending::Ending;
+    for text in ["Stop the build", "Tell Sam I'm done", "Why won't the overlay go away?", "Yes"] {
+        assert_eq!(DaemonCore::wake_ending(text), None, "{text}");
+    }
+    assert_eq!(DaemonCore::wake_ending("Stop Kova"), Some(Ending::Dismiss));
+    assert_eq!(DaemonCore::wake_ending("What's the weather? I'm done."),
+        Some(Ending::Send("What's the weather?")));
+}
+
+#[test]
 fn default_session_survives_a_config_reload() {
     let dir = std::env::temp_dir().join(format!("kova-pin-{}-{}", std::process::id(), now_ms()));
     std::fs::create_dir(&dir).unwrap();
@@ -277,6 +304,7 @@ fn pending_handoff_survives_retry_but_never_crosses_sessions() {
 struct DaemonInner {
     dictation: dictation::State,
     assistant_preview: String,
+    setup_armed: bool,
     timings: kova_core::state::Timings,
     brain_start: Option<Instant>,
     speech_start: Option<Instant>,
@@ -291,12 +319,12 @@ struct DaemonInner {
     recent_turns: Vec<RecentTurn>,
     chat: Vec<ChatEntry>,
     brain_turn_tools: Vec<String>,
+    status_reads: sessions::StatusReads,
     ambient_events: Vec<AmbientEvent>,
     gatekeeper_unavailable_at_ms: Option<u64>,
     ambient_buffer_count: usize,
     gatekeeper_models: Vec<String>,
     speaker_enrolling: bool,
-    voice_sample_recording: bool,
     brain_awaiting_speech: bool,
     brain_nudged_for_turn: bool,
     inventories: HashMap<String, ConnectionInventory>,
@@ -307,6 +335,7 @@ struct DaemonInner {
     monitors: Vec<String>,
     overlay_pinned: bool,
     overlay_dismissed: bool,
+    turn_stopped: bool,
     preview_overlay: Option<Instant>,
     shortcut_errors: std::collections::BTreeMap<String, String>,
     follow_up_until_ms: Option<u64>,
@@ -324,6 +353,7 @@ impl DaemonInner {
     }
 
     fn finish_brain_turn(&mut self) {
+        self.status_reads = Default::default();
         self.brain_awaiting_speech = false;
         self.brain_nudged_for_turn = false;
         self.brain_start = None;
@@ -381,6 +411,22 @@ pub struct DaemonCore {
     quit_tx: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
 }
 
+fn overlay_message_limit(args: &Value) -> Option<usize> {
+    let value = args.get("overlay_max_messages")?;
+    value.as_i64().map(|n| n.clamp(1, 6) as usize)
+        .or_else(|| value.as_u64().map(|_| 6))
+}
+
+#[test]
+fn overlay_limit_clamps_before_conversion() {
+    for (input, expected) in [(-1, 1), (0, 1), (1, 1), (4, 4), (6, 6), (7, 6)] {
+        assert_eq!(overlay_message_limit(&json!({"overlay_max_messages": input})), Some(expected));
+    }
+    assert_eq!(overlay_message_limit(&json!({"overlay_max_messages": u64::MAX})), Some(6));
+    assert_eq!(overlay_message_limit(&json!({"overlay_max_messages": 2.5})), None);
+    assert_eq!(overlay_message_limit(&json!({})), None);
+}
+
 // Check before spawning the voice actor so startup never briefly opens a muted mic.
 fn saved_mute(path: &std::path::Path) -> bool {
     !matches!(std::fs::symlink_metadata(path), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
@@ -419,6 +465,10 @@ fn mute_survives_restart_until_explicitly_cleared() {
 impl DaemonCore {
     pub async fn run(paths: KovaPaths) -> Result<()> {
         let mut config = KovaConfig::load(&paths)?;
+        #[cfg(all(windows, feature = "ui", feature = "windows-voice"))]
+        if !paths.config_file().exists() {
+            config.tts.backend = crate::ui::initial_windows_voice();
+        }
         std::fs::create_dir_all(&paths.state_dir)?;
         managed::validate(&config, &paths)?;
         let memory = managed::notebook(&paths, managed::selected(&config))?;
@@ -459,16 +509,14 @@ impl DaemonCore {
         let speaker_enrolled = speaker_samples > 0;
         let initial_chat = load_chat_log(&paths.chat_log(), MAX_CHAT_ENTRIES);
         let dataset = ParquetDatasetLogger::new(
-            config.ambient.dataset_logging_enabled,
+            config.ambient.save_dataset(),
             config.ambient.dataset_dir.clone(),
         );
         let initial_dataset_stats = dataset.stats();
-        let initial_cloned_voices = list_cloned_voices(&paths.voices_dir());
         let remote_tts_has_key = load_token(&paths, REMOTE_TTS_TOKEN_ID)
             .ok()
             .flatten()
             .is_some();
-        let native_engines = inspect_native_engines(&paths);
         let model_manager = ModelManager::default();
 
         let initial_snap = RuntimeSnapshot {
@@ -506,10 +554,7 @@ impl DaemonCore {
             speaker_enrolling: false,
             models: initial_models,
             model_downloads: Vec::new(),
-            cloned_voices: initial_cloned_voices,
-            voice_sample_recording: false,
             remote_tts_has_api_key: remote_tts_has_key,
-            native_engines,
             inventories: Vec::new(),
             audio_inputs: audio_inputs.clone(),
             audio_outputs: audio_outputs.clone(),
@@ -535,6 +580,7 @@ impl DaemonCore {
             paths: paths.clone(),
             inner: RwLock::new(DaemonInner {
                 assistant_preview: String::new(),
+                setup_armed: false,
                 dictation: dictation::State::load(&paths, config.dictation.history_days),
                 timings: Default::default(),
                 brain_start: None,
@@ -545,17 +591,17 @@ impl DaemonCore {
                 muted,
                 models_loaded: false,
                 health: HealthMap::default(),
-                tracker: WorkerTracker::default(),
+                tracker: WorkerTracker::open(&paths.state_dir),
                 approvals: Vec::new(),
                 recent_turns: Vec::new(),
                 chat: initial_chat,
                 brain_turn_tools: Vec::new(),
+                status_reads: Default::default(),
                 ambient_events: Vec::new(),
                 gatekeeper_unavailable_at_ms: None,
                 ambient_buffer_count: 0,
                 gatekeeper_models: Vec::new(),
                 speaker_enrolling: false,
-                voice_sample_recording: false,
                 brain_awaiting_speech: false,
                 brain_nudged_for_turn: false,
                 inventories: HashMap::new(),
@@ -566,6 +612,7 @@ impl DaemonCore {
                 monitors,
                 overlay_pinned: false,
                 overlay_dismissed: false,
+                turn_stopped: false,
                 preview_overlay: None,
                 shortcut_errors: Default::default(),
                 follow_up_until_ms: None,
@@ -657,14 +704,15 @@ impl DaemonCore {
                     transcript,
                     speaker_score,
                     duration_ms,
+                    dictation_started,
                 } = ev
                 {
                     let c = core_voice.clone();
                     tokio::spawn(async move {
-                        c.handle_ambient_utterance(transcript, speaker_score, duration_ms)
+                        c.handle_ambient_utterance(transcript, speaker_score, duration_ms, dictation_started)
                             .await;
                     });
-                } else if let VoiceEvent::Transcript(ref text) = ev
+                } else if let VoiceEvent::Transcript(ref text, _) = ev
                     && !is_spoken_stop_command(text)
                 {
                     // Keep the microphone event pump responsive to barge-in while
@@ -699,6 +747,9 @@ impl DaemonCore {
             }
         });
 
+        tokio::spawn(core.clone().worker_delivery());
+        tokio::spawn(core.clone().worker_recovery());
+
         // Internal background notice pump (download progress/completion -> snapshot & reload).
         let core_notice = core.clone();
         tokio::spawn(async move {
@@ -721,7 +772,14 @@ impl DaemonCore {
                         if ok {
                             if let Some(spec) = find_model_spec(&model_id) {
                                 if spec.category == ModelCategory::CoreVoice {
-                                    core_notice.voice.reload_models().await;
+                                    // A background install of an alternate recognizer must
+                                    // not interrupt capture or reload the active model.
+                                    let selected = core_notice.inner.read().await.config.voice.stt_model;
+                                    if !kova_core::config::SttModel::ALL.iter()
+                                        .any(|m| m.id() == model_id && *m != selected)
+                                    {
+                                        core_notice.voice.reload_models().await;
+                                    }
                                 } else {
                                     core_notice.voice.reload_tts().await;
                                 }
@@ -750,9 +808,19 @@ impl DaemonCore {
         });
 
         info!("Kova daemon ready");
+        let (window_tx, window_rx) = tokio::sync::oneshot::channel();
+        let window_owned = std::env::var_os("KOVA_WINDOW_PIPE").is_some();
+        if window_owned {
+            std::thread::spawn(move || {
+                use std::io::Read;
+                let _ = std::io::stdin().read(&mut [0u8]);
+                let _ = window_tx.send(());
+            });
+        }
 
         // Wait for either Ctrl-C/SIGTERM or IPC Quit.
         tokio::select! {
+            _ = window_rx, if window_owned => {}
             result = wait_for_sigterm() => {
                 result?;
                 info!("Received SIGTERM; shutting down Kova daemon");
@@ -1110,13 +1178,10 @@ impl DaemonCore {
                 speaker_enrolling: inner.speaker_enrolling,
                 models: inspect_models(&inner.config),
                 model_downloads: self.model_manager.snapshot(),
-                cloned_voices: list_cloned_voices(&self.paths.voices_dir()),
-                voice_sample_recording: inner.voice_sample_recording,
                 remote_tts_has_api_key: load_token(&self.paths, REMOTE_TTS_TOKEN_ID)
                     .ok()
                     .flatten()
                     .is_some(),
-                native_engines: inspect_native_engines(&self.paths),
                 inventories,
                 audio_inputs: inner.audio_inputs.clone(),
                 audio_outputs: inner.audio_outputs.clone(),
@@ -1173,6 +1238,9 @@ impl DaemonCore {
         tools_used: Vec<String>,
         spoken: bool,
     ) {
+        if matches!(role, TurnRole::Assistant) {
+            info!(chars = markdown.chars().count(), "Brain reply received");
+        }
         let entry = ChatEntry {
             id: format!(
                 "chat-{}-{}",
@@ -1190,12 +1258,12 @@ impl DaemonCore {
         {
             let mut inner = self.inner.write().await;
             inner.chat.push(entry.clone());
+            append_chat_log(&self.paths.chat_log(), &entry);
             if inner.chat.len() > MAX_CHAT_ENTRIES {
                 let excess = inner.chat.len() - MAX_CHAT_ENTRIES;
                 inner.chat.drain(..excess);
             }
         }
-        append_chat_log(&self.paths.chat_log(), &entry);
     }
 
     async fn open_follow_up_window(&self) {
@@ -1203,7 +1271,7 @@ impl DaemonCore {
             let mut ring = self.ambient_ring.lock().await;
             let mut inner = self.inner.write().await;
             // PlaybackInterrupted can arrive after the stop command that caused it.
-            if inner.overlay_dismissed {
+            if inner.turn_stopped || inner.dictation.status.active {
                 return;
             }
             ring.record_playback_finished();
@@ -1234,6 +1302,7 @@ impl DaemonCore {
             ring.clear_follow_up_window();
             let mut inner = self.inner.write().await;
             inner.overlay_dismissed = true;
+            inner.turn_stopped = true;
             inner.review.finish(false);
             inner.overlay_pinned = false;
             inner.preview_overlay = None;
@@ -1274,16 +1343,20 @@ impl DaemonCore {
         mut brain_prompt: String,
         capture: CaptureIntent,
         attach_files: Vec<String>,
+        dictation_started: Option<&watch::Receiver<()>>,
     ) -> Result<(), String> {
         let (allow_screen, allow_clip, max_width, output_mode) = {
             let mut inner = self.inner.write().await;
+            if dictation_started.is_some_and(|rx| inner.dictation.status.active || rx.has_changed().unwrap_or(true)) {
+                return Ok(());
+            }
             if inner.config.dictation.mode == VoiceMode::Dictation {
                 return Err("Choose Assistant or Both in Dictation to use the Brain.".into());
             }
             // Enter Thinking immediately so the HUD pill pops up before any screen/clipboard/file I/O.
             inner.overlay_dismissed = false;
+            inner.turn_stopped = false;
             inner.phase = VoicePhase::Thinking;
-            inner.brain_turn_tools.clear();
             (
                 inner.config.ambient.allow_screen_capture,
                 inner.config.ambient.allow_clipboard_context,
@@ -1295,11 +1368,6 @@ impl DaemonCore {
 
         let do_screen = allow_screen && capture.screen;
         let do_clip = allow_clip && capture.clipboard;
-        {
-            let mut inner = self.inner.write().await;
-            inner.turn_allow_screen = do_screen;
-            inner.turn_allow_clipboard = do_clip;
-        }
 
         let mut files: Vec<PromptFileAttachment> = Vec::new();
         let mut chat_attachments: Vec<ChatAttachment> = Vec::new();
@@ -1438,6 +1506,12 @@ impl DaemonCore {
             format!("{}\n\n*Attached: {}*", display_text, display_notes.join(", "))
         };
 
+        // A voice request can wait behind attachments or another Brain submission.
+        // Typed chat remains independent of microphone ownership.
+        let _send = self.brain_send.lock().await;
+        if dictation_started.is_some_and(|rx| rx.has_changed().unwrap_or(true)) {
+            return Ok(());
+        }
         let turn_id = self.record_turn(TurnRole::User, display_text.clone()).await;
         brain_prompt = format!("[User turn: {turn_id}]\n{brain_prompt}");
         self.record_chat_entry(
@@ -1451,9 +1525,15 @@ impl DaemonCore {
         .await;
         {
             let mut inner = self.inner.write().await;
+            if dictation_started.is_some_and(|rx| rx.has_changed().unwrap_or(true)) {
+                return Ok(());
+            }
             inner.phase = VoicePhase::Thinking;
             inner.follow_up_until_ms = None;
+            inner.turn_allow_screen = do_screen;
+            inner.turn_allow_clipboard = do_clip;
             inner.brain_turn_tools.clear();
+            inner.status_reads = Default::default();
             inner.brain_awaiting_speech = match output_mode {
                 OutputMode::ChatOnly => true,
                 OutputMode::VoiceOnly | OutputMode::Both => !wants_text_only(&display_text),
@@ -1462,7 +1542,7 @@ impl DaemonCore {
         }
         self.publish_snapshot().await;
 
-        if let Err(err) = self.send_to_brain_with_files(&brain_prompt, &files).await {
+        if let Err(err) = self.send_to_brain_with_files(&brain_prompt, &files, dictation_started).await {
             warn!(error = %err, "Failed to forward turn to Brain");
             self.record_turn(TurnRole::System, format!("Brain error: {err}"))
                 .await;
@@ -1471,7 +1551,9 @@ impl DaemonCore {
             inner.turn_allow_screen = false;
             inner.turn_allow_clipboard = false;
             inner.brain_awaiting_speech = false;
-            inner.phase = if inner.muted {
+            inner.phase = if inner.dictation.status.active {
+                VoicePhase::Capturing
+            } else if inner.muted {
                 VoicePhase::Muted
             } else if inner.listening {
                 VoicePhase::Listening
@@ -1525,6 +1607,9 @@ impl DaemonCore {
 
     async fn record_ambient_event(&self, ev: AmbientEvent) {
         let mut inner = self.inner.write().await;
+        if !inner.config.ambient.diagnostics_enabled || !inner.config.ambient.record_activity {
+            return;
+        }
         inner.ambient_events.push(ev);
         if inner.ambient_events.len() > MAX_AMBIENT_EVENTS {
             let excess = inner.ambient_events.len() - MAX_AMBIENT_EVENTS;
@@ -1545,10 +1630,12 @@ impl DaemonCore {
         transcript: String,
         speaker_score: Option<f32>,
         duration_ms: u64,
+        dictation_started: watch::Receiver<()>,
     ) {
         let (cfg, vocab, active_workers, pending_approvals, opencode_ctx) = {
             let inner = self.inner.read().await;
-            if inner.config.dictation.mode == VoiceMode::Dictation || inner.dictation.status.active || !inner.config.ambient.mode.is_ambient() {
+            if dictation_started.has_changed().unwrap_or(true)
+                || inner.dictation.status.active || !inner.config.gatekeeper_active() {
                 return;
             }
             let workers = inner
@@ -1672,6 +1759,9 @@ impl DaemonCore {
         let initial_phase = self.inner.read().await.phase;
         let (my_seq, buf_len, should_gate, gate_input, in_backoff, last_reply) = {
             let mut ring = self.ambient_ring.lock().await;
+            if dictation_started.has_changed().unwrap_or(true) {
+                return;
+            }
             let (seq, len) = ring.push_utterance(
                 UtteranceSource::User,
                 transcript.clone(),
@@ -1688,7 +1778,7 @@ impl DaemonCore {
                 secs_since.is_some_and(|s| s <= 45) && is_spoken_stop_command(&transcript);
             let should_gate =
                 address_matched.is_some() || pending_continuation || in_convo || recent_stop;
-            let recent_ambient = if should_gate || cfg.dataset_logging_enabled {
+            let recent_ambient = if should_gate || cfg.save_dataset() {
                 ring.recent_context_before(cfg.context_window_secs, seq)
             } else {
                 Vec::new()
@@ -1720,7 +1810,7 @@ impl DaemonCore {
         // continuing from a Wait, or inside the optional follow-up / pending-question window!
         if !should_gate {
             drop(gate_sess);
-            if cfg.dataset_logging_enabled {
+            if cfg.save_dataset() {
                 self.record_dataset_row(DatasetRecord {
                     timestamp_ms: now_ms() as i64,
                     stage: "no_address_skipped".into(),
@@ -1762,8 +1852,10 @@ impl DaemonCore {
         }
 
         let api_key = load_token(&self.paths, GATEKEEPER_TOKEN_ID).ok().flatten();
-        let eval_res =
-            evaluate_gate(&cfg, api_key.as_deref(), opencode_ctx.as_ref(), &gate_input).await;
+        let Some(eval_res) = before_dictation(
+            dictation_started.clone(),
+            evaluate_gate(&cfg, api_key.as_deref(), opencode_ctx.as_ref(), &gate_input),
+        ).await else { return };
 
         match eval_res {
             Ok(decision) => {
@@ -1793,11 +1885,10 @@ impl DaemonCore {
                 let passed = decision.action == GateAction::Respond
                     && decision.request.is_some()
                     && decision.confidence >= eff_threshold;
-                let forwarded = passed && cfg.mode == ListeningMode::AmbientLive;
+                let forwarded = passed;
                 let dismiss = decision.action == GateAction::Dismiss
                     && decision.confidence >= eff_threshold;
-                let stop_requested = dismiss
-                    && (decision.used_local_filter || cfg.mode == ListeningMode::AmbientLive);
+                let stop_requested = dismiss;
                 let event_kind = if passed {
                     AmbientDecisionKind::Respond
                 } else if dismiss {
@@ -1837,6 +1928,9 @@ impl DaemonCore {
 
                 let new_buf_len = {
                     let mut ring = self.ambient_ring.lock().await;
+                    if dictation_started.has_changed().unwrap_or(true) {
+                        return;
+                    }
                     if passed || dismiss {
                         ring.clear_utterances_up_to(my_seq);
                     } else if decision.action == GateAction::Wait {
@@ -1848,6 +1942,9 @@ impl DaemonCore {
                 };
                 {
                     let mut inner = self.inner.write().await;
+                    if dictation_started.has_changed().unwrap_or(true) {
+                        return;
+                    }
                     inner.ambient_buffer_count = new_buf_len;
                     if passed || dismiss {
                         inner.follow_up_until_ms = None;
@@ -1943,7 +2040,7 @@ impl DaemonCore {
                         None => clean_request.clone(),
                     };
                     let _ = self
-                        .dispatch_user_turn(original, payload, capture, Vec::new())
+                        .dispatch_user_turn(original, payload, capture, Vec::new(), Some(&dictation_started))
                         .await;
                 }
             }
@@ -2007,48 +2104,23 @@ impl DaemonCore {
         }
     }
 
-    async fn wake_ending<'a>(&self, text: &'a str) -> Option<kova_voice::ending::Ending<'a>> {
+    // Wake and follow-up captures are already addressed to Kova. Keep this
+    // synchronous and independent of ambient settings and model availability.
+    fn wake_ending(text: &str) -> Option<kova_voice::ending::Ending<'_>> {
         use kova_voice::ending::{Ending, spoken_ending};
-        let (cfg, client) = {
-            let inner = self.inner.read().await;
-            let mut gate = inner.config.ambient.clone();
-            let brain = &inner.config.brain;
-            let client = gate.opencode_connection_id.as_ref().or(brain.connection_id.as_ref())
-                .and_then(|id| inner.clients.get(id)).cloned();
-            gate.opencode_model = gate.opencode_model.or_else(|| brain.model.clone());
-            (gate, client)
-        };
-        // Immediate, unambiguous interrupts should not wait for a network round trip.
         if is_spoken_stop_command(text) {
             return Some(Ending::Dismiss);
         }
-        if cfg.gate_backend == GatekeeperBackend::HeuristicsOnly {
-            return spoken_ending(text, true);
-        }
-        let key = load_token(&self.paths, GATEKEEPER_TOKEN_ID).ok().flatten();
-        let started = Instant::now();
-        let result = crate::gatekeeper::classify_wake(&cfg, key.as_deref(), client.as_ref(), text).await;
-        match result {
-            Ok(ending) => {
-                self.inner.write().await.gatekeeper_unavailable_at_ms = None;
-                let action = match ending {
-                    Some(Ending::Send(_)) => "finish",
-                    Some(Ending::Dismiss) => "dismiss",
-                    None => "keep",
-                };
-                info!(action, latency_ms = started.elapsed().as_millis() as u64, "Wake Gatekeeper decision");
-                ending
-            }
-            Err(error) => {
-                warn!(%error, "Wake Gatekeeper failed, using local controls");
-                self.note_gatekeeper_failure(&error).await;
-                spoken_ending(text, true)
-            }
-        }
+        spoken_ending(text, true)
     }
 
     async fn handle_voice_event(&self, ev: VoiceEvent) {
         match ev {
+            VoiceEvent::SetupTranscript(words) => {
+                if completion_phrase(&words) {
+                    self.finish_setup().await;
+                }
+            }
             VoiceEvent::AssistantPreview(text) => {
                 let mut inner = self.inner.write().await;
                 if inner.phase == VoicePhase::Capturing && !inner.muted && inner.listening
@@ -2076,6 +2148,7 @@ impl DaemonCore {
                     inner.assistant_preview.clear();
                     if phase == VoicePhase::Capturing {
                         inner.overlay_dismissed = false;
+                        inner.turn_stopped = false;
                         inner.review.touch();
                     }
                     inner.phase = phase;
@@ -2127,48 +2200,6 @@ impl DaemonCore {
                 }
                 self.publish_snapshot().await;
             }
-            VoiceEvent::VoiceSampleRecorded(res) => {
-                self.inner.write().await.voice_sample_recording = false;
-                match res {
-                    Ok(profile) => {
-                        if let Err(err) = save_cloned_voice_meta(&self.paths.voices_dir(), &profile) {
-                            warn!(error = %err, "Failed to save cloned voice metadata");
-                            self.record_turn(
-                                TurnRole::System,
-                                format!("Cloned voice save error: {err}"),
-                            )
-                            .await;
-                        } else {
-                            info!(
-                                id = %profile.id,
-                                name = %profile.name,
-                                duration = profile.duration_secs,
-                                transcript = %profile.transcript,
-                                "Recorded cloned voice profile"
-                            );
-                            {
-                                let mut inner = self.inner.write().await;
-                                inner.config.tts.cloned_voice_id = Some(profile.id.clone());
-                                let _ = inner.config.save(&self.paths);
-                            }
-                            self.record_turn(
-                                TurnRole::System,
-                                format!(
-                                    "Saved cloned voice '{}' ({:.1}s · \"{}\")",
-                                    profile.name, profile.duration_secs, profile.transcript
-                                ),
-                            )
-                            .await;
-                        }
-                    }
-                    Err(err) => {
-                        warn!(error = %err, "Cloned voice recording failed");
-                        self.record_turn(TurnRole::System, format!("Voice clone error: {err}"))
-                            .await;
-                    }
-                }
-                self.publish_snapshot().await;
-            }
             VoiceEvent::AmbientUtterance { .. } => {}
             VoiceEvent::SpeakerUtterance { transcript, .. } => {
                 // Strictly passive read-only context from desktop speakers (Discord / media).
@@ -2176,7 +2207,7 @@ impl DaemonCore {
                 let (enabled, max_age) = {
                     let inner = self.inner.read().await;
                     (
-                        inner.config.ambient.mode.is_ambient()
+                        !inner.dictation.status.active && inner.config.ambient.mode.is_ambient()
                             && inner.config.ambient.capture_speaker_context,
                         inner.config.ambient.context_window_secs,
                     )
@@ -2204,18 +2235,18 @@ impl DaemonCore {
                 drop(inner);
                 self.publish_snapshot().await;
             }
-            VoiceEvent::Transcript(text) => {
-                if self.inner.read().await.config.dictation.mode == VoiceMode::Dictation { return; }
+            VoiceEvent::Transcript(text, dictation_started) => {
+                if dictation_started.has_changed().unwrap_or(true)
+                    || self.inner.read().await.config.dictation.mode == VoiceMode::Dictation { return; }
                 use kova_voice::ending::Ending;
                 info!(transcript = %text, "User voice turn");
-                let ending = self.wake_ending(&text).await;
                 {
                     let inner = self.inner.read().await;
-                    if inner.overlay_dismissed || inner.muted || !inner.listening {
+                    if inner.turn_stopped || inner.muted || !inner.listening || inner.dictation.status.active {
                         return;
                     }
                 }
-                let text = match ending {
+                let text = match Self::wake_ending(&text) {
                     Some(Ending::Send(request)) => {
                         info!(request, "Removed spoken ending before Brain dispatch");
                         request.to_owned()
@@ -2230,7 +2261,7 @@ impl DaemonCore {
                 self.ambient_ring.lock().await.clear_follow_up_window();
                 let capture = CaptureIntent::from_text(&text);
                 let _ = self
-                    .dispatch_user_turn(text.clone(), text, capture, Vec::new())
+                    .dispatch_user_turn(text.clone(), text, capture, Vec::new(), Some(&dictation_started))
                     .await;
             }
         }
@@ -2283,12 +2314,24 @@ impl DaemonCore {
             } => {
                 // Delivery can race the HTTP response containing our inbox ID.
                 let _send = self.worker_send.lock().await;
-                self.inner.write().await.tracker.on_inbox(
+                let mut inner = self.inner.write().await;
+                if inner.config.brain.connection_id.as_deref() == Some(&connection_id)
+                    && inner.config.brain.session_id.as_deref() == Some(&session_id)
+                {
+                    if cancelled {
+                        info!(%inbox_id, "Brain prompt cancelled");
+                    } else {
+                        info!(%inbox_id, "Brain prompt delivered");
+                        inner.status_reads = Default::default();
+                    }
+                }
+                inner.tracker.on_inbox(
                     connection_id,
                     session_id,
                     inbox_id,
                     cancelled,
                 );
+                drop(inner);
                 drop(_send);
                 self.publish_snapshot().await;
             }
@@ -2309,9 +2352,9 @@ impl DaemonCore {
                 session_id,
                 phase,
             } => {
-                let (completion, should_nudge_brain, brain_finished) = {
+                let (should_nudge_brain, brain_finished) = {
                     let mut inner = self.inner.write().await;
-                    let c = inner.tracker.on_execution(&connection_id, &session_id, phase);
+                    inner.tracker.on_execution(&connection_id, &session_id, phase);
                     let mut nudge = false;
                     let mut brain_done = false;
                     // Also clear Thinking phase & detect silent Brain turns when Brain finishes.
@@ -2335,7 +2378,7 @@ impl DaemonCore {
                             inner.finish_brain_turn();
                         }
                     }
-                    (c, nudge, brain_done)
+                    (nudge, brain_done)
                 };
                 self.publish_snapshot().await;
 
@@ -2362,73 +2405,6 @@ impl DaemonCore {
                     }
                 }
 
-                if let Some(done) = completion {
-                    let server_name = {
-                        let inner = self.inner.read().await;
-                        inner
-                            .config
-                            .connection(&done.connection_id)
-                            .map(|c| c.name.clone())
-                            .unwrap_or_else(|| done.connection_id.clone())
-                    };
-                    let status_str = match done.status {
-                        WorkerStatus::Succeeded => "succeeded",
-                        WorkerStatus::Failed => "failed",
-                        WorkerStatus::Interrupted => "interrupted",
-                        _ => "finished",
-                    };
-                    let (source, body) = if let Some(rep) = done.report {
-                        let text = match rep.details {
-                            Some(d) if !d.is_empty() => format!("{}\nDetails: {d}", rep.summary),
-                            _ => rep.summary,
-                        };
-                        ("worker_report", text)
-                    } else {
-                        let client = self
-                            .inner
-                            .read()
-                            .await
-                            .clients
-                            .get(&done.connection_id)
-                            .cloned();
-                        let fallback = if let Some(cli) = client {
-                            cli.latest_assistant_text(&done.session_id)
-                                .await
-                                .ok()
-                                .flatten()
-                                .unwrap_or_default()
-                        } else {
-                            String::new()
-                        };
-                        ("last_message_excerpt", fallback)
-                    };
-                    let notice = if body.is_empty() {
-                        format!(
-                            "[Worker finished: session_id={} | server={} | project={} | title={} | status={}]",
-                            done.session_id, server_name, done.project_dir, done.title, status_str
-                        )
-                    } else {
-                        format!(
-                            "[Worker finished: session_id={} | server={} | project={} | title={} | status={} | source={}]\n{}",
-                            done.session_id,
-                            server_name,
-                            done.project_dir,
-                            done.title,
-                            status_str,
-                            source,
-                            body
-                        )
-                    };
-                    self.record_turn(TurnRole::System, notice.clone()).await;
-                    {
-                        let mut inner = self.inner.write().await;
-                        inner.turn_allow_screen = false;
-                        inner.turn_allow_clipboard = false;
-                    }
-                    self.publish_snapshot().await;
-                    let _ = self.send_to_brain(&notice).await;
-                    self.publish_snapshot().await;
-                }
             }
             OpenCodeEvent::ToolStarted {
                 connection_id,
@@ -2685,14 +2661,20 @@ impl DaemonCore {
 
     // Worker notices and output nudges must not consume the next user's handoff.
     async fn send_to_brain(&self, notice: &str) -> Result<(), String> {
+        self.send_brain_notice(notice,None).await
+    }
+
+    async fn send_brain_notice(&self, notice: &str, dispatch: Option<&str>) -> Result<(), String> {
         let _send = self.brain_send.lock().await;
         self.inner.write().await.review.touch();
         let (client, session_id) = self.ensure_brain_session().await?;
         self.sync_memory().await;
         let header = self.brain_header().await?;
-        client
-            .prompt(&session_id, &format!("{header}\n{notice}"))
-            .await
+        let text = format!("{header}\n{notice}");
+        match dispatch {
+            Some(id) => client.completion_prompt(&session_id,&text,id).await,
+            None => client.prompt(&session_id,&text).await,
+        }
             .map(|_| ())
             .map_err(|e| e.to_string())
     }
@@ -2701,13 +2683,12 @@ impl DaemonCore {
         &self,
         user_text: &str,
         files: &[PromptFileAttachment],
+        dictation_started: Option<&watch::Receiver<()>>,
     ) -> Result<(), String> {
-        let _send = self.brain_send.lock().await;
         let (client, session_id) = self.ensure_brain_session().await?;
         self.sync_memory().await;
         let header = self.brain_header().await?;
         let path = self.paths.pending_handoff_file();
-        self.inner.write().await.brain_start = Some(Instant::now());
         let handoff = read_handoff(&path, &session_id).map_err(|e| e.to_string())?;
         let has_handoff = handoff.is_some();
         let payload = match handoff {
@@ -2716,14 +2697,25 @@ impl DaemonCore {
             ),
             None => format!("{header}\n{user_text}"),
         };
-        self.inner.write().await.review.start();
-        if let Err(e) = client
-            .prompt_with_files(&session_id, &payload, files)
-            .await
         {
-            self.inner.write().await.review.finish(false);
-            return Err(e.to_string());
+            let mut inner = self.inner.write().await;
+            if dictation_started.is_some_and(|rx| rx.has_changed().unwrap_or(true)) {
+                inner.brain_awaiting_speech = false;
+                inner.turn_allow_screen = false;
+                inner.turn_allow_clipboard = false;
+                return Ok(());
+            }
+            inner.brain_start = Some(Instant::now());
+            inner.review.start();
         }
+        match client.prompt_with_files(&session_id, &payload, files).await {
+            Ok(inbox_id) => info!(%inbox_id, "Brain accepted user prompt"),
+            Err(e) => {
+                self.inner.write().await.review.finish(false);
+                return Err(e.to_string());
+            }
+        }
+        info!("Turn forwarded to Brain");
         if has_handoff {
             if let Err(err) = std::fs::remove_file(path) {
                 warn!(error = %err, "Could not clear delivered handoff");
@@ -2762,6 +2754,9 @@ impl DaemonCore {
 
 #[async_trait::async_trait]
 impl McpBackend for DaemonCore {
+    async fn project_routing(&self) -> bool {
+        self.inner.read().await.config.project_routing
+    }
     async fn memory(&self, action: MemoryAction) -> Result<Value, String> {
         if let MemoryAction::History { query, key, limit, before } = action {
             let book = self.memory.lock().await;
@@ -2784,25 +2779,30 @@ impl McpBackend for DaemonCore {
             }
         }
 
-        let (output_mode, tools_used) = {
+        let (output_mode, tools_used, dictating) = {
             let mut inner = self.inner.write().await;
             inner.brain_awaiting_speech = false;
             inner.brain_nudged_for_turn = false;
             let tools = std::mem::take(&mut inner.brain_turn_tools);
-            (inner.config.output_mode, tools)
+            (inner.config.output_mode, tools, inner.dictation.status.active)
         };
-        self.record_turn(TurnRole::Assistant, text.clone()).await;
-        if output_mode == OutputMode::ChatOnly {
+        let caption = kova_voice::preprocess::spoken_caption(&text);
+        self.record_turn(TurnRole::Assistant, caption.clone()).await;
+        if dictating || output_mode == OutputMode::ChatOnly {
             self.record_chat_entry(
                 TurnRole::Assistant,
                 None,
-                text.clone(),
+                caption.clone(),
                 Vec::new(),
                 tools_used,
                 false,
             )
             .await;
-            self.ambient_ring.lock().await.record_kova_reply(text);
+            if dictating {
+                self.publish_snapshot().await;
+                return Ok("Posted to Kova Chat silently during dictation.".into());
+            }
+            self.ambient_ring.lock().await.record_kova_reply(caption);
             self.open_follow_up_window().await;
             return Ok(
                 "OutputMode is chat_only — posted silently to Kova Chat without speaking. Prefer kova_reply for formatted Markdown, code, tables, diffs, diagrams, or images."
@@ -2812,13 +2812,13 @@ impl McpBackend for DaemonCore {
         self.record_chat_entry(
             TurnRole::Assistant,
             None,
-            text.clone(),
+            caption.clone(),
             Vec::new(),
             tools_used,
             true,
         )
         .await;
-        self.ambient_ring.lock().await.record_kova_reply(text.clone());
+        self.ambient_ring.lock().await.record_kova_reply(caption);
         self.inner.write().await.follow_up_until_ms = None;
         self.publish_snapshot().await;
         self.inner.write().await.speech_start = Some(Instant::now());
@@ -2954,7 +2954,8 @@ impl McpBackend for DaemonCore {
         self.record_turn(TurnRole::Assistant, format!("[Question] {spoken_text}"))
             .await;
 
-        let speaks_aloud = output_mode.speaks_aloud();
+        let dictating = self.inner.read().await.dictation.status.active;
+        let speaks_aloud = !dictating && output_mode.speaks_aloud();
         self.record_chat_entry(
             TurnRole::Assistant,
             title,
@@ -2965,6 +2966,10 @@ impl McpBackend for DaemonCore {
         )
         .await;
 
+        if dictating {
+            self.publish_snapshot().await;
+            return Ok("Question posted to Kova Chat during dictation. Wait for a reply.".into());
+        }
         {
             let mut ring = self.ambient_ring.lock().await;
             ring.record_kova_question(gate_summary);
@@ -3073,63 +3078,20 @@ impl McpBackend for DaemonCore {
 
     async fn get_settings(&self) -> Result<Value, String> {
         let inner = self.inner.read().await;
-        Ok(json!({
-            "connections": inner.config.connections,
-            "brain": inner.config.brain,
-            "brain_context_tokens": inner.brain_context_tokens,
-            "target": inner.config.target,
-            "output_mode": inner.config.output_mode,
-            "chat_width": inner.config.chat_width,
-            "show_tool_summary": inner.config.show_tool_summary,
-            "overlay": inner.config.overlay,
-            "tts": {
-                "backend": inner.config.tts.backend,
-                "models_dir": inner.config.tts.models_dir,
-                "voice": inner.config.tts.voice,
-                "expressive": inner.config.tts.expressive,
-                "persona": inner.config.tts.persona,
-                "custom_persona": inner.config.tts.custom_persona,
-                "kokoro_voice": inner.config.tts.kokoro_voice,
-                "kokoro_speed": inner.config.tts.kokoro_speed,
-                "fish_quant": inner.config.tts.fish_quant,
-                "cloned_voice_id": inner.config.tts.cloned_voice_id,
-                "remote_base_url": inner.config.tts.remote_base_url,
-                "remote_model": inner.config.tts.remote_model,
-                "remote_voice": inner.config.tts.remote_voice,
-            },
-            "voice": {
-                "wake_engine": inner.config.voice.wake_engine,
-                "wake_phrases": inner.config.voice.wake_phrases,
-                "stop_phrases": inner.config.voice.stop_phrases,
-                "cue_enabled": inner.config.voice.cue_enabled,
-                "cue_volume": inner.config.voice.cue_volume,
-                "wake_grace_ms": inner.config.voice.wake_grace_ms,
-                "end_silence_ms": inner.config.voice.end_silence_ms,
-            },
-            "ambient": {
-                "mode": inner.config.ambient.mode,
-                "address_phrases": inner.config.ambient.address_phrases,
-                "allow_follow_ups": inner.config.ambient.allow_follow_ups,
-                "conversation_window_secs": inner.config.ambient.conversation_window_secs,
-                "effective_respond_window_secs": inner.config.effective_respond_window_secs(),
-                "overlay_ties_respond_window": inner.config.overlay_ties_respond_window(),
-                "context_window_secs": inner.config.ambient.context_window_secs,
-                "capture_speaker_context": inner.config.ambient.capture_speaker_context,
-                "allow_screen_capture": inner.config.ambient.allow_screen_capture,
-                "allow_clipboard_context": inner.config.ambient.allow_clipboard_context,
-                "dataset_logging_enabled": inner.config.ambient.dataset_logging_enabled,
-                "dataset_dir": inner.config.ambient.dataset_dir,
-                "gate_backend": inner.config.ambient.gate_backend,
-                "transcript_mode": inner.config.ambient.transcript_mode,
-                "confidence_threshold": inner.config.ambient.confidence_threshold,
-                "follow_up_window_secs": inner.config.ambient.follow_up_window_secs,
-                "speaker_verify_enabled": inner.config.ambient.speaker_verify_enabled,
-            },
-            "vocabulary": inner.config.vocabulary,
-        }))
+        let mut view = settings::view(&inner.config);
+        view["brain_context_tokens"] = json!(inner.brain_context_tokens);
+        view["ambient"]["effective_respond_window_secs"] = json!(inner.config.effective_respond_window_secs());
+        view["ambient"]["overlay_ties_respond_window"] = json!(inner.config.overlay_ties_respond_window());
+        view["runtime"] = settings::runtime(&self.snapshot_tx.borrow());
+        Ok(view)
     }
 
     async fn update_settings(&self, args: Value) -> Result<Value, String> {
+        if args.get("patch").is_some() || args.get("control").is_some() {
+            return self.panel_settings(args).await;
+        }
+        let times = settings::recording_times(&args)?;
+        let has_times = times.as_object().is_some_and(|t| !t.is_empty());
         let pin = args
             .get("session_id")
             .and_then(Value::as_str)
@@ -3326,6 +3288,9 @@ impl McpBackend for DaemonCore {
             if let Some(v) = args.get("overlay_fade_secs").and_then(Value::as_u64) {
                 inner.config.overlay.fade_secs = v;
             }
+            if let Some(limit) = overlay_message_limit(&args) {
+                inner.config.overlay.max_messages = limit;
+            }
             if let Some(v) = args.get("overlay_opacity").and_then(Value::as_f64) {
                 inner.config.overlay.opacity = v as f32;
             }
@@ -3367,27 +3332,11 @@ impl McpBackend for DaemonCore {
                     return Err(format!("Unknown tts_backend '{tb}'."));
                 }
             }
-            if let Some(fq) = args.get("fish_quant").and_then(Value::as_str) {
-                if let Some(q) = FishS2Quant::parse(fq) {
-                    inner.config.tts.fish_quant = q;
-                } else {
-                    return Err(format!("Unknown fish_quant '{fq}'."));
-                }
-            }
             if let Some(kv) = args.get("kokoro_voice").and_then(Value::as_str) {
                 let t = kv.trim();
                 if !t.is_empty() {
                     inner.config.tts.kokoro_voice = t.to_string();
                 }
-            }
-            if let Some(cv) = args.get("cloned_voice_id").and_then(Value::as_str) {
-                let t = cv.trim();
-                inner.config.tts.cloned_voice_id = if t.is_empty() || t.eq_ignore_ascii_case("none")
-                {
-                    None
-                } else {
-                    Some(t.to_string())
-                };
             }
             if let Some(eng_str) = args.get("wake_engine").and_then(Value::as_str) {
                 if let Some(eng) = kova_core::WakeWordEngine::parse(eng_str) {
@@ -3499,17 +3448,23 @@ impl McpBackend for DaemonCore {
                     .retain(|v| !v.term.eq_ignore_ascii_case(rem.trim()));
             }
 
-            inner
-                .config
-                .save(&self.paths)
-                .map_err(|e| e.to_string())?;
-            inner.config.clone()
+            let next = if has_times {
+                let mut cfg = settings::patched(&inner.config, &times).map_err(|e| e.to_string())?;
+                cfg.voice.clamp();
+                cfg.ambient.clamp();
+                cfg
+            } else {
+                inner.config.clone()
+            };
+            next.save(&self.paths).map_err(|e| e.to_string())?;
+            inner.config = next.clone();
+            next
         };
 
         self.voice.update_config(updated_cfg.clone()).await;
         self.dataset
             .configure(
-                updated_cfg.ambient.dataset_logging_enabled,
+                updated_cfg.ambient.save_dataset(),
                 updated_cfg.ambient.dataset_dir.clone(),
             )
             .await;
@@ -3532,7 +3487,16 @@ impl McpBackend for DaemonCore {
             self.sync_brain_compaction().await;
         }
         self.publish_snapshot().await;
-        Ok(json!({ "updated": true, "target": updated_cfg.target, "brain": updated_cfg.brain }))
+        let mut result = json!({ "updated": true, "target": updated_cfg.target, "brain": updated_cfg.brain });
+        if has_times {
+            result["settings"] = json!({
+                "voice":{"end_silence_ms":updated_cfg.voice.end_silence_ms,
+                         "max_command_ms":updated_cfg.voice.max_command_ms},
+                "ambient":{"ambient_end_silence_ms":updated_cfg.ambient.ambient_end_silence_ms,
+                           "ambient_max_turn_secs":updated_cfg.ambient.ambient_max_turn_secs}
+            });
+        }
+        Ok(result)
     }
 
     async fn list_inventory(
@@ -3715,7 +3679,8 @@ impl McpBackend for DaemonCore {
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
 
-        let (sid, title, reused) = if let Some(existing) = session_id {
+        let delivery = worker_delivery_mode(&args)?;
+        let (sid, title, busy) = if let Some(existing) = session_id {
             {
                 let inner = self.inner.read().await;
                 if inner.owns_brain(Some(&cid), &existing) {
@@ -3729,8 +3694,11 @@ impl McpBackend for DaemonCore {
             if inspection.session.directory != project_dir {
                 return Err("Session does not match the selected project.".into());
             }
-            if inspection.session.busy || inspection.pending_forms > 0 || inspection.pending_permissions > 0 {
-                return Err("This chat is busy. Wait for it to finish before sending.".into());
+            if inspection.pending_forms > 0 || inspection.pending_permissions > 0 {
+                return Err("Resolve the pending question or approval before sending.".into());
+            }
+            if inspection.session.busy && (agent.is_some() || model.is_some() || args.get("effort").is_some()) {
+                return Err("Queue the update without changing the busy chat's agent, model or effort.".into());
             }
             let title = inspection.session.title;
             if let Some(ref ag) = agent {
@@ -3745,7 +3713,7 @@ impl McpBackend for DaemonCore {
                     .await
                     .map_err(|e| e.to_string())?;
             }
-            (existing, title, true)
+            (existing, title, inspection.session.busy)
         } else {
             let title_snippet = description
                 .unwrap_or_else(|| prompt.chars().take(48).collect::<String>());
@@ -3780,13 +3748,13 @@ impl McpBackend for DaemonCore {
             .await;
 
         let framed_prompt = format!(
-            "[From Kova — Voice Orchestrator]\nOnly for this request, call `kova_worker_report_to_kova` with a concise summary on completion or if blocked. Later direct OpenCode messages are independent and must not trigger a Kova report.\n\n{prompt}"
+            "[From Kova — Voice Orchestrator]\nOnly for this request, call `kova_worker_report_to_kova` with a concise summary on completion or if blocked. Use the dispatch_id from `kova_worker_kova_context` for this assignment when available. Later direct OpenCode messages are independent and must not trigger a Kova report.\n\n{prompt}"
         );
 
         {
             let _send = self.worker_send.lock().await;
             let inbox =
-                tokio::time::timeout(Duration::from_secs(20), client.prompt(&sid, &framed_prompt))
+                tokio::time::timeout(Duration::from_secs(20), client.worker_prompt(&sid, &framed_prompt,delivery))
                     .await
                     .map_err(|_| "Worker dispatch timed out. Check the session before retrying.")?
                     .map_err(|e| format!("Failed to dispatch prompt: {e}"))?;
@@ -3799,7 +3767,7 @@ impl McpBackend for DaemonCore {
                     project_dir: project_dir.clone(),
                     title: title.clone(),
                     model: model.as_ref().map(ModelRef::display).unwrap_or_else(|| {
-                        if reused {
+                        if reuse {
                             "Session model".into()
                         } else {
                             "Server default".into()
@@ -3823,7 +3791,10 @@ impl McpBackend for DaemonCore {
 
         Ok(json!({
             "dispatched": true,
-            "reused": reused,
+            "reused": reuse,
+            "queued": busy && delivery == "queue",
+            "steered": busy && delivery == "steer",
+            "delivery": delivery,
             "connection": cid,
             "server": server_name,
             "project_dir": project_dir,
@@ -3840,10 +3811,10 @@ impl McpBackend for DaemonCore {
 
     async fn worker_status(&self) -> Result<Value, String> {
         let mut status = self.worker_session("worker_status", json!({})).await?;
-        let inner = self.inner.read().await;
+        let mut inner = self.inner.write().await;
         status["workers"] = json!(inner.tracker.snapshot());
         status["approvals"] = json!(inner.approvals);
-        Ok(status)
+        Ok(inner.status_reads.response(status))
     }
 
     async fn reply_or_control(&self, args: Value) -> Result<Value, String> {
@@ -4052,6 +4023,7 @@ impl McpBackend for DaemonCore {
     async fn report_from_worker(
         &self,
         session_id: Option<String>,
+        dispatch_id: Option<String>,
         summary: String,
         status: String,
         details: Option<String>,
@@ -4063,17 +4035,17 @@ impl McpBackend for DaemonCore {
         };
 
         let matched = if let Some(ref sid) = session_id {
-            self.inner
-                .write()
-                .await
-                .tracker
-                .record_report(sid, report)
+            if let Some((w, inbox)) = self.verified_dispatch(sid,dispatch_id.as_deref()).await {
+                self.inner.write().await.tracker.record_dispatch(&w.connection_id,&inbox,report)
+            } else {
+                None
+            }
         } else {
             None
         };
 
         let Some((cid, sid_label, project_dir, title)) = matched else {
-            return Ok(json!({"delivered":"ignored", "reason":"No active Kova turn"}));
+            return Ok(json!({"delivered":"ignored", "reason":"No verified Kova dispatch"}));
         };
         if matches!(status.as_str(), "progress" | "needs_input" | "blocked") {
             let server_name = self
@@ -4107,22 +4079,38 @@ impl McpBackend for DaemonCore {
     }
 
     async fn worker_context(&self, session_id: Option<String>) -> Result<Value, String> {
-        let workers = self.inner.read().await.tracker.snapshot();
-        let active = session_id.as_deref().and_then(|sid| {
-            workers.into_iter().find(|w| {
-                w.session_id == sid
-                    && matches!(
-                        w.status,
-                        WorkerStatus::Running | WorkerStatus::WaitingOnChildren
-                    )
-            })
-        });
+        let active = match session_id {
+            Some(sid) => self.verified_dispatch(&sid,None).await,
+            None => None,
+        };
         Ok(json!({
             "managed_by_kova": active.is_some(),
-            "worker": active,
+            "worker": active.as_ref().map(|(w,_)| w),
+            "dispatch_id": active.as_ref().map(|(_,id)| id),
             "guidance": if active.is_some() { "Report this Kova turn when done or blocked." } else { "Direct OpenCode turn. Do not report to Kova." }
         }))
     }
+}
+
+impl DaemonCore {
+    async fn finish_setup(&self) -> ControlResponse {
+        let mut inner = self.inner.write().await;
+        if !inner.setup_armed || !inner.config.panel.setup_pending {
+            return ControlResponse::Error { message: "Finish installation first.".into() };
+        }
+        let mut cfg = inner.config.clone();
+        cfg.panel.setup_pending = false;
+        if cfg.save(&self.paths).is_err() {
+            return ControlResponse::Error { message: "Could not save setup. Check disk space and try again.".into() };
+        }
+        inner.config = cfg.clone();
+        inner.setup_armed = false;
+        drop(inner);
+        self.voice.update_config(cfg).await;
+        self.publish_snapshot().await;
+        self.ok_snap(None)
+    }
+
 }
 
 #[async_trait::async_trait]
@@ -4133,6 +4121,11 @@ impl ControlHandler for DaemonCore {
 
     async fn handle(&self, req: ControlRequest) -> ControlResponse {
         match req {
+            ControlRequest::ArmSetupCompletion => {
+                self.inner.write().await.setup_armed = true;
+                self.ok_snap(None)
+            }
+            ControlRequest::FinishSetup => self.finish_setup().await,
             ControlRequest::Dictation { action } => self.dictate(action).await,
             ControlRequest::ReadLocal { text } => match self.voice.read_local(text).await {
                 Ok(()) => self.ok_snap(None),
@@ -4258,7 +4251,12 @@ impl ControlHandler for DaemonCore {
                 self.ok_snap(None)
             }
             ControlRequest::UpdateConfig { mut config } => {
-                let resume_assistant = self.inner.read().await.config.dictation.mode == VoiceMode::Dictation && config.dictation.mode != VoiceMode::Dictation;
+                if self.paths.is_portable() {
+                    config.make_portable(&self.paths);
+                }
+                let resume_assistant = self.inner.read().await.config.dictation.mode
+                    == VoiceMode::Dictation
+                    && config.dictation.mode != VoiceMode::Dictation;
                 if self.inner.read().await.config.ambient.opencode_model
                     != config.ambient.opencode_model
                 {
@@ -4280,6 +4278,10 @@ impl ControlHandler for DaemonCore {
                     }
                     if inner.config.overlay.enabled && !config.overlay.enabled {
                         inner.overlay_pinned = false;
+                    }
+                    // Clearing the last binding can shut down the overlay before it reports success.
+                    if config.overlay.toggle_hotkey.is_none() && config.panel.shortcuts.is_empty() {
+                        inner.shortcut_errors.clear();
                     }
                     let old = &inner.config.ambient;
                     let new = &config.ambient;
@@ -4326,7 +4328,7 @@ impl ControlHandler for DaemonCore {
                 }
                 self.dataset
                     .configure(
-                        config.ambient.dataset_logging_enabled,
+                        config.ambient.save_dataset(),
                         config.ambient.dataset_dir.clone(),
                     )
                     .await;
@@ -4623,6 +4625,7 @@ impl ControlHandler for DaemonCore {
                 {
                     let mut inner = self.inner.write().await;
                     inner.config.autostart = enabled;
+                    inner.config.panel.foreground_only = !enabled;
                     let _ = inner.config.save(&self.paths);
                 }
                 self.publish_snapshot().await;
@@ -4662,7 +4665,7 @@ impl ControlHandler for DaemonCore {
                 capture.screen |= attach_screen;
                 capture.clipboard |= attach_clipboard;
                 if let Err(e) = self
-                    .dispatch_user_turn(display.clone(), display, capture, attach_files)
+                    .dispatch_user_turn(display.clone(), display, capture, attach_files, None)
                     .await
                 {
                     return ControlResponse::Error { message: e };
@@ -4704,6 +4707,20 @@ impl ControlHandler for DaemonCore {
                 });
                 self.ok_snap(None)
             }
+            ControlRequest::CancelCapture => {
+                self.voice.cancel_capture().await;
+                self.ok_snap(None)
+            }
+            ControlRequest::DismissOverlay => {
+                {
+                    let mut inner = self.inner.write().await;
+                    inner.overlay_dismissed = true;
+                    inner.overlay_pinned = false;
+                    inner.preview_overlay = None;
+                }
+                self.publish_snapshot().await;
+                self.ok_snap(None)
+            }
             ControlRequest::ToggleOverlay => {
                 let pinned = {
                     let mut inner = self.inner.write().await;
@@ -4738,7 +4755,9 @@ impl ControlHandler for DaemonCore {
             }
             ControlRequest::SetOverlayHotkeyStatus { action, error } => {
                 let mut inner = self.inner.write().await;
-                if let Some(message) = error {
+                if let Some(message) = error.filter(|_| {
+                    inner.config.overlay.toggle_hotkey.is_some() || !inner.config.panel.shortcuts.is_empty()
+                }) {
                     inner
                         .shortcut_errors
                         .insert(action.clone(), format!("{action}: {message}"));
@@ -4757,7 +4776,28 @@ impl ControlHandler for DaemonCore {
                 self.publish_snapshot().await;
                 self.ok_snap(None)
             }
+            ControlRequest::RestoreChat { entries } => {
+                let mut inner = self.inner.write().await;
+                if let Err(e) = replace_chat_log(&self.paths.chat_log(), &entries) {
+                    return ControlResponse::Error {
+                        message: format!("Could not restore chat: {e}"),
+                    };
+                }
+                inner.chat = entries
+                    .into_iter()
+                    .rev()
+                    .take(MAX_CHAT_ENTRIES)
+                    .rev()
+                    .collect();
+                inner.recent_turns.clear();
+                inner.follow_up_until_ms = None;
+                drop(inner);
+                self.ambient_ring.lock().await.clear_follow_up_window();
+                self.publish_snapshot().await;
+                self.ok_snap(Some("Restored local chat".into()))
+            }
             ControlRequest::ClearChat => {
+                let mut inner = self.inner.write().await;
                 if let Err(err) = std::fs::remove_file(self.paths.chat_log())
                     && err.kind() != std::io::ErrorKind::NotFound
                 {
@@ -4766,11 +4806,11 @@ impl ControlHandler for DaemonCore {
                     };
                 }
                 {
-                    let mut inner = self.inner.write().await;
                     inner.chat.clear();
                     inner.recent_turns.clear();
                     inner.follow_up_until_ms = None;
                 }
+                drop(inner);
                 self.ambient_ring.lock().await.clear_follow_up_window();
 
                 self.publish_snapshot().await;
@@ -4780,6 +4820,7 @@ impl ControlHandler for DaemonCore {
                 let updated = {
                     let mut inner = self.inner.write().await;
                     inner.config.ambient.mode = mode;
+                    inner.config.ambient.clamp();
                     let _ = inner.config.save(&self.paths);
                     inner.config.clone()
                 };
@@ -4831,6 +4872,11 @@ impl ControlHandler for DaemonCore {
             ControlRequest::TestGatekeeper => {
                 let (cfg, oc_ctx) = {
                     let inner = self.inner.read().await;
+                    if !inner.config.gatekeeper_active() {
+                        return ControlResponse::Error {
+                            message: "Enable the assistant and choose Always-on assistant in Listening to test Gatekeeper.".into(),
+                        };
+                    }
                     let oc_cid = inner
                         .config
                         .ambient
@@ -4874,23 +4920,8 @@ impl ControlHandler for DaemonCore {
                     speaker_score: Some(0.82),
                 };
                 let _gate = self.gate_session.lock().await;
-                let result = if !latest_cfg.mode.is_ambient()
-                    && latest_cfg.gate_backend != GatekeeperBackend::HeuristicsOnly
-                {
-                    let start = Instant::now();
-                    let text = "What's the weather Okay, I'm done.";
-                    crate::gatekeeper::classify_wake(&latest_cfg, api_key.as_deref(), oc_ctx.as_ref(), text)
-                        .await.map(|decision| format!(
-                            "Gatekeeper OK ({} ms) · Wake word: {}",
-                            start.elapsed().as_millis(),
-                            match decision {
-                                Some(kova_voice::ending::Ending::Send(request)) => request,
-                                Some(kova_voice::ending::Ending::Dismiss) => "Dismissed",
-                                None => text,
-                            }
-                        ))
-                } else {
-                    evaluate_gate(&latest_cfg, api_key.as_deref(), oc_ctx.as_ref(), &sample).await.map(|d| {
+                let result = evaluate_gate(&latest_cfg, api_key.as_deref(), oc_ctx.as_ref(), &sample)
+                    .await.map(|d| {
                         let mode = match (latest_cfg.transcript_mode, d.cleaned.is_some()) {
                             (kova_core::TranscriptMode::Cleaned, false) => "Verbatim fallback",
                             (mode, _) => mode.label(),
@@ -4902,8 +4933,7 @@ impl ControlHandler for DaemonCore {
                             d.confidence * 100.0,
                             d.cleaned.or(d.request).unwrap_or(d.reason)
                         )
-                    })
-                };
+                    });
                 match result {
                     Ok(message) => {
                         self.inner.write().await.gatekeeper_unavailable_at_ms = None;
@@ -5003,11 +5033,6 @@ impl ControlHandler for DaemonCore {
                 }
             }
             ControlRequest::DownloadTtsTierModels { backend } => {
-                if backend == TtsBackendKind::FishS2 {
-                    return ControlResponse::Error {
-                        message: "Fish weights and tokenizer require manual setup. See Voice → Fish S2.".into(),
-                    };
-                }
                 let (mut tts_cfg, models_dir) = {
                     let inner = self.inner.read().await;
                     (inner.config.tts.clone(), inner.config.tts.models_dir.clone())
@@ -5079,103 +5104,6 @@ impl ControlHandler for DaemonCore {
                     },
                 }
             }
-            ControlRequest::ImportClonedVoice {
-                name,
-                wav_path,
-                transcript,
-            } => {
-                let clean_name = if name.trim().is_empty() {
-                    wav_path
-                        .file_stem()
-                        .and_then(|s| s.to_str())
-                        .unwrap_or("Cloned Voice")
-                        .to_string()
-                } else {
-                    name.trim().to_string()
-                };
-                let id = slugify(&clean_name);
-                let resolved_transcript = match transcript
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                {
-                    Some(t) => t.to_string(),
-                    None => self
-                        .voice
-                        .transcribe_wav(wav_path.clone())
-                        .await
-                        .unwrap_or_default(),
-                };
-                let voices_dir = self.paths.voices_dir();
-                let import_res = tokio::task::spawn_blocking(move || {
-                    import_cloned_voice_wav(
-                        &voices_dir,
-                        &id,
-                        &clean_name,
-                        &wav_path,
-                        resolved_transcript,
-                    )
-                })
-                .await
-                .map_err(|e| e.to_string())
-                .and_then(|r| r);
-
-                match import_res {
-                    Ok(prof) => {
-                        {
-                            let mut inner = self.inner.write().await;
-                            inner.config.tts.cloned_voice_id = Some(prof.id.clone());
-                            let _ = inner.config.save(&self.paths);
-                        }
-                        self.publish_snapshot().await;
-                        self.ok_snap(Some(format!(
-                            "Imported cloned voice '{}' ({:.1}s)",
-                            prof.name, prof.duration_secs
-                        )))
-                    }
-                    Err(e) => ControlResponse::Error { message: e },
-                }
-            }
-            ControlRequest::RecordClonedVoice { name } => {
-                let clean_name = if name.trim().is_empty() {
-                    format!("Voice {}", now_ms() % 1000)
-                } else {
-                    name.trim().to_string()
-                };
-                let id = slugify(&clean_name);
-                let wav_path = self.paths.voices_dir().join(format!("{id}.wav"));
-                self.inner.write().await.voice_sample_recording = true;
-                self.publish_snapshot().await;
-                self.voice
-                    .record_voice_sample(id, clean_name.clone(), wav_path)
-                    .await;
-                self.ok_snap(Some(format!(
-                    "Recording cloned voice '{clean_name}' — speak naturally for 3–8 seconds, then pause."
-                )))
-            }
-            ControlRequest::CancelClonedVoiceRecord => {
-                self.inner.write().await.voice_sample_recording = false;
-                self.voice.cancel_record_voice_sample().await;
-                self.publish_snapshot().await;
-                self.ok_snap(Some("Cancelled voice sample recording".into()))
-            }
-            ControlRequest::DeleteClonedVoice { voice_id } => {
-                match delete_cloned_voice(&self.paths.voices_dir(), &voice_id) {
-                    Ok(()) => {
-                        {
-                            let mut inner = self.inner.write().await;
-                            if inner.config.tts.cloned_voice_id.as_deref() == Some(voice_id.as_str())
-                            {
-                                inner.config.tts.cloned_voice_id = None;
-                                let _ = inner.config.save(&self.paths);
-                            }
-                        }
-                        self.publish_snapshot().await;
-                        self.ok_snap(Some("Deleted cloned voice profile".into()))
-                    }
-                    Err(e) => ControlResponse::Error { message: e },
-                }
-            }
             ControlRequest::Quit => {
                 if let Some(tx) = self.quit_tx.lock().await.take() {
                     let _ = tx.send(());
@@ -5196,6 +5124,32 @@ impl DaemonCore {
             snapshot: Some(Box::new(self.snapshot_tx.borrow().clone())),
         }
     }
+}
+
+// An utterance keeps its original subscription even if dictation starts and
+// finishes while the classifier is queued. Never cancel an accepted Brain turn.
+async fn before_dictation<T>(
+    mut started: watch::Receiver<()>,
+    work: impl std::future::Future<Output = T>,
+) -> Option<T> {
+    tokio::select! {
+        biased;
+        _ = started.changed() => None,
+        result = work => Some(result),
+    }
+}
+
+#[tokio::test]
+async fn dictation_invalidates_queued_and_in_flight_decisions_only() {
+    let (start, queued) = watch::channel(());
+    let in_flight = start.subscribe();
+    let delayed = async {
+        start.send_replace(());
+        std::future::pending::<()>().await
+    };
+    assert_eq!(before_dictation(in_flight, delayed).await, None);
+    assert_eq!(before_dictation(queued, async { "respond" }).await, None);
+    assert_eq!(before_dictation(start.subscribe(), async { "respond" }).await, Some("respond"));
 }
 
 fn wants_text_only(text: &str) -> bool {
@@ -5289,6 +5243,20 @@ fn resolve_model_hint(
         .map(|m| m.as_ref(explicit_variant))
 }
 
+fn completion_phrase(text: &str) -> bool {
+    let normalized: String = text.chars().filter(char::is_ascii_alphabetic)
+        .map(|c| c.to_ascii_lowercase()).collect();
+    matches!(normalized.as_str(), "imdone" | "iamdone" | "heykovaimdone" | "kovaimdone" | "heycovaimdone")
+}
+
+#[test]
+fn setup_only_accepts_a_complete_phrase() {
+    assert!(completion_phrase("Hey Kova, I'm done!"));
+    assert!(completion_phrase("I'm done."));
+    assert!(!completion_phrase("Tell Alex I'm done"));
+    assert!(!completion_phrase("I'm done for the day."));
+}
+
 fn slugify(s: &str) -> String {
     let slug: String = s
         .chars()
@@ -5361,6 +5329,25 @@ fn load_chat_log(path: &std::path::Path, limit: usize) -> Vec<ChatEntry> {
         entries.drain(..excess);
     }
     entries
+}
+
+pub(crate) fn replace_chat_log(path: &std::path::Path, entries: &[ChatEntry]) -> Result<()> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| anyhow::anyhow!("Missing chat folder"))?;
+    std::fs::create_dir_all(parent)?;
+    let mut f = tempfile::NamedTempFile::new_in(parent)?;
+    for entry in entries {
+        anyhow::ensure!(
+            entry.attachments.is_empty(),
+            "Only text chat can be restored."
+        );
+        serde_json::to_writer(&mut f, entry)?;
+        writeln!(f)?;
+    }
+    f.as_file().sync_all()?;
+    f.persist(path)?;
+    Ok(())
 }
 
 fn append_chat_log(path: &std::path::Path, entry: &ChatEntry) {

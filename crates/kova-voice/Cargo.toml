@@ -6,7 +6,9 @@ license.workspace = true
 
 [features]
 default = []
-native = ["pipewire", "onnx", "orpheus"]
+local-dev = ["onnx"]
+native = ["pipewire", "onnx", "orpheus", "transcribe"]
+transcribe = ["onnx", "dep:transcribe-cpp", "kova-core/transcribe"]
 pipewire = ["dep:pipewire"]
 onnx = ["dep:ort", "dep:sherpa-onnx", "dep:sha2"]
 orpheus = ["onnx", "dep:llama-cpp-2"]
@@ -26,6 +28,7 @@ sha2 = { version = "0.11", optional = true }
 llama-cpp-2 = { workspace = true, optional = true }
 
 [target.'cfg(unix)'.dependencies]
+transcribe-cpp = { git = "https://github.com/James-Wolfley/transcribe.cpp", rev = "dac142a6a81a5b2965ab148bcabb01613c26a946", default-features = false, features = ["vulkan", "isolated-ggml"], optional = true }
 sherpa-onnx = { workspace = true, optional = true, features = ["static"] }
 pipewire = { workspace = true, optional = true }
 

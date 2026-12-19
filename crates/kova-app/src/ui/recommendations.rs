@@ -2,20 +2,11 @@ use super::*;
 
 const GIB: u64 = 1 << 30;
 
-// Reserve room beyond the model weights for inference and the desktop.
-const STANDARD: u64 = 3 * GIB;
+// Conservative total dedicated memory budgets, including inference buffers
+// and desktop headroom. Shared system RAM is not a second VRAM heap.
+const INPUT: u64 = 2 * GIB;
+const OUTPUT: u64 = 4 * GIB;
 
-fn fish_memory(quant: FishS2Quant) -> u64 {
-    GIB * match quant {
-        FishS2Quant::Q4KM => 5,
-        FishS2Quant::Q5KM => 6,
-        FishS2Quant::Q6K => 7,
-        FishS2Quant::Q8_0 => 8,
-    }
-}
-
-/// Builds without llama.cpp can still use the independent Fish sidecar.
-/// It requests Vulkan device 0, so never borrow another adapter's capabilities.
 pub(super) fn vulkan_device_zero(report: &str) -> Option<(String, u64)> {
     let (_, devices) = report.split_once("GPU0:")?;
     let device = devices.split("GPU1:").next()?;
@@ -58,77 +49,69 @@ pub(super) struct Advice {
     vram: Option<u64>,
     kokoro: bool,
     orpheus: bool,
-    fish: bool,
+    gpu_input: bool,
 }
 
 impl Advice {
     pub(super) fn for_state(state: &UiState) -> Self {
-        Self {
-            vram: state
+        let vram = state
                 .panel
                 .system
                 .hardware
                 .as_ref()
                 .and_then(|hw| hw.gpu.as_ref())
-                .map(|(_, size)| *size),
+                .map(|(_, size)| *size);
+        Self::new(vram, cfg!(all(target_os = "linux", feature = "native-voice")))
+    }
+
+    pub(super) fn new(vram: Option<u64>, gpu_input: bool) -> Self {
+        Self {
+            vram,
+            gpu_input,
             kokoro: kova_voice::HAS_KOKORO,
             orpheus: kova_voice::HAS_ORPHEUS,
-            fish: state.snapshot.native_engines.s2_installed,
         }
     }
 
-    fn standard(self) -> bool {
-        self.orpheus && self.vram >= Some(STANDARD)
+    pub(super) fn input(self) -> SttModel {
+        if self.gpu_input && self.vram >= Some(INPUT) {
+            SttModel::ParakeetUnified
+        } else {
+            SttModel::Sherpa
+        }
     }
 
-    fn best_fish(self) -> Option<FishS2Quant> {
-        FishS2Quant::ALL
-            .into_iter()
-            .find(|&q| self.fish && self.vram >= Some(fish_memory(q)))
+    pub(super) fn output(self) -> TtsBackendKind {
+        let reserve = if self.input() == SttModel::Sherpa { 0 } else { INPUT };
+        if self.orpheus && self.vram >= Some(OUTPUT + reserve) {
+            TtsBackendKind::Orpheus
+        } else {
+            TtsBackendKind::Kokoro
+        }
     }
 
-    pub(super) fn label(self, backend: TtsBackendKind, quant: FishS2Quant) -> &'static str {
+    pub(super) fn label(self, backend: TtsBackendKind) -> &'static str {
         match backend {
             TtsBackendKind::Kokoro if !self.kokoro => "Unavailable in this build",
-            TtsBackendKind::Kokoro if !self.standard() => "Recommended CPU",
-            TtsBackendKind::Kokoro => "CPU",
+            TtsBackendKind::Kokoro if self.output() == backend => "Recommended · Fast replies",
+            TtsBackendKind::Kokoro => "Fast replies",
             TtsBackendKind::Orpheus if !self.orpheus => "Unavailable in this build",
-            TtsBackendKind::Orpheus if self.standard() => "Recommended · Standard",
-            TtsBackendKind::Orpheus => "Needs 3 GiB dedicated VRAM",
-            TtsBackendKind::FishS2 if !self.fish => "Needs s2 runtime",
-            TtsBackendKind::FishS2 if self.vram >= Some(fish_memory(quant)) => "High quality",
-            TtsBackendKind::FishS2 => "Check Vulkan VRAM",
+            TtsBackendKind::Orpheus if self.output() == backend => "Recommended · Expressive",
+            TtsBackendKind::Orpheus => "May be slow",
             TtsBackendKind::RemoteOpenAi => "",
         }
     }
 
     pub(super) fn summary(self) -> String {
-        self.summary_for_platform(cfg!(windows))
-    }
-
-    fn summary_for_platform(self, windows: bool) -> String {
-        let mut message = if self.standard() {
-            "Suggested by VRAM: Orpheus.".to_owned()
-        } else if self.kokoro {
-            "Recommended: Kokoro on CPU.".to_owned()
-        } else {
-            "No standard local voice confirmed.".to_owned()
+        let memory = match self.vram {
+            Some(bytes) => format!("{:.1} GiB dedicated GPU memory", bytes as f64 / GIB as f64),
+            None => "No dedicated Vulkan GPU detected".into(),
         };
-        if let Some(q) = self.best_fish() {
-            message.push_str(&format!(
-                " High quality: Fish S2 {}.",
-                q.as_str().to_uppercase()
-            ));
-        } else if !self.fish && self.vram >= Some(fish_memory(FishS2Quant::Q4KM)) {
-            message.push_str(" Fish S2 requires the s2 runtime.");
+        if !self.orpheus && !self.kokoro {
+            return format!("{memory}. Local voices are unavailable in this build.");
         }
-        if windows {
-            message.push_str("\nFor GPU voices, install the latest Vulkan driver for your graphics card.");
-        }
-        if self.orpheus || self.fish {
-            message.push_str(" Slower synthesis may buffer longer before playback.");
-        }
-        message
+        format!("{memory}. Recommended: {} for input and {} for replies.",
+            self.input().label(), self.output().short_label())
     }
 }
 
@@ -137,57 +120,22 @@ mod tests {
     use super::*;
 
     #[test]
-    fn recommendations_separate_windows_driver_advice_from_playback_speed() {
-        let mut advice = Advice {
-            vram: None,
-            kokoro: true,
-            orpheus: true,
-            fish: false,
-        };
-        for vram in [None, Some(3 * GIB), Some(24 * GIB)] {
-            advice.vram = vram;
-            let windows = advice.summary_for_platform(true);
-            assert!(windows.contains("Vulkan driver"));
-            let linux = advice.summary_for_platform(false);
-            assert!(!linux.contains("Vulkan driver"));
-            for summary in [windows, linux] {
-                assert!(summary.contains("may buffer longer"));
-            }
-        }
-        advice.orpheus = false;
-        assert!(!advice.summary_for_platform(true).contains("buffer"));
-    }
-
-    #[test]
-    fn recommendations_require_runtime_and_headroom() {
-        let mut advice = Advice {
-            vram: None,
-            kokoro: true,
-            orpheus: true,
-            fish: true,
-        };
-        for (bytes, standard, fish) in [
-            (None, false, None),
-            (Some(STANDARD - 1), false, None),
-            (Some(STANDARD), true, None),
-            (Some(5 * GIB - 1), true, None),
-            (Some(5 * GIB), true, Some(FishS2Quant::Q4KM)),
-            (Some(6 * GIB), true, Some(FishS2Quant::Q5KM)),
-            (Some(7 * GIB), true, Some(FishS2Quant::Q6K)),
-            (Some(8 * GIB), true, Some(FishS2Quant::Q8_0)),
+    fn recommendations_budget_for_both_models() {
+        use SttModel::{ParakeetUnified, Sherpa};
+        use TtsBackendKind::{Kokoro, Orpheus};
+        for (bytes, native, input, output) in [
+            (None, true, Sherpa, Kokoro),
+            (Some(INPUT - 1), true, Sherpa, Kokoro),
+            (Some(INPUT), true, ParakeetUnified, Kokoro),
+            (Some(6 * GIB - 1), true, ParakeetUnified, Kokoro),
+            (Some(6 * GIB), true, ParakeetUnified, Orpheus),
+            (Some(4 * GIB), false, Sherpa, Orpheus),
         ] {
-            advice.vram = bytes;
-            assert_eq!(advice.standard(), standard);
-            assert_eq!(advice.best_fish(), fish);
-            assert_eq!(advice.summary().contains("Kokoro"), !standard);
+            let advice = Advice { kokoro: true, orpheus: true, ..Advice::new(bytes, native) };
+            assert_eq!((advice.input(), advice.output()), (input, output));
+            assert!(advice.label(output).starts_with("Recommended"));
+            assert_eq!(Advice { orpheus: false, ..advice }.output(), Kokoro);
         }
-        advice.orpheus = false;
-        advice.fish = false;
-        assert!(!advice.standard());
-        assert_eq!(advice.best_fish(), None);
-        assert!(advice.summary().contains("Kokoro"));
-        advice.kokoro = false;
-        assert!(!advice.summary().contains("Recommended"));
     }
 
     #[test]
@@ -207,7 +155,7 @@ mod tests {
                 size = 17179869184
                 MEMORY_HEAP_DEVICE_LOCAL_BIT";
         assert_eq!(vulkan_device_zero(report), Some(("Test".into(), 4 * GIB)));
-        for invalid in ["INTEGRATED_GPU", "CPU", "VIRTUAL_GPU"] {
+        for invalid in ["INTEGRATED_GPU", "Fast replies", "VIRTUAL_GPU"] {
             assert!(vulkan_device_zero(&report.replace("DISCRETE_GPU", invalid)).is_none());
         }
         assert!(vulkan_device_zero(&report.replace("true", "false")).is_none());

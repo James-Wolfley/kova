@@ -3,6 +3,7 @@
 mod brain_project;
 mod context_capture;
 mod daemon;
+mod diagnostics;
 mod dictation_output;
 mod dataset;
 mod gatekeeper;
@@ -51,7 +52,7 @@ enum Command {
     },
     /// Discover installed voices and render speech to WAV without playback.
     Tts(tts_cli::Tts),
-    /// Print a local Parakeet transcript of a WAV file.
+    /// Transcribe a WAV file locally using the selected input model.
     Transcribe { wav: std::path::PathBuf },
     /// Run the background voice/MCP/IPC/tray daemon in the foreground.
     Daemon,
@@ -176,6 +177,9 @@ enum OverlayCtlAction {
     Hide,
 }
 
+#[cfg(target_os = "linux")]
+mod install;
+
 fn main() -> Result<()> {
     #[cfg(all(windows, feature = "ui"))]
     {
@@ -196,7 +200,7 @@ fn main() -> Result<()> {
     let rendering = matches!(cli.command, Some(Command::Tts(_) | Command::Transcribe { .. }));
     tracing_subscriber::fmt()
         .with_writer(move || -> Box<dyn std::io::Write> {
-            if rendering { Box::new(std::io::stderr()) } else { Box::new(std::io::stdout()) }
+            if rendering { Box::new(std::io::stderr()) } else { Box::new(diagnostics::LogWriter) }
         })
         .with_env_filter(
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
@@ -214,7 +218,12 @@ fn main() -> Result<()> {
         Some(Command::Tts(tts)) => tts.run(&paths),
         Some(Command::Transcribe { wav }) => transcribe(&paths, &wav),
         None => {
-            // Hex-style default launch: ensure the background daemon is running, then open the Control Panel.
+            #[cfg(target_os = "linux")]
+            if install::installer_entry(&paths)
+                || kova_core::KovaConfig::load(&paths)?.panel.setup_pending
+            {
+                return launch_ui(paths);
+            }
             if let Err(error) = ensure_daemon_started(&paths) {
                 #[cfg(windows)]
                 unsafe {
@@ -231,13 +240,24 @@ fn main() -> Result<()> {
             launch_ui(paths)
         }
         Some(Command::Daemon) => {
+            anyhow::ensure!(
+                !paths.is_portable() || std::env::var_os("KOVA_WINDOW_PIPE").is_some(),
+                "Open portable Kova in its window."
+            );
             let rt = tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
                 .build()?;
             rt.block_on(daemon::DaemonCore::run(paths))
         }
-        Some(Command::Service { action }) => run_service(&paths, action),
+        Some(Command::Service { action }) => {
+            anyhow::ensure!(!paths.is_portable(), "Portable Kova runs only while open.");
+            run_service(&paths, action)
+        }
         Some(Command::Ui { rune_args }) => {
+            #[cfg(target_os = "linux")]
+            if kova_core::KovaConfig::load(&paths)?.panel.setup_pending {
+                return launch_ui(paths);
+            }
             // Skip spawning the daemon during headless Rune tooling runs (--snap, --tree, etc.).
             let is_headless_tool = rune_args
                 .iter()
@@ -248,6 +268,10 @@ fn main() -> Result<()> {
             launch_ui(paths)
         }
         Some(Command::Chat { rune_args }) => {
+            #[cfg(target_os = "linux")]
+            if kova_core::KovaConfig::load(&paths)?.panel.setup_pending {
+                return launch_ui(paths);
+            }
             let is_headless_tool = rune_args
                 .iter()
                 .any(|a| matches!(a.as_str(), "--snap" | "--tree" | "--html" | "--list-scenes"));
@@ -353,6 +377,10 @@ fn ensure_daemon_started(paths: &KovaPaths) -> Result<()> {
     if rt.block_on(ipc::is_daemon_running(paths)) {
         return Ok(());
     }
+    #[cfg(target_os = "linux")]
+    if kova_core::KovaConfig::load(paths)?.panel.foreground_only {
+        return service::start_foreground(paths);
+    }
     service::start_service(paths)
 }
 
@@ -371,8 +399,8 @@ fn transcribe(paths: &KovaPaths, wav: &std::path::Path) -> Result<()> {
     ensure!((8000..=192000).contains(&rate), "Choose a WAV sampled at 8 to 192 kHz.");
     ensure!(!pcm.is_empty() && pcm.iter().all(|s| s.is_finite()), "No valid audio in the WAV.");
     let cfg = kova_core::KovaConfig::load(paths)?;
-    let stt = kova_voice::wake_vad_stt::ParakeetStt::load(&cfg.voice.stt_model_dir)
-        .context("Could not load Parakeet. Check the installed speech models")?;
+    let stt = kova_voice::stt::Recognizer::load(&cfg)
+        .context("Could not load the selected input model")?;
     let mut parts = Vec::new();
     for chunk in pcm.chunks(rate as usize * 25) {
         let text = stt.transcribe(&kova_voice::resample_linear(chunk, rate, 16_000))?;
@@ -380,14 +408,14 @@ fn transcribe(paths: &KovaPaths, wav: &std::path::Path) -> Result<()> {
             parts.push(text.trim().to_owned());
         }
     }
-    ensure!(!parts.is_empty(), "Parakeet found no speech in the recording.");
+    ensure!(!parts.is_empty(), "No speech detected in the recording.");
     println!("{}", parts.join(" "));
     Ok(())
 }
 
 #[cfg(not(any(feature = "native-voice", feature = "windows-voice")))]
 fn transcribe(_: &KovaPaths, _: &std::path::Path) -> Result<()> {
-    anyhow::bail!("This build lacks local Parakeet support.")
+    anyhow::bail!("This build lacks local speech recognition.")
 }
 
 async fn run_ctl(paths: &KovaPaths, action: CtlAction) -> Result<()> {

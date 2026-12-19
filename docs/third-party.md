@@ -27,6 +27,14 @@ license, copyright, NOTICE and font files recursively. Identical texts share
 a numbered reference. Some archives include notices for optional code or
 test assets. Check which ones apply to the download.
 
+The Linux `native` feature also links the pinned transcribe.cpp Git
+dependency. The collector verifies its exact revision and includes the
+committed `LICENSE`, `ggml/LICENSE`, `src/third_party/miniz/LICENSE` and
+`src/third_party/silero_vad/LICENSE` texts for the linked engine code. It
+does not collect binding copies or the conversion-only Phonon tooling
+license. Update the pins and `docs/transcribe-license.txt` together when
+the transcribe.cpp revision changes.
+
 ```sh
 python3 scripts/notices.py linux --draft > target/linux-notices-draft.txt
 ```
@@ -125,14 +133,11 @@ Recheck the final DLLs and installed texts before hashing.
 
 ## Separate downloads
 
-Keep model weights, voice packs, OpenCode and optional TTS executables out
+Keep model weights, voice packs and OpenCode out
 of the Kova archive. Check the exact upstream terms before mirroring any of
 them. The model catalog is in `crates/kova-core/src/models.rs`.
 
 * [openWakeWord pretrained models](https://github.com/dscripka/openWakeWord#license)
   use CC BY-NC-SA 4.0.
-* [Fish S2 Pro](https://huggingface.co/fishaudio/s2-pro) and
-  [s2.cpp](https://github.com/rodrigomatta/s2.cpp) use the Fish Audio Research
-  License. Commercial use requires separate permission.
 * Review Kokoro, Orpheus, SNAC, speech recognition and speaker
   models individually, including conversion and voice data terms.

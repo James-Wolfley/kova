@@ -109,6 +109,8 @@ class Handler(BaseHTTPRequestHandler):
             except OSError:
                 pass
             return
+        if path == "/api/info":
+            return self.reply({"version": "2.6.0"}, bare=True)
         if path == "/api/project":
             return self.reply([dict(id="prj_smoke", worktree=PROJECT)], bare=True)
         if path == "/api/model":
@@ -205,7 +207,7 @@ def daemon(env, servers):
             deadline = time.monotonic() + 15
             while not SOCK.is_socket() or not all(s.inventory.is_set() for s in servers):
                 check(proc.poll() is None and time.monotonic() < deadline,
-                      f"daemon failed to start: {proc.poll()}")
+                      f"daemon status={proc.poll()} socket={SOCK.is_socket()} inventory={[s.inventory.is_set() for s in servers]}")
                 time.sleep(.04)
             yield
         except Exception:
@@ -294,19 +296,23 @@ def exercise(env, servers, probe):
         check(h and b and h != b, handles)
         check(ipc("focus_session", handle=h)["focus"] == h, "focus did not change")
         ipc("pin_session", handle=h, pinned=True)
-        ipc("send_to_session", handle=b, prompt=PROMPT, reject="busy")
+        result = ipc("send_to_session", handle=b, prompt=PROMPT)
+        check(result["queued"] is True, result)
+        check(len(WRITES) == 1 and WRITES[0][:3] == (busy.label, "POST", f"/api/session/{SID}/prompt")
+              and json.loads(WRITES[0][3]) == {"text": PROMPT, "delivery": "queue"}, WRITES)
+        WRITES.clear()
         ipc("detach_session", handle=b)
         check(not WRITES, WRITES)
-        print("PASS: duplicate titles and IDs, idle/busy, inspect, attach, busy refusal, detach")
+        print("PASS: duplicate titles and IDs, inspect, attach, queued busy update, detach")
     with daemon(env, servers):
         state = ipc("worker_status")
         check([a["handle"] for a in state["attachments"]] == [h], state)
         check(state["attachments"][0]["pinned"] is True, state)
         print("PASS: pinned handle and detach survived restart")
         check(not WRITES, WRITES)
-        ipc("send_to_session", handle=h, prompt=PROMPT)
+        check(ipc("send_to_session", handle=h, prompt=PROMPT)["queued"] is False, "idle chat")
         check(len(WRITES) == 1 and WRITES[0][:3] == (idle.label, "POST", f"/api/session/{SID}/prompt")
-              and json.loads(WRITES[0][3]) == {"text": PROMPT}, WRITES)
+              and json.loads(WRITES[0][3]) == {"text": PROMPT, "delivery": "queue"}, WRITES)
         print("PASS: one exact plain-text prompt on idle server")
         idle.directory = PROJECT + "-moved"
         before = idle.inspections
@@ -371,7 +377,7 @@ def inside():
     os.umask(0o077)
     ROOT.mkdir()
     Path(PROJECT).mkdir()
-    env = dict(HOME=str(ROOT), TMPDIR="/tmp", PATH="/nonexistent", RUST_LOG="warn",
+    env = dict(HOME=str(ROOT), TMPDIR="/tmp", PATH="/nonexistent", RUST_LOG="warn,kova::daemon=info",
                PIPEWIRE_REMOTE="missing", PULSE_SERVER="unix:/tmp/absent",
                DBUS_SESSION_BUS_ADDRESS="unix:path=/tmp/absent", TOKIO_WORKER_THREADS="3")
     for name in ("config", "data", "cache", "state", "runtime"):
@@ -381,7 +387,7 @@ def inside():
         env["KOVA_" + name.upper() + "_DIR"] = str(path / "kova")
     with contextlib.ExitStack() as stack:
         servers = []
-        config = '[brain]\nmcp_bind = "127.0.0.1:0"\n'
+        config = '[dictation]\nmode="Assistant"\n[brain]\nmcp_bind = "127.0.0.1:0"\n'
         for label in ("alpha", "beta"):
             srv = stack.enter_context(ThreadingHTTPServer(("127.0.0.1", 0), Handler))
             srv.label, srv.busy, srv.directory = label, label == "beta", PROJECT

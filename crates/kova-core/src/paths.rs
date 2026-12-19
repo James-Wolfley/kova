@@ -1,5 +1,33 @@
 use std::path::PathBuf;
 
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct Locations {
+    pub bin: PathBuf,
+    pub settings: PathBuf,
+    pub chat: PathBuf,
+}
+
+impl Locations {
+    pub fn defaults() -> Self {
+        let paths = KovaPaths::platform();
+        Self {
+            bin: dirs::home_dir().unwrap_or_default().join(".local/bin"),
+            settings: paths.config_dir,
+            chat: paths.state_dir,
+        }
+    }
+    pub fn file() -> PathBuf {
+        KovaPaths::platform().state_dir.join("locations.json")
+    }
+    pub fn installed() -> Self {
+        std::fs::read(Self::file())
+            .ok()
+            .and_then(|raw| serde_json::from_slice::<Self>(&raw).ok())
+            .filter(|l| l.bin.is_absolute() && l.settings.is_absolute() && l.chat.is_absolute())
+            .unwrap_or_else(Self::defaults)
+    }
+}
+
 /// Per-user platform paths for Kova, with env-var overrides for isolated testing.
 #[derive(Debug, Clone)]
 pub struct KovaPaths {
@@ -11,6 +39,42 @@ pub struct KovaPaths {
 
 impl KovaPaths {
     pub fn resolve() -> Self {
+        #[cfg(target_os = "linux")]
+        if let Some(paths) = Self::portable_paths().filter(|p| p.is_portable()) {
+            return paths;
+        }
+        let mut paths = Self::platform();
+        #[cfg(target_os = "linux")]
+        if std::env::var_os("KOVA_CONFIG_DIR").is_none() {
+            paths.config_dir = Locations::installed().settings;
+        }
+        paths
+    }
+
+    pub fn portable_paths() -> Option<Self> {
+        let exe = std::env::current_exe().ok()?;
+        Some(Self::beside(exe.parent()?))
+    }
+
+    pub fn beside(parent: &std::path::Path) -> Self {
+        let root = parent.join("KovaData");
+        Self {
+            config_dir: root.join("settings"),
+            data_dir: root.join("data"),
+            state_dir: root.join("state"),
+            runtime_dir: root.join("run"),
+        }
+    }
+
+    pub fn is_portable(&self) -> bool {
+        cfg!(target_os = "linux")
+            && self.data_dir.parent().is_some_and(|p| {
+                p.ends_with("KovaData")
+                    && std::fs::read(p.join("portable")).is_ok_and(|s| s == b"Kova v1\n")
+            })
+    }
+
+    pub fn platform() -> Self {
         let config_dir = std::env::var_os("KOVA_CONFIG_DIR")
             .map(PathBuf::from)
             .unwrap_or_else(|| {
@@ -59,14 +123,6 @@ impl KovaPaths {
         self.data_dir.join("models")
     }
 
-    pub fn voices_dir(&self) -> PathBuf {
-        self.data_dir.join("voices")
-    }
-
-    pub fn engines_bin_dir(&self) -> PathBuf {
-        self.data_dir.join("bin")
-    }
-
     pub fn default_brain_project_dir(&self) -> PathBuf {
         self.data_dir.join("assistant")
     }
@@ -106,6 +162,10 @@ impl KovaPaths {
     }
 
     pub fn chat_log(&self) -> PathBuf {
+        #[cfg(target_os = "linux")]
+        if self.state_dir == Self::platform().state_dir {
+            return Locations::installed().chat.join("chat.jsonl");
+        }
         self.state_dir.join("chat.jsonl")
     }
 

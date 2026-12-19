@@ -1,9 +1,7 @@
 use std::fs::File;
 use std::io::{Read, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::{Arc, atomic::AtomicBool};
-
-use kova_core::FishPlaybackMode;
 
 use crate::cue::PLAYBACK_SAMPLE_RATE;
 use crate::error::VoiceError;
@@ -15,15 +13,6 @@ pub struct SpeakRequest {
     pub voice: String,
     pub expressive: bool,
     pub speed: f32,
-    pub playback_mode: FishPlaybackMode,
-    pub temperature: Option<f32>,
-    pub top_p: Option<f32>,
-    pub top_k: Option<u32>,
-    pub voice_description: Option<String>,
-    pub language: Option<String>,
-    pub reference_wav: Option<PathBuf>,
-    pub reference_text: Option<String>,
-    pub reference_id: Option<String>,
 }
 
 impl SpeakRequest {
@@ -33,21 +22,12 @@ impl SpeakRequest {
             voice,
             expressive,
             speed: 1.0,
-            playback_mode: FishPlaybackMode::FullUtterance,
-            temperature: None,
-            top_p: None,
-            top_k: None,
-            voice_description: None,
-            language: None,
-            reference_wav: None,
-            reference_text: None,
-            reference_id: None,
         }
     }
 }
 
 /// Pluggable TTS backend interface.
-/// Supports Kokoro, Orpheus 3B, Fish S2 Pro, and remote OpenAI-compatible TTS.
+/// Supports Kokoro, Orpheus 3B, and remote OpenAI-compatible TTS.
 pub trait TtsEngine: Send + Sync {
     fn name(&self) -> &'static str;
 
@@ -81,138 +61,6 @@ pub fn resample_linear(input: &[f32], from_hz: u32, to_hz: u32) -> Vec<f32> {
         out.push(a + (b - a) * frac);
     }
     out
-}
-
-/// Cleans and normalizes a voice-cloning reference clip:
-/// 1. Removes DC offset.
-/// 2. Trims excess leading/trailing silence (keeps a 120 ms natural pad) and caps at 12 s.
-/// 3. Scales active-speech RMS to ~-18 dBFS (0.125) with a soft peak ceiling (~0.88) so quiet
-///    WebRTC/AEC mic recordings become clear, full-volume studio references.
-pub fn normalize_voice_reference(input: &[f32], sample_rate: u32) -> Vec<f32> {
-    if input.is_empty() || sample_rate == 0 {
-        return Vec::new();
-    }
-    // 1. DC offset removal.
-    let mean = input.iter().map(|&s| s as f64).sum::<f64>() / input.len() as f64;
-    let mut buf: Vec<f32> = input.iter().map(|&s| (s as f64 - mean) as f32).collect();
-
-    let raw_peak = buf
-        .iter()
-        .fold(0.0f32, |acc, &s| acc.max(s.abs()));
-    if raw_peak < 1e-6 {
-        return buf;
-    }
-
-    // 2. Trim excess leading/trailing silence using 20 ms energy windows.
-    let win = ((sample_rate / 50) as usize).max(16);
-    let pad = ((sample_rate as usize) * 120) / 1000;
-    let thresh = (raw_peak * 0.035).max(1e-4);
-    let first_active = buf
-        .chunks(win)
-        .position(|c| c.iter().any(|&s| s.abs() >= thresh))
-        .map(|i| (i * win).saturating_sub(pad))
-        .unwrap_or(0);
-    let last_active = buf
-        .chunks(win)
-        .rposition(|c| c.iter().any(|&s| s.abs() >= thresh))
-        .map(|i| ((i + 1) * win + pad).min(buf.len()))
-        .unwrap_or(buf.len());
-    if last_active > first_active + win {
-        buf = buf[first_active..last_active].to_vec();
-    }
-
-    // Cap reference audio to 12 seconds for clean, fast zero-shot conditioning.
-    let max_samples = (sample_rate as usize) * 12;
-    if buf.len() > max_samples {
-        buf.truncate(max_samples);
-    }
-
-    // 3. Active-frame RMS normalization targeting -18 dBFS (0.125), soft-limited at 0.88.
-    let active_thresh = raw_peak * 0.05;
-    let mut sum_sq = 0.0f64;
-    let mut active_n = 0usize;
-    for &s in &buf {
-        if s.abs() >= active_thresh {
-            sum_sq += (s as f64) * (s as f64);
-            active_n += 1;
-        }
-    }
-    let rms = if active_n > 0 {
-        (sum_sq / active_n as f64).sqrt() as f32
-    } else {
-        raw_peak * 0.3
-    };
-    let target_rms = 0.16f32;
-    let max_peak_gain = 0.88f32 / raw_peak;
-    let gain = (target_rms / rms.max(1e-6)).min(max_peak_gain * 1.4).min(60.0);
-
-    for s in &mut buf {
-        let scaled = *s * gain;
-        // Smooth soft-knee ceiling above 0.80 so peaks never clip harshly.
-        *s = if scaled.abs() > 0.80 {
-            let sign = scaled.signum();
-            let over = (scaled.abs() - 0.80) / 0.20;
-            sign * (0.80 + 0.12 * over.tanh())
-        } else {
-            scaled
-        };
-    }
-    buf
-}
-
-/// Checks an existing WAV file on disk and normalizes it in-place if it is noticeably quiet
-/// (peak < -12 dBFS / 0.25), upgrading older quiet recordings transparently.
-pub fn ensure_normalized_wav(path: &Path) -> Result<bool, String> {
-    let (sr, mono) = read_wav_mono_f32(path)?;
-    let peak = mono.iter().fold(0.0f32, |acc, &s| acc.max(s.abs()));
-    if peak >= 0.25 || peak < 1e-6 {
-        return Ok(false);
-    }
-    let normalized = normalize_voice_reference(&mono, sr);
-    let pcm_24k = resample_linear(&normalized, sr, PLAYBACK_SAMPLE_RATE);
-    write_wav_mono_f32(path, PLAYBACK_SAMPLE_RATE, &pcm_24k)?;
-    Ok(true)
-}
-
-/// Whole-utterance loudness normalizer for finalized (non-chunked) TTS audio.
-/// Uses a single constant gain across the whole clip (zero volume pumping) with soft peak limiting.
-pub fn normalize_speech_output(samples: &mut [f32]) {
-    if samples.is_empty() {
-        return;
-    }
-    let peak = samples.iter().fold(0.0f32, |acc, &s| acc.max(s.abs()));
-    if peak < 1e-5 {
-        return;
-    }
-    let active_thresh = (peak * 0.05).max(0.004);
-    let mut sum_sq = 0.0f64;
-    let mut active = 0usize;
-    for &s in samples.iter() {
-        if s.abs() >= active_thresh {
-            sum_sq += (s as f64) * (s as f64);
-            active += 1;
-        }
-    }
-    if active < 64 {
-        return;
-    }
-    let rms = (sum_sq / active as f64).sqrt() as f32;
-    let target_rms = 0.16f32;
-    let max_peak_gain = 0.90f32 / peak;
-    let gain = (target_rms / rms.max(1e-5))
-        .min(max_peak_gain * 1.35)
-        .clamp(0.75, 4.5);
-
-    for s in samples.iter_mut() {
-        let v = *s * gain;
-        *s = if v.abs() > 0.85 {
-            let sign = v.signum();
-            let over = (v.abs() - 0.85) / 0.15;
-            sign * (0.85 + 0.10 * over.tanh())
-        } else {
-            v
-        };
-    }
 }
 
 /// Gentle real-time streaming output gain normalizer for chunked TTS playback.
@@ -515,13 +363,15 @@ impl StreamingAudioDecoder {
         self.decode_chunk(bytes)
     }
 
-    /// Fish uses 44.1 kHz input. Whole 40 ms blocks map to exactly 960
+    /// For 44.1 kHz input, Whole 40 ms blocks map to exactly 960
     /// output samples, keeping both interpolation and gain independent of
     /// HTTP fragmentation. Flush the final partial block at EOF.
+    #[cfg(test)]
     pub(crate) fn align_blocks(&mut self) {
         self.aligned_blocks = true;
     }
 
+    #[cfg(test)]
     pub(crate) fn finish(&mut self) -> Result<Vec<f32>, String> {
         self.aligned_blocks = false;
         self.decode_chunk(&[])
@@ -556,7 +406,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn fish_resampling_preserves_phase_and_tail_across_odd_reads() {
+    fn resampling_preserves_phase_and_tail_across_odd_reads() {
         let raw: Vec<_> = (0..9137_i16).flat_map(i16::to_le_bytes).collect();
         let mut decoder = StreamingAudioDecoder::new(44_100);
         decoder.align_blocks();
@@ -590,33 +440,5 @@ mod tests {
         }
         assert_eq!(streamed.len(), samples.len());
         let _ = std::fs::remove_file(&path);
-    }
-
-    #[test]
-    fn normalizes_quiet_mic_reference_up_to_studio_level() {
-        // Simulate a -33 dBFS mic recording with speech-like crest factor and leading/trailing silence.
-        let mut quiet = vec![0.0f32; 24_000];
-        for i in 0..48_000 {
-            let carrier = ((i as f32) * 0.05).sin();
-            // Speech-like amplitude envelope (syllable bursts + peaks) at ~-33 dBFS peak.
-            let env = 0.25 + 0.75 * (((i as f32) * 0.0012).sin().abs().powf(3.0));
-            quiet.push(carrier * env * 0.022);
-        }
-        quiet.extend(vec![0.0f32; 24_000]);
-
-        let norm = normalize_voice_reference(&quiet, 24_000);
-        assert!(
-            norm.len() < quiet.len(),
-            "leading/trailing silence should be trimmed"
-        );
-        let peak = norm.iter().fold(0.0f32, |a, &s| a.max(s.abs()));
-        let rms = (norm.iter().map(|&s| (s as f64) * (s as f64)).sum::<f64>()
-            / norm.len().max(1) as f64)
-            .sqrt() as f32;
-        assert!(
-            peak >= 0.25 && peak <= 0.95,
-            "unexpected normalized peak: {peak}"
-        );
-        assert!(rms >= 0.11 && rms <= 0.25, "unexpected normalized rms: {rms}");
     }
 }

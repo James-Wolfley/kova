@@ -1,40 +1,25 @@
-#[cfg(any(test, not(target_os = "linux")))]
+#[cfg(test)]
 use std::net::TcpListener;
-use std::net::TcpStream;
-use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
 use std::sync::{
-    Arc, Mutex,
+    Arc,
     atomic::{AtomicBool, Ordering},
 };
 use std::time::{Duration, Instant};
 
-use kova_core::{FishPlaybackMode, KovaPaths, NativeEngineStatus};
-use reqwest::{Client, multipart};
+#[cfg(test)]
+use reqwest::Client;
 use serde_json::json;
-use tracing::{debug, info, warn};
+use tracing::{info, warn};
 
 use crate::cue::PLAYBACK_SAMPLE_RATE;
 use crate::error::VoiceError;
 use crate::playback::AudioSink;
-use crate::preprocess::{prepare_for_fish_s2, prepare_for_speech};
-use crate::tts::{
-    SpeakRequest, StreamingAudioDecoder, StreamingOutputNormalizer, TtsEngine,
-    ensure_normalized_wav, normalize_speech_output, parse_wav_bytes, resample_linear,
-};
+use crate::preprocess::prepare_for_speech;
+#[cfg(test)]
+use crate::tts::StreamingOutputNormalizer;
+use crate::tts::{SpeakRequest, StreamingAudioDecoder, TtsEngine};
 
-// Fish requires a port number before spawning the server.
-#[cfg(not(target_os = "linux"))]
-fn sidecar_port() -> Result<u16, VoiceError> {
-    TcpListener::bind(("127.0.0.1", 0))
-        .and_then(|listener| listener.local_addr())
-        .map(|addr| addr.port())
-        .map_err(|e| VoiceError::Tts(format!("Cannot allocate local speech port: {e}")))
-}
-
-#[cfg(target_os = "linux")]
-mod fish_linux;
-
+#[cfg(test)]
 fn local_client(timeout: u64) -> Result<Client, VoiceError> {
     Client::builder()
         .no_proxy()
@@ -43,132 +28,6 @@ fn local_client(timeout: u64) -> Result<Client, VoiceError> {
         .read_timeout(Duration::from_secs(timeout))
         .build()
         .map_err(|e| VoiceError::Tts(e.to_string()))
-}
-
-fn executable(path: &Path) -> bool {
-    let Ok(metadata) = path.metadata() else {
-        return false;
-    };
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        if metadata.permissions().mode() & 0o111 == 0 {
-            return false;
-        }
-    }
-    metadata.is_file() && metadata.len() > 0
-}
-
-/// Search Kova's per-user bin directory, then absolute PATH entries.
-pub fn find_native_engine(paths: &KovaPaths, name: &str) -> Option<PathBuf> {
-    #[cfg(windows)]
-    let name = &format!("{name}.exe");
-    let managed = paths.engines_bin_dir().join(name);
-    if executable(&managed) {
-        return Some(managed);
-    }
-    if let Some(path_env) = std::env::var_os("PATH") {
-        for dir in std::env::split_paths(&path_env) {
-            if !dir.is_absolute() {
-                continue;
-            }
-            let cand = dir.join(name);
-            if executable(&cand) {
-                return Some(cand);
-            }
-        }
-    }
-    None
-}
-
-pub fn inspect_native_engines(paths: &KovaPaths) -> NativeEngineStatus {
-    let s2_path = find_native_engine(paths, "s2");
-    NativeEngineStatus {
-        s2_installed: s2_path.is_some(),
-        s2_path,
-    }
-}
-
-struct ManagedSidecar {
-    name: &'static str,
-    child: Mutex<Option<Child>>,
-    port: u16,
-}
-
-impl ManagedSidecar {
-    fn spawn(
-        name: &'static str,
-        bin: &Path,
-        args: &[String],
-        cwd: Option<&Path>,
-        port: u16,
-    ) -> Result<Self, VoiceError> {
-        let mut cmd = Command::new(bin);
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-        }
-        cmd.args(args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        if let Some(dir) = cwd {
-            cmd.current_dir(dir);
-        }
-        // Ensure sibling libggml*.so libraries in the binary's directory are always discoverable.
-        #[cfg(unix)]
-        if let Some(bin_dir) = bin.parent() {
-            let mut ld = bin_dir.to_string_lossy().into_owned();
-            if let Ok(existing) = std::env::var("LD_LIBRARY_PATH") {
-                if !existing.is_empty() {
-                    ld.push(':');
-                    ld.push_str(&existing);
-                }
-            }
-            cmd.env("LD_LIBRARY_PATH", ld);
-        }
-
-        let child = cmd
-            .spawn()
-            .map_err(|e| VoiceError::Tts(format!("failed to start {name} ({}): {e}", bin.display())))?;
-        let sidecar = Self {
-            name,
-            child: Mutex::new(Some(child)),
-            port,
-        };
-
-        // Wait up to 90s for GPU weight load & loopback listener readiness.
-        let deadline = Instant::now() + Duration::from_secs(90);
-        while Instant::now() < deadline {
-            if let Some(ch) = sidecar.child.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
-                if let Ok(Some(status)) = ch.try_wait() {
-                    return Err(VoiceError::Tts(format!(
-                        "{name} exited during startup with status {status}"
-                    )));
-                }
-            }
-            if TcpStream::connect(("127.0.0.1", port)).is_ok() {
-                info!(engine = name, port, "Managed native Vulkan TTS engine ready");
-                return Ok(sidecar);
-            }
-            std::thread::sleep(Duration::from_millis(25));
-        }
-
-        Err(VoiceError::Tts(format!(
-            "{name} timed out waiting for loopback port {port}"
-        )))
-    }
-}
-
-impl Drop for ManagedSidecar {
-    fn drop(&mut self) {
-        if let Some(mut child) = self.child.lock().unwrap_or_else(|e| e.into_inner()).take() {
-            info!(engine = self.name, port = self.port, "Stopping managed TTS sidecar (freeing VRAM)");
-            let _ = child.kill();
-            let _ = child.wait();
-        }
-    }
 }
 
 // Both the daemon's blocking worker and the standalone CLI use this API.
@@ -199,6 +58,7 @@ fn run_cancellable(
         .block_on(run)
 }
 
+#[cfg(test)]
 async fn stream_http_audio(
     mut resp: reqwest::Response,
     default_rate: u32,
@@ -243,6 +103,7 @@ async fn stream_http_audio(
 mod helper_tests {
     use super::*;
     use std::io::{Read, Write};
+    use std::sync::Mutex;
 
     #[derive(Default)]
     struct Output {
@@ -291,282 +152,6 @@ mod helper_tests {
         assert!(matches!(result, Err(VoiceError::Cancelled)));
         assert_eq!(*sink.pcm.lock().unwrap(), [0.5, -0.5]);
         server.join().unwrap();
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Fish Audio S2 Pro 4.6B Dual-AR (rodrigomatta/s2.cpp Vulkan sidecar)
-// ---------------------------------------------------------------------------
-
-pub struct FishS2SidecarTts {
-    _sidecar: Option<ManagedSidecar>,
-    #[cfg(target_os = "linux")]
-    listener: fish_linux::Listener,
-    base_url: String,
-    client: Client,
-}
-
-impl FishS2SidecarTts {
-    pub fn load(
-        paths: &KovaPaths,
-        gguf_path: &Path,
-        tokenizer_path: &Path,
-    ) -> Result<Self, VoiceError> {
-        Self::load_for(paths, gguf_path, tokenizer_path, false)
-    }
-
-    pub(crate) fn load_for(
-        paths: &KovaPaths,
-        gguf_path: &Path,
-        tokenizer_path: &Path,
-        _render: bool,
-    ) -> Result<Self, VoiceError> {
-        if !gguf_path.is_file() {
-            return Err(VoiceError::MissingModel(gguf_path.display().to_string()));
-        }
-        if !tokenizer_path.is_file() {
-            return Err(VoiceError::MissingModel(
-                tokenizer_path.display().to_string(),
-            ));
-        }
-        let bin = find_native_engine(paths, "s2").ok_or_else(|| {
-            VoiceError::Tts(
-                "The Fish voice helper is missing. Choose Kokoro or Orpheus in Voice to set up speech inside Kova.".into(),
-            )
-        })?;
-
-        // Linux checks listener ownership before reusing the resident helper.
-        #[cfg(target_os = "linux")]
-        let port: u16 = 4198;
-        #[cfg(not(target_os = "linux"))]
-        let port = sidecar_port()?;
-        let args = vec![
-            "-m".into(),
-            gguf_path.to_string_lossy().into_owned(),
-            "-t".into(),
-            tokenizer_path.to_string_lossy().into_owned(),
-            "--vulkan".into(),
-            "0".into(),
-            "--dynamic-normalize".into(),
-            "--normalize".into(),
-            "--server".into(),
-            "--host".into(),
-            "127.0.0.1".into(),
-            "--port".into(),
-            port.to_string(),
-        ];
-        #[cfg(target_os = "linux")]
-        let (sidecar, listener) = fish_linux::start(
-            &bin, &args, gguf_path, tokenizer_path, port, _render,
-        )?;
-        #[cfg(not(target_os = "linux"))]
-        let sidecar = Some(ManagedSidecar::spawn(
-            "s2",
-            &bin,
-            &args,
-            tokenizer_path.parent(),
-            port,
-        )?);
-        let client = local_client(180)?;
-
-        Ok(Self {
-            _sidecar: sidecar,
-            #[cfg(target_os = "linux")]
-            listener,
-            base_url: format!("http://127.0.0.1:{port}"),
-            client,
-        })
-    }
-}
-
-impl FishS2SidecarTts {
-    fn build_form(
-        cleaned: &str,
-        params_json: &str,
-        ref_payload: Option<&(Vec<u8>, String, String)>,
-    ) -> Result<multipart::Form, VoiceError> {
-        let mut form = multipart::Form::new()
-            .text("text", cleaned.to_string())
-            .text("params", params_json.to_string());
-        if let Some((bytes, fname, ref_text)) = ref_payload {
-            let part = multipart::Part::bytes(bytes.clone())
-                .file_name(fname.clone())
-                .mime_str("audio/wav")
-                .map_err(|e| VoiceError::Tts(e.to_string()))?;
-            form = form
-                .part("reference", part)
-                .text("reference_text", ref_text.clone());
-        }
-        Ok(form)
-    }
-
-    async fn send_generate(
-        &self,
-        cleaned: &str,
-        params_json: &str,
-        ref_payload: Option<&(Vec<u8>, String, String)>,
-    ) -> Result<reqwest::Response, VoiceError> {
-        let busy_deadline = Instant::now() + Duration::from_secs(20);
-        loop {
-            #[cfg(target_os = "linux")]
-            self.listener.check()?;
-            let form = Self::build_form(cleaned, params_json, ref_payload)?;
-            let url = format!("{}/generate", self.base_url);
-            let resp = self.client
-                .post(url)
-                .multipart(form)
-                .send()
-                .await
-                .map_err(|e| VoiceError::Tts(format!("Fish S2 Pro request failed: {e}")))?;
-
-            if resp.status() == reqwest::StatusCode::SERVICE_UNAVAILABLE
-                && Instant::now() < busy_deadline
-            {
-                debug!("Fish S2 Pro busy finishing prior utterance; waiting briefly before retry");
-                drop(resp);
-                tokio::time::sleep(Duration::from_millis(250)).await;
-                continue;
-            }
-            if !resp.status().is_success() {
-                let status = resp.status();
-                let detail = resp.text().await.unwrap_or_default();
-                return Err(VoiceError::Tts(format!(
-                    "Fish S2 Pro HTTP {status}: {detail}"
-                )));
-            }
-            return Ok(resp);
-        }
-    }
-}
-
-impl TtsEngine for FishS2SidecarTts {
-    fn name(&self) -> &'static str {
-        "fish-s2-pro-vulkan"
-    }
-
-    fn synthesize_stream(
-        &self,
-        req: &SpeakRequest,
-        sink: &dyn AudioSink,
-        cancel: &Arc<AtomicBool>,
-    ) -> Result<(), VoiceError> {
-        run_cancellable(cancel, self.stream_speech(req, sink, cancel))
-    }
-}
-
-impl FishS2SidecarTts {
-    async fn stream_speech(
-        &self,
-        req: &SpeakRequest,
-        sink: &dyn AudioSink,
-        cancel: &Arc<AtomicBool>,
-    ) -> Result<(), VoiceError> {
-        let cleaned = prepare_for_fish_s2(&req.text, req.expressive);
-        if cleaned.is_empty() {
-            return Ok(());
-        }
-
-        let temp = req.temperature.unwrap_or(0.60).clamp(0.2, 1.2);
-        let top_p = req.top_p.unwrap_or(0.70).clamp(0.3, 1.0);
-        let top_k = req.top_k.unwrap_or(20).clamp(5, 100);
-        // Let the playback queue see actual generation gaps. A second
-        // startup buffer in s2 would hide the first few seconds of cadence.
-        let params_json = match req.playback_mode {
-            FishPlaybackMode::FullUtterance => json!({
-                "stream": false,
-                "chunked": false,
-                "temperature": temp,
-                "top_p": top_p,
-                "top_k": top_k
-            }),
-            FishPlaybackMode::SentenceBySentence => json!({
-                "stream": true,
-                "chunked": true,
-                "segment_sentences": true,
-                "sentence_pause_ms": 140,
-                "stream_start_buffer_ms": 0,
-                "temperature": temp,
-                "top_p": top_p,
-                "top_k": top_k
-            }),
-            FishPlaybackMode::LiveStream => json!({
-                "stream": true,
-                "chunked": true,
-                "stream_start_buffer_ms": 0,
-                "temperature": temp,
-                "top_p": top_p,
-                "top_k": top_k
-            }),
-        }
-        .to_string();
-
-        let mut ref_payload: Option<(Vec<u8>, String, String)> = None;
-        if let Some(wav_path) = req.reference_wav.as_deref() {
-            if wav_path.is_file() {
-                if let Ok(true) = ensure_normalized_wav(wav_path) {
-                    info!(path = %wav_path.display(), "Auto-normalized quiet voice reference clip to studio loudness");
-                }
-                match std::fs::read(wav_path) {
-                    Ok(bytes) => {
-                        let fname = wav_path
-                            .file_name()
-                            .and_then(|n| n.to_str())
-                            .unwrap_or("reference.wav")
-                            .to_string();
-                        let ref_text = req
-                            .reference_text
-                            .as_deref()
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .unwrap_or("Hello, this is my reference voice sample.")
-                            .to_string();
-                        ref_payload = Some((bytes, fname, ref_text));
-                    }
-                    Err(err) => {
-                        warn!(error = %err, path = %wav_path.display(), "Could not read Fish S2 reference WAV");
-                    }
-                }
-            }
-        }
-
-        let started = Instant::now();
-        let resp = self
-            .send_generate(&cleaned, &params_json, ref_payload.as_ref())
-            .await?;
-
-        if req.playback_mode == FishPlaybackMode::FullUtterance {
-            let wav_bytes = resp
-                .bytes()
-                .await
-                .map_err(|e| VoiceError::Tts(format!("Fish S2 Pro WAV read failed: {e}")))?;
-            if cancel.load(Ordering::SeqCst) {
-                return Err(VoiceError::Cancelled);
-            }
-            let (sr, mono) = parse_wav_bytes(&wav_bytes)
-                .map_err(|e| VoiceError::Tts(format!("Fish S2 Pro WAV decode failed: {e}")))?;
-            let mut samples = if sr != PLAYBACK_SAMPLE_RATE {
-                resample_linear(&mono, sr, PLAYBACK_SAMPLE_RATE)
-            } else {
-                mono
-            };
-            normalize_speech_output(&mut samples);
-            let audio_secs = samples.len() as f32 / PLAYBACK_SAMPLE_RATE as f32;
-            debug!(
-                elapsed_ms = started.elapsed().as_millis(),
-                audio_secs,
-                mode = "full_utterance",
-                "Fish S2 Pro full utterance rendered; starting smooth playback"
-            );
-            sink.push_samples(&samples, cancel)?;
-        } else {
-            stream_http_audio(resp, 44_100, true, sink, cancel).await?;
-            debug!(
-                elapsed_ms = started.elapsed().as_millis(),
-                mode = req.playback_mode.as_str(),
-                "Fish S2 Pro utterance finished"
-            );
-        }
-        Ok(())
     }
 }
 
@@ -648,19 +233,12 @@ impl RemoteOpenAiTts {
     }
 
     fn default_pcm_rate(&self) -> u32 {
-        let m = self.model.to_ascii_lowercase();
-        if m.contains("s2") || m.contains("fish") {
-            44_100
-        } else {
-            PLAYBACK_SAMPLE_RATE
-        }
+        PLAYBACK_SAMPLE_RATE
     }
 
     fn clean_text_for_model(&self, text: &str, expressive: bool) -> String {
         let m = self.model.to_ascii_lowercase();
-        if m.contains("s2") || m.contains("fish") {
-            prepare_for_fish_s2(text, expressive)
-        } else if m.contains("orpheus") {
+        if m.contains("orpheus") {
             prepare_for_speech(text, expressive)
         } else {
             prepare_for_speech(text, false)

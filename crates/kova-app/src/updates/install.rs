@@ -20,9 +20,11 @@ pub(super) fn installed() -> Result<PathBuf> {
 }
 
 fn destination() -> Result<PathBuf> {
-    let path = dirs::home_dir()
-        .context("No home directory")?
-        .join(".local/bin/kova");
+    anyhow::ensure!(
+        !kova_core::KovaPaths::resolve().is_portable(),
+        "Replace the portable executable to update Kova."
+    );
+    let path = kova_core::paths::Locations::installed().bin.join("kova");
     ensure!(
         path.symlink_metadata()?.is_file(),
         "Expected regular ~/.local/bin/kova"

@@ -87,7 +87,7 @@ def combine(args):
     docs = root / "docs"
     credits = [docs / "model-licenses.md"]
     credits.extend(docs / "model-notices" / name for name in (
-        "fish/LICENSE.md", "fish/Notice.txt", "llama/LICENSE.txt", "llama/Notice.txt"
+        "llama/LICENSE.txt", "llama/Notice.txt"
     ))
     output = index + b"\n" + rust + b"\n" + unicode_notice + texts
     for path in credits:

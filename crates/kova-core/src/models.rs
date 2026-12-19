@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::config::{FishS2Quant, TtsBackendKind, TtsConfig};
+use crate::config::{TtsBackendKind, TtsConfig};
 use crate::state::ModelAssetStatus;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -59,16 +59,6 @@ pub struct ModelSpec {
 }
 
 impl ModelSpec {
-    pub fn manual_only(&self) -> bool {
-        self.id.starts_with("fish_s2_")
-    }
-
-    /// The Fish entries use fixed Hugging Face revisions with exact
-    /// LFS sizes. Other catalog entries can be estimates.
-    pub fn pinned_size(&self) -> Option<u64> {
-        self.manual_only().then_some(self.expected_bytes)
-    }
-
     pub fn target_path(&self, models_dir: &Path) -> PathBuf {
         if self.rel_path.is_empty() {
             models_dir.to_path_buf()
@@ -79,9 +69,7 @@ impl ModelSpec {
 
     pub fn is_installed(&self, models_dir: &Path) -> bool {
         match self.archive {
-            ModelArchive::SingleFile => self.target_path(models_dir).metadata().is_ok_and(|m| {
-                m.is_file() && self.pinned_size().is_none_or(|bytes| bytes == m.len())
-            }),
+            ModelArchive::SingleFile => self.target_path(models_dir).is_file(),
             ModelArchive::TarBz2Strip1 => {
                 let dir = self.target_path(models_dir);
                 if self.sentinel_file.is_empty() {
@@ -180,6 +168,74 @@ pub const MODEL_CATALOG: &[ModelSpec] = &[
             github_asset_header: false,
         }],
     },
+    // Official Hex v3.9.1 artifact: NVIDIA Parakeet Unified English 0.6B
+    // (nvidia/parakeet-unified-en-0.6b), GGUF/Q8_0 by handy-computer.
+    // License: NVIDIA Open Model License
+    // https://www.nvidia.com/en-us/agreements/enterprise-software/nvidia-open-model-license/
+    ModelSpec {
+        id: "parakeet_unified_en",
+        label: "Parakeet Unified English",
+        description: "NVIDIA Parakeet Unified English 0.6B Q8, transcribe.cpp on Vulkan or CPU.",
+        category: ModelCategory::CoreVoice,
+        rel_path: "parakeet-unified-en-0.6b-Q8_0.gguf",
+        sentinel_file: "",
+        archive: ModelArchive::SingleFile,
+        expected_bytes: 731_357_568,
+        sources: &[ModelSourceFile {
+            filename: "parakeet-unified-en-0.6b-Q8_0.gguf",
+            url: "https://huggingface.co/handy-computer/parakeet-unified-en-0.6b-gguf/resolve/7e948f21b7bdbac698d3318db9d350f1096f3b6c/parakeet-unified-en-0.6b-Q8_0.gguf",
+            github_asset_header: false,
+        }],
+    },
+    // Official Hex v3.9.1 artifact: NVIDIA Nemotron 3.5 ASR Streaming 0.6B
+    // (nvidia/nemotron-3.5-asr-streaming-0.6b), GGUF/Q8_0 by handy-computer.
+    // License: Open Model Development Weight License 1.1 (OpenMDW-1.1)
+    // https://openmdw.ai/license/1-1/
+    ModelSpec {
+        id: "nemotron_3_5_asr",
+        label: "Nemotron 3.5 ASR",
+        description: "NVIDIA Nemotron 3.5 ASR Streaming 0.6B Q8, transcribe.cpp on Vulkan or CPU.",
+        category: ModelCategory::CoreVoice,
+        rel_path: "nemotron-3.5-asr-streaming-0.6b-Q8_0.gguf",
+        sentinel_file: "",
+        archive: ModelArchive::SingleFile,
+        expected_bytes: 751_094_240,
+        sources: &[ModelSourceFile {
+            filename: "nemotron-3.5-asr-streaming-0.6b-Q8_0.gguf",
+            url: "https://huggingface.co/handy-computer/nemotron-3.5-asr-streaming-0.6b-gguf/resolve/53ce288f69326b415aeef030cfcb02a08a8096dd/nemotron-3.5-asr-streaming-0.6b-Q8_0.gguf",
+            github_asset_header: false,
+        }],
+    },
+    ModelSpec {
+        id: "parakeet_v2",
+        label: "Parakeet v2 · English",
+        description: "NVIDIA Parakeet TDT 0.6B Q8, transcribe.cpp on Vulkan or CPU.",
+        category: ModelCategory::CoreVoice,
+        rel_path: "parakeet-tdt-0.6b-v2-Q8_0.gguf",
+        sentinel_file: "",
+        archive: ModelArchive::SingleFile,
+        expected_bytes: 729_574_912,
+        sources: &[ModelSourceFile {
+            filename: "parakeet-tdt-0.6b-v2-Q8_0.gguf",
+            url: "https://huggingface.co/handy-computer/parakeet-tdt-0.6b-v2-gguf/resolve/58239cf6d0ecb0af921e7936c1e5e0a8dba91dbb/parakeet-tdt-0.6b-v2-Q8_0.gguf",
+            github_asset_header: false,
+        }],
+    },
+    ModelSpec {
+        id: "parakeet_v3",
+        label: "Parakeet v3",
+        description: "Alternate NVIDIA Parakeet TDT 0.6B Q8, transcribe.cpp on Vulkan or CPU.",
+        category: ModelCategory::CoreVoice,
+        rel_path: "parakeet-tdt-0.6b-v3-Q8_0.gguf",
+        sentinel_file: "",
+        archive: ModelArchive::SingleFile,
+        expected_bytes: 739_508_576,
+        sources: &[ModelSourceFile {
+            filename: "parakeet-tdt-0.6b-v3-Q8_0.gguf",
+            url: "https://huggingface.co/handy-computer/parakeet-tdt-0.6b-v3-gguf/resolve/d8d8c32cb2017c57e5307767343e97870f8a7f53/parakeet-tdt-0.6b-v3-Q8_0.gguf",
+            github_asset_header: false,
+        }],
+    },
     ModelSpec {
         id: "parakeet_stt",
         label: "Parakeet TDT 0.6B STT (INT8)",
@@ -272,7 +328,7 @@ pub const MODEL_CATALOG: &[ModelSpec] = &[
     ModelSpec {
         id: "orpheus",
         label: "Orpheus 3B (Q4_K_M GGUF)",
-        description: "Mid-tier Vulkan GPU expressive TTS (~2.5 GB VRAM, 8 voices).",
+        description: "Eight expressive voices with sounds like laughter and sighs.",
         category: ModelCategory::TtsTier2,
         rel_path: "orpheus-3b-q4_k_m.gguf",
         sentinel_file: "",
@@ -281,82 +337,6 @@ pub const MODEL_CATALOG: &[ModelSpec] = &[
         sources: &[ModelSourceFile {
             filename: "orpheus-3b-q4_k_m.gguf",
             url: "https://huggingface.co/unsloth/orpheus-3b-0.1-ft-GGUF/resolve/e2b00302c46af8205f521f60016600aa25a068e6/orpheus-3b-0.1-ft-Q4_K_M.gguf",
-            github_asset_header: false,
-        }],
-    },
-    // --- TTS Tier 3: High GPU ---
-    ModelSpec {
-        id: "fish_s2_tokenizer",
-        label: "Fish Audio S2 Pro Tokenizer",
-        description: "Tokenizer required by all Fish Audio S2 Pro quantizations.",
-        category: ModelCategory::TtsTier3,
-        rel_path: "fish-s2/tokenizer.json",
-        sentinel_file: "",
-        archive: ModelArchive::SingleFile,
-        expected_bytes: 12_217_872,
-        sources: &[ModelSourceFile {
-            filename: "fish-s2/tokenizer.json",
-            url: "https://huggingface.co/rodrigomt/s2-pro-gguf/resolve/a7320690b5585b03b20ed6484b55926f3015f48d/tokenizer.json",
-            github_asset_header: false,
-        }],
-    },
-    ModelSpec {
-        id: "fish_s2_q8_0",
-        label: "Fish Audio S2 Pro (Q8_0 · 5.6 GB)",
-        description: "Flagship 4.6B Dual-AR realism + zero-shot voice cloning, near-lossless Q8_0 (~6+ GB VRAM).",
-        category: ModelCategory::TtsTier3,
-        rel_path: "fish-s2/s2-pro-q8_0.gguf",
-        sentinel_file: "",
-        archive: ModelArchive::SingleFile,
-        expected_bytes: 5_630_037_088,
-        sources: &[ModelSourceFile {
-            filename: "fish-s2/s2-pro-q8_0.gguf",
-            url: "https://huggingface.co/rodrigomt/s2-pro-gguf/resolve/a7320690b5585b03b20ed6484b55926f3015f48d/s2-pro-q8_0.gguf",
-            github_asset_header: false,
-        }],
-    },
-    ModelSpec {
-        id: "fish_s2_q6_k",
-        label: "Fish Audio S2 Pro (Q6_K · 4.5 GB)",
-        description: "Flagship 4.6B Dual-AR realism + cloning, balanced Q6_K (~5–6 GB VRAM).",
-        category: ModelCategory::TtsTier3,
-        rel_path: "fish-s2/s2-pro-q6_k.gguf",
-        sentinel_file: "",
-        archive: ModelArchive::SingleFile,
-        expected_bytes: 4_525_266_528,
-        sources: &[ModelSourceFile {
-            filename: "fish-s2/s2-pro-q6_k.gguf",
-            url: "https://huggingface.co/rodrigomt/s2-pro-gguf/resolve/a7320690b5585b03b20ed6484b55926f3015f48d/s2-pro-q6_k.gguf",
-            github_asset_header: false,
-        }],
-    },
-    ModelSpec {
-        id: "fish_s2_q5_k_m",
-        label: "Fish Audio S2 Pro (Q5_K_M · 4.0 GB)",
-        description: "Flagship 4.6B Dual-AR realism + cloning, compact Q5_K_M (~4.5–5 GB VRAM).",
-        category: ModelCategory::TtsTier3,
-        rel_path: "fish-s2/s2-pro-q5_k_m.gguf",
-        sentinel_file: "",
-        archive: ModelArchive::SingleFile,
-        expected_bytes: 4_031_183_968,
-        sources: &[ModelSourceFile {
-            filename: "fish-s2/s2-pro-q5_k_m.gguf",
-            url: "https://huggingface.co/rodrigomt/s2-pro-gguf/resolve/a7320690b5585b03b20ed6484b55926f3015f48d/s2-pro-q5_k_m.gguf",
-            github_asset_header: false,
-        }],
-    },
-    ModelSpec {
-        id: "fish_s2_q4_k_m",
-        label: "Fish Audio S2 Pro (Q4_K_M · 3.6 GB)",
-        description: "Flagship 4.6B Dual-AR realism + cloning, smallest recommended quant (~4 GB VRAM).",
-        category: ModelCategory::TtsTier3,
-        rel_path: "fish-s2/s2-pro-q4_k_m.gguf",
-        sentinel_file: "",
-        archive: ModelArchive::SingleFile,
-        expected_bytes: 3_566_165_088,
-        sources: &[ModelSourceFile {
-            filename: "fish-s2/s2-pro-q4_k_m.gguf",
-            url: "https://huggingface.co/rodrigomt/s2-pro-gguf/resolve/a7320690b5585b03b20ed6484b55926f3015f48d/s2-pro-q4_k_m.gguf",
             github_asset_header: false,
         }],
     },
@@ -370,20 +350,11 @@ pub fn inspect_model_catalog(models_dir: &Path) -> Vec<ModelAssetStatus> {
     MODEL_CATALOG.iter().map(|m| m.status(models_dir)).collect()
 }
 
-/// Returns the model IDs required for the currently configured TTS backend, mode, and quant.
+/// Returns the model IDs required for the currently configured TTS backend.
 pub fn required_model_ids_for_tts(tts: &TtsConfig) -> Vec<&'static str> {
     match tts.backend {
         TtsBackendKind::Kokoro => vec!["kokoro"],
         TtsBackendKind::Orpheus => vec!["snac", "orpheus"],
-        TtsBackendKind::FishS2 => {
-            let gguf = match tts.fish_quant {
-                FishS2Quant::Q4KM => "fish_s2_q4_k_m",
-                FishS2Quant::Q5KM => "fish_s2_q5_k_m",
-                FishS2Quant::Q6K => "fish_s2_q6_k",
-                FishS2Quant::Q8_0 => "fish_s2_q8_0",
-            };
-            vec!["fish_s2_tokenizer", gguf]
-        }
         TtsBackendKind::RemoteOpenAi => Vec::new(),
     }
 }
@@ -397,4 +368,24 @@ pub fn missing_model_ids_for_tts(tts: &TtsConfig, models_dir: &Path) -> Vec<&'st
                 .unwrap_or(false)
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::SttModel;
+
+    #[test]
+    fn every_stt_model_has_a_catalog_entry() {
+        for model in SttModel::ALL {
+            let spec = find_model_spec(model.id())
+                .unwrap_or_else(|| panic!("missing catalog entry for {}", model.id()));
+            assert_eq!(spec.id, model.id());
+            if model != SttModel::Sherpa {
+                assert!(matches!(spec.archive, ModelArchive::SingleFile));
+                assert_eq!(spec.sources[0].filename, spec.rel_path);
+                assert!(spec.sources[0].url.ends_with(spec.rel_path));
+            }
+        }
+    }
 }
