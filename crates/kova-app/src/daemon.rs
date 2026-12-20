@@ -49,6 +49,7 @@ use crate::model_manager::{ModelManager, delete_model_files};
 use crate::service;
 
 mod sessions;
+mod turns;
 mod workers;
 mod settings;
 mod providers;
@@ -301,12 +302,52 @@ fn pending_handoff_survives_retry_but_never_crosses_sessions() {
     assert_eq!(read_handoff(&path, "new").unwrap(), None);
 }
 
+pub(crate) const BRAIN_FAILURE_TITLE: &str = "Brain request failed";
+
+fn brain_failure_reason(
+    phase: kova_opencode::ExecutionPhase,
+    error: Option<String>,
+    stopped: bool,
+    nudged: bool,
+) -> Option<String> {
+    use kova_opencode::ExecutionPhase;
+    if stopped {
+        return None;
+    }
+    match phase {
+        ExecutionPhase::Failed => Some(error.unwrap_or_else(|| {
+            "OpenCode could not finish the request.".into()
+        })),
+        ExecutionPhase::Succeeded if nudged => {
+            Some("The model finished without sending a reply to Kova.".into())
+        }
+        _ => None,
+    }
+}
+
+#[test]
+fn brain_failure_preserves_provider_reason_and_detects_unanswered_nudge() {
+    use kova_opencode::ExecutionPhase::*;
+    let reason = "The model rejected the request. (HTTP 400)";
+    assert_eq!(
+        brain_failure_reason(Failed, Some(reason.into()), false, false).as_deref(),
+        Some(reason)
+    );
+    assert!(brain_failure_reason(Failed, None, false, false).is_some());
+    assert!(brain_failure_reason(Succeeded, None, false, true).is_some());
+    assert!(brain_failure_reason(Succeeded, None, false, false).is_none());
+    assert!(brain_failure_reason(Interrupted, None, true, true).is_none());
+    assert!(brain_failure_reason(Failed, None, true, false).is_none());
+}
+
 struct DaemonInner {
     dictation: dictation::State,
     assistant_preview: String,
     setup_armed: bool,
     timings: kova_core::state::Timings,
     brain_start: Option<Instant>,
+    brain_failure: Option<String>,
+    turns: turns::History,
     speech_start: Option<Instant>,
     config: KovaConfig,
     phase: VoicePhase,
@@ -374,6 +415,8 @@ impl DaemonInner {
     // Completion events for the previous session will no longer match.
     fn reset_brain_session(&mut self) {
         self.finish_brain_turn();
+        self.brain_failure = None;
+        self.turns = Default::default();
         self.brain_context_tokens = None;
         self.last_auto_compact_at = None;
         self.review = Default::default();
@@ -543,6 +586,8 @@ impl DaemonCore {
             approvals: Vec::new(),
             recent_turns: Vec::new(),
             chat: initial_chat.clone(),
+            chat_turns: Default::default(),
+            revert_pending: false,
             active_turn_tools: Vec::new(),
             ambient_events: Vec::new(),
             gatekeeper_unavailable_at_ms: None,
@@ -584,6 +629,8 @@ impl DaemonCore {
                 dictation: dictation::State::load(&paths, config.dictation.history_days),
                 timings: Default::default(),
                 brain_start: None,
+                brain_failure: None,
+                turns: Default::default(),
                 speech_start: None,
                 config: config.clone(),
                 phase,
@@ -1047,6 +1094,7 @@ impl DaemonCore {
             }
         }
         self.sync_brain_compaction().await;
+        self.refresh_turns().await;
         self.refresh_brain_context_tokens(false).await;
     }
 
@@ -1162,11 +1210,20 @@ impl DaemonCore {
                 listening: inner.listening,
                 muted: inner.muted,
                 models_loaded: inner.models_loaded,
-                health: inner.health.clone(),
+                health: {
+                    // A successful inventory refresh only confirms connectivity.
+                    let mut health = inner.health.clone();
+                    if health.brain.ok && let Some(reason) = &inner.brain_failure {
+                        health.brain = SubsystemHealth::issue(reason.clone());
+                    }
+                    health
+                },
                 workers: inner.tracker.snapshot(),
                 approvals: inner.approvals.clone(),
                 recent_turns: inner.recent_turns.clone(),
                 chat: inner.chat.clone(),
+                chat_turns: inner.turns.entries.clone(),
+                revert_pending: inner.turns.boundary.is_some(),
                 active_turn_tools: inner.brain_turn_tools.clone(),
                 ambient_events: inner.ambient_events.clone(),
                 gatekeeper_unavailable_at_ms: inner.gatekeeper_unavailable_at_ms,
@@ -1211,6 +1268,10 @@ impl DaemonCore {
 
     async fn record_turn(&self, role: TurnRole, text: String) -> u64 {
         let mut inner = self.inner.write().await;
+        Self::push_turn(&mut inner, role, text)
+    }
+
+    fn push_turn(inner: &mut DaemonInner, role: TurnRole, text: String) -> u64 {
         let timestamp_ms = now_ms().max(
             inner
                 .recent_turns
@@ -1241,13 +1302,23 @@ impl DaemonCore {
         if matches!(role, TurnRole::Assistant) {
             info!(chars = markdown.chars().count(), "Brain reply received");
         }
+        let mut inner = self.inner.write().await;
+        self.push_chat(&mut inner, role, title, markdown, attachments, tools_used, spoken);
+    }
+
+    fn push_chat(&self, inner: &mut DaemonInner, role: TurnRole, title: Option<String>,
+                 markdown: String, attachments: Vec<ChatAttachment>, tools_used: Vec<String>, spoken: bool) {
         let entry = ChatEntry {
             id: format!(
                 "chat-{}-{}",
                 now_ms(),
                 CHAT_SEQ.fetch_add(1, Ordering::Relaxed)
             ),
-            timestamp_ms: now_ms(),
+            timestamp_ms: if role == TurnRole::User {
+                inner.recent_turns.last().map_or_else(now_ms, |t| t.timestamp_ms)
+            } else {
+                now_ms()
+            },
             role,
             title,
             markdown,
@@ -1255,15 +1326,20 @@ impl DaemonCore {
             tools_used,
             spoken,
         };
-        {
-            let mut inner = self.inner.write().await;
-            inner.chat.push(entry.clone());
-            append_chat_log(&self.paths.chat_log(), &entry);
-            if inner.chat.len() > MAX_CHAT_ENTRIES {
-                let excess = inner.chat.len() - MAX_CHAT_ENTRIES;
-                inner.chat.drain(..excess);
-            }
+        append_chat_log(&self.paths.chat_log(), &entry);
+        inner.chat.push(entry);
+        if inner.chat.len() > MAX_CHAT_ENTRIES {
+            let excess = inner.chat.len() - MAX_CHAT_ENTRIES;
+            inner.chat.drain(..excess);
         }
+    }
+
+    fn report_brain_failure(&self, inner: &mut DaemonInner, reason: String) {
+        warn!(%reason, "Brain request failed");
+        inner.brain_failure = Some(reason.clone());
+        Self::push_turn(inner, TurnRole::System, reason.clone());
+        self.push_chat(inner, TurnRole::System, Some(BRAIN_FAILURE_TITLE.into()),
+            reason, vec![], vec![], false);
     }
 
     async fn open_follow_up_window(&self) {
@@ -1512,26 +1588,30 @@ impl DaemonCore {
         if dictation_started.is_some_and(|rx| rx.has_changed().unwrap_or(true)) {
             return Ok(());
         }
-        let turn_id = self.record_turn(TurnRole::User, display_text.clone()).await;
-        brain_prompt = format!("[User turn: {turn_id}]\n{brain_prompt}");
-        self.record_chat_entry(
-            TurnRole::User,
-            None,
-            chat_md,
-            chat_attachments,
-            Vec::new(),
-            false,
-        )
-        .await;
-        {
+        self.submit_turn(display_text, brain_prompt, chat_md, chat_attachments, files,
+            CaptureIntent { screen: do_screen, clipboard: do_clip }, output_mode, dictation_started).await
+    }
+
+    // Caller holds brain_send through validation, logging and submission.
+    async fn submit_turn(
+        &self, display_text: String, brain_prompt: String, chat_md: String,
+        chat_attachments: Vec<ChatAttachment>, files: Vec<PromptFileAttachment>,
+        capture: CaptureIntent, output_mode: OutputMode,
+        dictation_started: Option<&watch::Receiver<()>>,
+    ) -> Result<(), String> {
+        let turn_id = {
             let mut inner = self.inner.write().await;
             if dictation_started.is_some_and(|rx| rx.has_changed().unwrap_or(true)) {
                 return Ok(());
             }
+            let id = Self::push_turn(&mut inner, TurnRole::User, display_text.clone());
+            self.push_chat(&mut inner, TurnRole::User, None, chat_md, chat_attachments, vec![], false);
+            inner.overlay_dismissed = false;
+            inner.turn_stopped = false;
             inner.phase = VoicePhase::Thinking;
             inner.follow_up_until_ms = None;
-            inner.turn_allow_screen = do_screen;
-            inner.turn_allow_clipboard = do_clip;
+            inner.turn_allow_screen = capture.screen;
+            inner.turn_allow_clipboard = capture.clipboard;
             inner.brain_turn_tools.clear();
             inner.status_reads = Default::default();
             inner.brain_awaiting_speech = match output_mode {
@@ -1539,18 +1619,16 @@ impl DaemonCore {
                 OutputMode::VoiceOnly | OutputMode::Both => !wants_text_only(&display_text),
             };
             inner.brain_nudged_for_turn = false;
-        }
+            id
+        };
+        let brain_prompt = format!("[User turn: {turn_id}]\n{brain_prompt}");
         self.publish_snapshot().await;
 
         if let Err(err) = self.send_to_brain_with_files(&brain_prompt, &files, dictation_started).await {
             warn!(error = %err, "Failed to forward turn to Brain");
-            self.record_turn(TurnRole::System, format!("Brain error: {err}"))
-                .await;
             let mut inner = self.inner.write().await;
-            inner.health.brain = SubsystemHealth::issue(err.clone());
-            inner.turn_allow_screen = false;
-            inner.turn_allow_clipboard = false;
-            inner.brain_awaiting_speech = false;
+            self.report_brain_failure(&mut inner, "Could not send your request. Check the OpenCode connection.".into());
+            inner.finish_brain_turn();
             inner.phase = if inner.dictation.status.active {
                 VoicePhase::Capturing
             } else if inner.muted {
@@ -2351,6 +2429,7 @@ impl DaemonCore {
                 connection_id,
                 session_id,
                 phase,
+                error,
             } => {
                 let (should_nudge_brain, brain_finished) = {
                     let mut inner = self.inner.write().await;
@@ -2362,6 +2441,19 @@ impl DaemonCore {
                         && inner.config.brain.session_id.as_deref() == Some(&session_id)
                         && !matches!(phase, kova_opencode::ExecutionPhase::Started)
                     {
+                        if let Some(reason) = brain_failure_reason(
+                            phase, error, inner.turn_stopped, inner.brain_nudged_for_turn,
+                        ) {
+                            let reason = if phase == kova_opencode::ExecutionPhase::Failed {
+                                turns::with_provider(inner.config.brain.model.as_ref()
+                                    .map(|model| model.provider_id.as_str()), reason)
+                            } else {
+                                reason
+                            };
+                            self.report_brain_failure(&mut inner, reason);
+                        } else if phase == kova_opencode::ExecutionPhase::Succeeded {
+                            inner.brain_failure = None;
+                        }
                         if matches!(phase, kova_opencode::ExecutionPhase::Succeeded)
                             && inner.brain_awaiting_speech
                             && !inner.brain_nudged_for_turn
@@ -2383,6 +2475,8 @@ impl DaemonCore {
                 self.publish_snapshot().await;
 
                 if brain_finished {
+                    self.refresh_turns().await;
+                    self.publish_snapshot().await;
                     self.refresh_brain_context_tokens(true).await;
                 }
 
@@ -2400,7 +2494,12 @@ impl DaemonCore {
                     };
                     if let Err(err) = self.send_to_brain(nudge_msg).await {
                         warn!(error = %err, "Failed to nudge Brain");
-                        self.inner.write().await.phase = VoicePhase::Listening;
+                        let mut inner = self.inner.write().await;
+                        if inner.brain_nudged_for_turn && !inner.turn_stopped {
+                            self.report_brain_failure(&mut inner, "No reply arrived. Check the OpenCode connection.".into());
+                            inner.finish_brain_turn();
+                        }
+                        drop(inner);
                         self.publish_snapshot().await;
                     }
                 }
@@ -2668,6 +2767,7 @@ impl DaemonCore {
         let _send = self.brain_send.lock().await;
         self.inner.write().await.review.touch();
         let (client, session_id) = self.ensure_brain_session().await?;
+        Self::check_background_prompt(&client, &session_id).await?;
         self.sync_memory().await;
         let header = self.brain_header().await?;
         let text = format!("{header}\n{notice}");
@@ -2713,6 +2813,17 @@ impl DaemonCore {
             Err(e) => {
                 self.inner.write().await.review.finish(false);
                 return Err(e.to_string());
+            }
+        }
+        {
+            let mut inner = self.inner.write().await;
+            if inner.same_brain(&client, &session_id) && inner.turns.boundary.take().is_some() {
+                // OpenCode commits a staged revert when it accepts the next prompt.
+                // Retain the original local transcript as an archive.
+                inner.turns = Default::default();
+                self.push_chat(&mut inner, TurnRole::System, Some("Revert applied".into()),
+                    "This message starts a new branch. The set-aside messages remain only in local chat.".into(),
+                    vec![], vec![], false);
             }
         }
         info!("Turn forwarded to Brain");
@@ -4644,6 +4755,13 @@ impl ControlHandler for DaemonCore {
                     .await;
                 self.ok_snap(Some("Stopped responding".into()))
             }
+            action @ (ControlRequest::RetryTurn { .. } | ControlRequest::RevertTurn { .. }
+                | ControlRequest::UndoRevert) => {
+                match self.turn_action(action).await {
+                    Ok(()) => self.ok_snap(None),
+                    Err(message) => ControlResponse::Error { message },
+                }
+            }
             ControlRequest::SendTextTurn {
                 text,
                 attach_screen,
@@ -4789,6 +4907,7 @@ impl ControlHandler for DaemonCore {
                     .take(MAX_CHAT_ENTRIES)
                     .rev()
                     .collect();
+                inner.turns = Default::default();
                 inner.recent_turns.clear();
                 inner.follow_up_until_ms = None;
                 drop(inner);
@@ -4807,6 +4926,7 @@ impl ControlHandler for DaemonCore {
                 }
                 {
                     inner.chat.clear();
+                    inner.turns = Default::default();
                     inner.recent_turns.clear();
                     inner.follow_up_until_ms = None;
                 }

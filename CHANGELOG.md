@@ -4,6 +4,12 @@ This changelog tracks changes after [v0.1.0](https://github.com/James-Wolfley/ko
 
 ## Unreleased
 
+## [0.3.1](https://github.com/James-Wolfley/kova/releases/tag/v0.3.1) · Dev · 2026-12-19
+
+- When a model rejects a request, the overlay and chat suggest starting a new conversation before trying again.
+- Chat shows provider errors beside failed messages. Retry a failed text request, edit a message, or revert the conversation to an earlier turn. Undo a revert before sending again. Files stay unchanged.
+- Kova now shows failed Brain requests in chat, the overlay and the control panel, including the provider's HTTP status when available.
+
 ## [0.3.0](https://github.com/James-Wolfley/kova/releases/tag/v0.3.0) · Dev · 2026-12-19
 
 - Dictation takes priority over Always-on assistant. Starting dictation closes follow-ups and drops pending voice requests. Listening resumes when you finish or cancel.

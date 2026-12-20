@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 
 use base64::Engine;
 use kova_core::config::{SttDevice, SttModel};
+use kova_core::state::ChatTurn;
 use kova_core::{
     ActiveTarget, AmbientDecisionKind, ApprovalAction, ChatEntry, ChatWidth, ControlRequest,
     ControlResponse, DownloadState, GatekeeperBackend, InventoryModel, KOKORO_VOICES, KovaPaths,
@@ -38,6 +39,7 @@ mod setup;
 mod speed_test;
 mod system;
 mod tasks;
+mod turns;
 use crate::voice_preview;
 #[cfg(any(target_os = "linux", windows))]
 mod update_page;
@@ -50,6 +52,7 @@ use library::*;
 use panel::*;
 pub(crate) use system::panel_kit;
 use system::*;
+use turns::*;
 
 type UiCommand = (ControlRequest, Option<InstalledSkills>);
 pub struct UiState {
@@ -78,6 +81,10 @@ pub struct UiState {
     pub chat_attach_files: Vec<String>,
     pub chat_attach_menu_open: bool,
     pub chat_auto_scroll: bool,
+    /// Pending Revert confirmation for a specific user turn (`ChatEntry.id`).
+    pub chat_revert_confirm: Option<String>,
+    /// Unsent composer text preserved when Edit loads another message into the composer.
+    pub chat_draft_backup: Option<String>,
     pub pair_name: TextEdit,
     pub pair_link: TextEdit,
     pub brain_dir: TextEdit,
@@ -209,6 +216,8 @@ impl Default for UiState {
             chat_attach_files: Vec::new(),
             chat_attach_menu_open: false,
             chat_auto_scroll: true,
+            chat_revert_confirm: None,
+            chat_draft_backup: None,
             pair_name: TextEdit::new("Desktop"),
             pair_link: TextEdit::new(""),
             brain_dir: TextEdit::new(brain_dir),
@@ -466,6 +475,7 @@ impl UiState {
         self.panel.worker_refresh = Some(Instant::now());
         self.snapshot = snap;
         self.connected_to_daemon = true;
+        reconcile_chat_state(self);
         if refresh_history {
             self.refresh_dictations();
         }
@@ -752,7 +762,10 @@ async fn run_ui_bridge(
                         s.panel.sending = false;
                         if accepted {
                             if s.chat_input.text == text {
-                                s.chat_input = TextEdit::new("");
+                                s.chat_input = match s.chat_draft_backup.take() {
+                                    Some(draft) => TextEdit::new(&draft),
+                                    None => TextEdit::new(""),
+                                };
                             }
                             s.chat_attach_files
                                 .retain(|file| !attach_files.contains(file));
@@ -1287,6 +1300,7 @@ fn submit_chat_composer(s: &mut UiState, tx: &mut Tx) {
     let attach_files = s.chat_attach_files.clone();
     s.panel.sending = true;
     s.chat_attach_menu_open = false;
+    s.chat_revert_confirm = None;
     s.chat_auto_scroll = true;
     tx.scroll_to_bottom("chat-scroll");
     s.send(ControlRequest::SendTextTurn {
@@ -1473,6 +1487,9 @@ pub(crate) fn kova_markdown_style(k: &Kit, avail_w: f32, surface_alpha: f32) -> 
 
 fn render_chat_entry(
     entry: &ChatEntry,
+    turn: Option<&ChatTurn>,
+    busy: bool,
+    revert_pending: bool,
     show_tools: bool,
     max_content_w: f32,
     img_cache: &Arc<ImageCache>,
@@ -1480,6 +1497,7 @@ fn render_chat_entry(
     k: &Kit,
 ) -> El {
     let is_user = entry.role == TurnRole::User;
+    let reverted = turn.is_some_and(|turn| turn.reverted);
     let full_md = build_entry_markdown(entry);
 
     if is_user {
@@ -1515,31 +1533,61 @@ fn render_chat_entry(
             .min_w(0.0);
 
         let misheard = entry.markdown.clone();
-        let user_col = col()
+        let mut meta = row()
+            .center_y()
+            .flex_wrap()
+            .justify_end()
+            .gap(6.0)
+            .child(text("You").font(k.ty.caption()).color(k.c.text_muted));
+        if reverted {
+            meta = meta.child(
+                row()
+                    .center_y()
+                    .gap(4.0)
+                    .child(
+                        Badge::new("Reverted")
+                            .variant(BadgeVariant::Warning)
+                            .build(k)
+                            .key(format!("chat-reverted-{}", entry.id)),
+                    )
+                    .child(
+                        text("Set aside")
+                            .font(k.ty.caption())
+                            .color(k.c.warning.fg),
+                    ),
+            );
+        }
+        meta = meta
+            .child(
+                Button::new("Correct")
+                    .variant(ButtonVariant::Ghost)
+                    .on_press(move |s: &mut UiState, tx: &mut Tx| {
+                        s.expand_panel(tx);
+                        s.vocab_sounds_like = TextEdit::new(&misheard);
+                        s.vocab_term = TextEdit::new("");
+                        s.panel.library.editing = None;
+                        navigate(s, tx, NavPage::Vocabulary);
+                    })
+                    .build(k)
+                    .key(format!("chat-correct-{}", entry.id))
+                    .help("Add a vocabulary correction"),
+            );
+        for action in user_actions(entry, turn, busy, revert_pending, k) {
+            meta = meta.child(action);
+        }
+        let mut user_col = col()
             .max_w(user_max_w)
             .min_w(0.0)
             .items_end()
             .gap(4.0)
-            .child(
-                row()
-                    .center_y()
-                    .gap(8.)
-                    .child(
-                        Button::new("Correct")
-                            .variant(ButtonVariant::Ghost)
-                            .on_press(move |s: &mut UiState, tx: &mut Tx| {
-                                s.expand_panel(tx);
-                                s.vocab_sounds_like = TextEdit::new(&misheard);
-                                s.vocab_term = TextEdit::new("");
-                                s.panel.library.editing = None;
-                                navigate(s, tx, NavPage::Vocabulary);
-                            })
-                            .build(k)
-                            .help("Add a vocabulary correction"),
-                    )
-                    .child(text("You").font(k.ty.caption()).color(k.c.text_muted)),
-            )
+            .child(meta)
             .child(body);
+        if let Some(error) = turn
+            .and_then(|turn| turn.error.as_deref())
+            .filter(|error| !error.trim().is_empty())
+        {
+            user_col = user_col.child(user_error_notice(&entry.id, error, k));
+        }
 
         return row()
             .key(format!("chat-entry-{}", entry.id))
@@ -1584,6 +1632,7 @@ fn render_chat_entry(
         .child(
             row()
                 .center_y()
+                .flex_wrap()
                 .gap(8.0)
                 .child(Badge::new(role_label).variant(role_badge).build(k))
                 .child(if let Some(ref title) = entry.title {
@@ -1591,6 +1640,24 @@ fn render_chat_entry(
                         .font(k.ty.ui_medium)
                         .color(k.c.text_base)
                         .wrap()
+                } else {
+                    el().w(0.0).h(0.0)
+                })
+                .child(if reverted {
+                    row()
+                        .center_y()
+                        .gap(4.0)
+                        .child(
+                            Badge::new("Reverted")
+                                .variant(BadgeVariant::Warning)
+                                .build(k)
+                                .key(format!("chat-reverted-{}", entry.id)),
+                        )
+                        .child(
+                            text("Set aside")
+                                .font(k.ty.caption())
+                                .color(k.c.warning.fg),
+                        )
                 } else {
                     el().w(0.0).h(0.0)
                 }),
@@ -1838,10 +1905,19 @@ fn chat_surface(state: &UiState, k: &Kit, overlays: &mut Vec<El>, compact: bool,
         );
     } else {
         let show_tools = snap.config.show_tool_summary;
+        let busy = chat_busy(state);
+        let revert_pending = snap.revert_pending;
         let entry_max_w = chat_max_w.unwrap_or(width).min(width) - pad_x * 2.0;
-        for entry in &snap.chat {
+        for (index, entry) in snap.chat.iter().enumerate() {
+            if duplicate_brain_failure(snap, index) {
+                continue;
+            }
+            let turn = snap.chat_turns.get(&entry.id);
             feed_inner = feed_inner.child(render_chat_entry(
                 entry,
+                turn,
+                busy,
+                revert_pending,
                 show_tools,
                 entry_max_w,
                 &state.image_cache,
@@ -1999,6 +2075,9 @@ fn chat_surface(state: &UiState, k: &Kit, overlays: &mut Vec<El>, compact: bool,
             ),
             k,
         ));
+    }
+    for panel in composer_panels(state, k) {
+        composer_box = composer_box.child(panel);
     }
     if state.panel.clear_chat {
         composer_box = composer_box.child(setting_row(
@@ -6684,5 +6763,348 @@ mod tests {
             ]),
             Some("Used 6 · Web Search, Web Fetch, Shell, Read +2".into())
         );
+    }
+
+    fn chat_fixture(id: &str, role: TurnRole, title: Option<&str>, markdown: &str) -> ChatEntry {
+        ChatEntry {
+            id: id.into(),
+            timestamp_ms: 1,
+            role,
+            title: title.map(str::to_owned),
+            markdown: markdown.into(),
+            attachments: vec![],
+            tools_used: vec![],
+            spoken: false,
+        }
+    }
+
+    fn chat_turn(can_retry: bool, error: Option<&str>, reverted: bool) -> ChatTurn {
+        ChatTurn {
+            can_retry,
+            error: error.map(str::to_owned),
+            reverted,
+        }
+    }
+
+    fn tap(rt: &mut rune::Runtime<UiState>, key: &str) {
+        let (x, y) = rt.find(key).unwrap_or_else(|| panic!("missing {key}"));
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.1);
+        rt.frame(0.16);
+    }
+
+    fn rendered_text(rt: &rune::Runtime<UiState>) -> String {
+        rt.elements()
+            .iter()
+            .filter_map(|element| element.text.as_deref())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    fn is_disabled(rt: &rune::Runtime<UiState>, key: &str) -> bool {
+        rt.elements()
+            .iter()
+            .find(|element| element.key.as_deref() == Some(key))
+            .unwrap_or_else(|| panic!("missing {key}"))
+            .disabled
+    }
+
+    #[test]
+    fn chat_rejection_shows_next_step_once_for_legacy_and_current_errors() {
+        let mut state = preview_state(NavPage::Chat);
+        let reason = kova_opencode::watcher::execution_error(&serde_json::json!({
+            "error":{"type":"provider.invalid-request","status":400}
+        }));
+        let error = format!("wolfwire: {reason}");
+        state.snapshot.chat_turns.insert("u1".into(), chat_turn(true, Some(&error), false));
+        for copy in [&error[..], "The model rejected the request. Check the input and supported parameters. (HTTP 400)"] {
+            state.snapshot.chat = vec![
+                chat_fixture("u1", TurnRole::User, None, "Question"),
+                chat_fixture("s1", TurnRole::System, Some("Brain request failed"), copy),
+            ];
+            assert!(duplicate_brain_failure(&state.snapshot, 1));
+        }
+        let mut rt = rune::Runtime::new(state, view, (980., 900.), rune::Env::new(true, 1.));
+        rt.frame(0.);
+        rt.frame(0.016);
+        assert!(rendered_text(&rt).contains("choose New conversation"));
+        assert!(rt.find("chat-entry-s1").is_none());
+    }
+
+    #[test]
+    fn chat_turn_controls_show_failure_warning_and_hide_matching_system_copy() {
+        let reason = "Provider rate limit reached. Try again later.";
+        for (compact, dark) in [(false, true), (true, false)] {
+            let mut state = preview_state(NavPage::Chat);
+            state.compact_chat = compact;
+            state.snapshot.chat = vec![
+                chat_fixture("u1", TurnRole::User, None, "Fix the failing auth tests."),
+                chat_fixture("s1", TurnRole::System, Some("Brain request failed"), reason),
+                chat_fixture("u2", TurnRole::User, None, "Try a smaller command."),
+                chat_fixture(
+                    "s2",
+                    TurnRole::System,
+                    Some("Brain request failed"),
+                    "A different failure.",
+                ),
+                chat_fixture("a1", TurnRole::Assistant, Some("Reply"), "Working on it."),
+            ];
+            state
+                .snapshot
+                .chat_turns
+                .insert("u1".into(), chat_turn(true, Some(reason), false));
+            state
+                .snapshot
+                .chat_turns
+                .insert("u2".into(), chat_turn(false, None, false));
+            let size = if compact {
+                (640., 1200.)
+            } else {
+                (980., 1200.)
+            };
+            let mut rt = rune::Runtime::new(state, view, size, rune::Env::new(dark, 1.));
+            rt.frame(0.);
+            rt.frame(0.016);
+
+            for key in [
+                "chat-entry-u1",
+                "chat-entry-u2",
+                "chat-entry-s2",
+                "chat-entry-a1",
+                "chat-user-error-u1",
+                "chat-revert-u1",
+                "chat-retry-u1",
+                "chat-edit-u1",
+                "chat-correct-u1",
+                "chat-revert-u2",
+                "chat-edit-u2",
+                "chat-correct-u2",
+            ] {
+                assert!(rt.find(key).is_some(), "missing {key} ({compact}, {dark})");
+            }
+            assert!(rt.find("chat-entry-s1").is_none(), "duplicate failure should be hidden");
+            assert!(rt.find("chat-retry-u2").is_none(), "healthy turn is not retryable");
+            let alert = rt
+                .elements()
+                .into_iter()
+                .find(|element| element.key.as_deref() == Some("chat-user-error-u1"))
+                .expect("inline failure");
+            assert_eq!(alert.role, "alert");
+            assert!(alert.fill.a > 0.0, "warning surface should paint");
+            assert!(rendered_text(&rt).contains(reason));
+        }
+    }
+
+    #[test]
+    fn chat_revert_requires_confirmation_and_is_disabled_while_busy() {
+        for compact in [false, true] {
+            let mut state = preview_state(NavPage::Chat);
+            state.compact_chat = compact;
+            state.snapshot.chat = vec![
+                chat_fixture("u1", TurnRole::User, None, "First message"),
+                chat_fixture("a1", TurnRole::Assistant, None, "Answer"),
+            ];
+            state
+                .snapshot
+                .chat_turns
+                .insert("u1".into(), chat_turn(false, None, false));
+            let (tx, rx) = std_mpsc::channel();
+            state.cmd_tx = Some(tx);
+            let size = if compact {
+                (640., 900.)
+            } else {
+                (980., 900.)
+            };
+            let mut rt = rune::Runtime::new(state, view, size, rune::Env::new(true, 1.));
+            rt.frame(0.);
+            rt.frame(0.016);
+
+            tap(&mut rt, "chat-revert-u1");
+            assert!(rx.try_recv().is_err(), "first press only asks to confirm");
+            assert_eq!(rt.state.chat_revert_confirm.as_deref(), Some("u1"));
+            assert!(rt.find("chat-revert-confirm").is_some());
+            let copy = rendered_text(&rt);
+            for phrase in [
+                "This turn and later messages",
+                "set aside",
+                "No files are changed",
+                "next message replaces them",
+            ] {
+                assert!(copy.contains(phrase), "confirmation missing {phrase:?}: {copy}");
+            }
+
+            tap(&mut rt, "chat-revert-cancel");
+            assert!(rt.find("chat-revert-confirm").is_none());
+            assert!(rt.state.chat_revert_confirm.is_none());
+            assert!(rx.try_recv().is_err());
+
+            tap(&mut rt, "chat-revert-u1");
+            tap(&mut rt, "chat-revert-confirm-button");
+            assert!(matches!(
+                rx.try_recv(),
+                Ok((ControlRequest::RevertTurn { chat_id }, _)) if chat_id == "u1"
+            ));
+            assert!(rt.state.chat_revert_confirm.is_none());
+
+            for busy in [
+                (true, VoicePhase::Listening),
+                (false, VoicePhase::Thinking),
+                (false, VoicePhase::Speaking),
+            ] {
+                rt.update(|s, _| {
+                    s.panel.sending = busy.0;
+                    s.snapshot.phase = busy.1;
+                });
+                rt.frame(0.2);
+                assert!(is_disabled(&rt, "chat-revert-u1"));
+                assert!(is_disabled(&rt, "chat-edit-u1"));
+                tap(&mut rt, "chat-revert-u1");
+                assert!(rt.state.chat_revert_confirm.is_none());
+                assert!(rx.try_recv().is_err());
+            }
+
+            rt.update(|s, _| {
+                s.snapshot.phase = VoicePhase::Listening;
+                s.panel.sending = true;
+                s.chat_revert_confirm = Some("u1".into());
+            });
+            rt.frame(0.2);
+            assert!(is_disabled(&rt, "chat-revert-confirm-button"));
+            tap(&mut rt, "chat-revert-confirm-button");
+            assert!(rx.try_recv().is_err());
+        }
+    }
+
+    #[test]
+    fn chat_retry_sends_new_turn_and_edit_preserves_draft_without_sending() {
+        let message = "Please fix the failing test.";
+        let mut state = preview_state(NavPage::Chat);
+        state.compact_chat = true;
+        state.snapshot.chat = vec![chat_fixture("u1", TurnRole::User, None, message)];
+        state
+            .snapshot
+            .chat_turns
+            .insert("u1".into(), chat_turn(true, Some("Provider failed."), false));
+        state.chat_input = TextEdit::new("my unsent draft");
+        let (tx, rx) = std_mpsc::channel();
+        state.cmd_tx = Some(tx);
+        let mut rt = rune::Runtime::new(state, view, (640., 900.), rune::Env::new(false, 1.));
+        rt.frame(0.);
+        rt.frame(0.016);
+
+        tap(&mut rt, "chat-edit-u1");
+        assert_eq!(rt.state.chat_input.text, message);
+        assert_eq!(rt.state.chat_draft_backup.as_deref(), Some("my unsent draft"));
+        assert!(rt.find("chat-draft-backup").is_some());
+        assert!(rt.find("chat-draft-restore").is_some());
+        assert!(rx.try_recv().is_err(), "Edit must not send");
+
+        tap(&mut rt, "chat-draft-restore");
+        assert_eq!(rt.state.chat_input.text, "my unsent draft");
+        assert!(rt.state.chat_draft_backup.is_none());
+        assert!(rx.try_recv().is_err());
+
+        rt.update(|s, _| s.chat_input = TextEdit::new(""));
+        rt.frame(0.2);
+        tap(&mut rt, "chat-edit-u1");
+        assert_eq!(rt.state.chat_input.text, message);
+        assert!(rt.state.chat_draft_backup.is_none());
+        assert!(rx.try_recv().is_err());
+
+        tap(&mut rt, "chat-retry-u1");
+        assert!(matches!(
+            rx.try_recv(),
+            Ok((ControlRequest::RetryTurn { chat_id }, _)) if chat_id == "u1"
+        ));
+        assert!(rx.try_recv().is_err(), "Retry must not send a revert");
+
+        rt.update(|s, _| s.snapshot.phase = VoicePhase::Thinking);
+        rt.frame(0.2);
+        assert!(is_disabled(&rt, "chat-retry-u1"));
+        assert!(is_disabled(&rt, "chat-edit-u1"));
+        tap(&mut rt, "chat-retry-u1");
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn chat_reverted_messages_are_marked_and_undo_stays_until_next_send() {
+        for compact in [false, true] {
+            let mut state = preview_state(NavPage::Chat);
+            state.compact_chat = compact;
+            state.snapshot.chat = vec![
+                chat_fixture("u1", TurnRole::User, None, "First message"),
+                chat_fixture("a1", TurnRole::Assistant, None, "Reverted answer"),
+                chat_fixture("u2", TurnRole::User, None, "Fresh message"),
+            ];
+            state
+                .snapshot
+                .chat_turns
+                .insert("u1".into(), chat_turn(false, None, true));
+            state
+                .snapshot
+                .chat_turns
+                .insert("a1".into(), chat_turn(false, None, true));
+            state
+                .snapshot
+                .chat_turns
+                .insert("u2".into(), chat_turn(false, None, false));
+            state.snapshot.revert_pending = true;
+            let (tx, rx) = std_mpsc::channel();
+            state.cmd_tx = Some(tx);
+            let size = if compact {
+                (640., 1000.)
+            } else {
+                (980., 1000.)
+            };
+            let mut rt = rune::Runtime::new(state, view, size, rune::Env::new(true, 1.));
+            rt.frame(0.);
+            rt.frame(0.016);
+
+            for key in [
+                "chat-entry-u1",
+                "chat-entry-a1",
+                "chat-entry-u2",
+                "chat-reverted-u1",
+                "chat-reverted-a1",
+                "chat-revert-pending",
+                "chat-undo-revert",
+            ] {
+                assert!(rt.find(key).is_some(), "missing {key}");
+            }
+            assert!(rt.find("chat-reverted-u2").is_none());
+            assert!(is_disabled(&rt, "chat-revert-u1"));
+            assert!(is_disabled(&rt, "chat-revert-u2"));
+            let copy = rendered_text(&rt);
+            for phrase in [
+                "Reverted",
+                "set aside",
+                "No files were changed",
+                "next message to replace them",
+            ] {
+                assert!(copy.contains(phrase), "pending copy missing {phrase:?}: {copy}");
+            }
+
+            tap(&mut rt, "chat-undo-revert");
+            assert!(matches!(
+                rx.try_recv(),
+                Ok((ControlRequest::UndoRevert, _))
+            ));
+            assert!(rx.try_recv().is_err());
+
+            rt.update(|s, _| s.snapshot.phase = VoicePhase::Thinking);
+            rt.frame(0.2);
+            assert!(is_disabled(&rt, "chat-undo-revert"));
+            tap(&mut rt, "chat-undo-revert");
+            assert!(rx.try_recv().is_err());
+
+            rt.update(|s, _| {
+                s.snapshot.phase = VoicePhase::Listening;
+                s.snapshot.revert_pending = false;
+            });
+            rt.frame(0.2);
+            assert!(rt.find("chat-revert-pending").is_none());
+            assert!(rt.find("chat-undo-revert").is_none());
+        }
     }
 }

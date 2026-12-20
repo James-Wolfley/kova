@@ -164,7 +164,9 @@ impl OverlayController {
                 animating: false,
             };
         }
-        let voice_only = snap.config.output_mode == OutputMode::VoiceOnly;
+        let failure = snap.chat.last().is_some_and(is_brain_failure);
+        // Show only the error in Voice Only, never the preceding conversation.
+        let voice_only = snap.config.output_mode == OutputMode::VoiceOnly && !failure;
         let latest_chat_id = snap.chat.last().map(|e| e.id.as_str());
         let latest_assistant_id = snap
             .chat
@@ -209,11 +211,10 @@ impl OverlayController {
                 self.follow_up_deadline = None;
                 self.was_tied_to_follow_up = false;
             } else {
-                // New assistant message arrived -> reveal Chat HUD ONLY when chat output is active
-                // (in Voice Only mode, keep strictly to the status Pill!).
-                if latest_assistant_id.is_some()
+                let new_failure = failure && latest_chat_id != self.last_chat_id.as_deref();
+                if new_failure || (latest_assistant_id.is_some()
                     && latest_assistant_id != self.last_assistant_id.as_deref()
-                    && !voice_only
+                    && !voice_only)
                 {
                     self.showing_chat_for_reply = true;
                     self.fade_deadline = cfg.auto_fade.then(|| now + fade_dur);
@@ -1673,6 +1674,11 @@ fn render_pill_view(state: &OverlayState, k: &Kit, frame: u8, width: f32) -> El 
         .child(overlay_actions(state, k))
 }
 
+fn is_brain_failure(entry: &ChatEntry) -> bool {
+    entry.role == TurnRole::System
+        && entry.title.as_deref() == Some(crate::daemon::BRAIN_FAILURE_TITLE)
+}
+
 /// Count exchanges, not individual replies. Keep proactive notices before the first user turn bounded.
 fn overlay_messages(snap: &RuntimeSnapshot) -> &[ChatEntry] {
     let chat = &snap.chat;
@@ -1681,6 +1687,11 @@ fn overlay_messages(snap: &RuntimeSnapshot) -> &[ChatEntry] {
     }
     if snap.phase == VoicePhase::Capturing {
         return &[];
+    }
+    if snap.config.output_mode == OutputMode::VoiceOnly
+        && chat.last().is_some_and(is_brain_failure)
+    {
+        return &chat[chat.len() - 1..];
     }
     let cap = snap.config.overlay.max_messages.clamp(1, 6);
     let mut start = chat.len().saturating_sub(cap);
@@ -2053,6 +2064,37 @@ fn render_overlay_entry(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn brain_failure_reveals_once_and_respects_dismissal_and_dictation() {
+        for mode in [OutputMode::ChatOnly, OutputMode::VoiceOnly, OutputMode::Both] {
+            let mut snap = snap_with_overlay(true);
+            snap.config.output_mode = mode;
+            let mut ctrl = OverlayController::new();
+            let now = Instant::now();
+            snap.chat.push(assistant_msg("old", "Previous private reply"));
+            ctrl.sync(&snap, now);
+            let reason = kova_opencode::watcher::execution_error(&serde_json::json!({
+                "error":{"type":"provider.invalid-request","status":400}
+            }));
+            let mut entry = assistant_msg("failure", &reason);
+            entry.role = TurnRole::System;
+            entry.title = Some(crate::daemon::BRAIN_FAILURE_TITLE.into());
+            snap.chat.push(entry);
+            assert_eq!(ctrl.sync(&snap, now).mode, OverlayVisualMode::Chat);
+            assert!(overlay_messages(&snap).last().unwrap().markdown.contains("New conversation"));
+            if mode == OutputMode::VoiceOnly {
+                assert_eq!(overlay_messages(&snap).len(), 1);
+            }
+            snap.dictation.active = true;
+            assert_eq!(ctrl.sync(&snap, now).mode, OverlayVisualMode::Pill);
+            snap.dictation.active = false;
+            snap.overlay_dismissed = true;
+            assert_eq!(ctrl.sync(&snap, now).mode, OverlayVisualMode::Hidden);
+            snap.overlay_dismissed = false;
+            assert_eq!(ctrl.sync(&snap, now).mode, OverlayVisualMode::Hidden);
+        }
+    }
 
     #[test]
     fn overlay_buttons_route_without_cancelling_on_dismiss() {

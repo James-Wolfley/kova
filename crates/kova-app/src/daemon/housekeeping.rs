@@ -50,6 +50,7 @@ impl Schedule {
 impl DaemonInner {
     pub(super) fn quiet(&self) -> bool {
         !self.review.pending
+            && self.turns.boundary.is_none()
             && !self.brain_awaiting_speech
             && !matches!(
                 self.phase,
@@ -169,6 +170,7 @@ impl DaemonCore {
         {
             let mut inner = self.inner.write().await;
             ensure!(inner.same_brain(client, sid), "Brain changed");
+            ensure!(inner.turns.boundary.is_none(), "Undo the revert or send a message first.");
             inner.review.compact = false;
         }
         self.run_review(client, sid, true).await;
@@ -177,6 +179,7 @@ impl DaemonCore {
             self.inner.read().await.same_brain(client, sid),
             "Brain changed"
         );
+        Self::check_background_prompt(client, sid).await.map_err(anyhow::Error::msg)?;
         tokio::time::timeout(Duration::from_secs(10), client.compact_session(sid)).await??;
         Ok(())
     }

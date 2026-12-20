@@ -711,6 +711,53 @@ impl OpenCodeClient {
         Ok(None)
     }
 
+    /// Reads recent messages of the Brain session, newest first.
+    pub async fn brain_history(&self, sid: &str) -> Result<Vec<Value>, OpenCodeError> {
+        let url = format!(
+            "{}/api/session/{sid}/message?order=desc&limit=100",
+            self.base_url
+        );
+        let resp = self.auth(self.http.get(&url)).send().await?;
+        let wrapped: DataEnvelope<Vec<Value>> = Self::check_json(resp).await?;
+        Ok(wrapped.data)
+    }
+
+    /// Stages a revert to `message_id` without reverting files.
+    pub async fn stage_revert(&self, sid: &str, message_id: &str) -> Result<(), OpenCodeError> {
+        let url = format!("{}/api/session/{sid}/revert/stage", self.base_url);
+        let resp = self
+            .auth(
+                self.http
+                    .post(&url)
+                    .json(&serde_json::json!({"messageID": message_id, "files": false})),
+            )
+            .send()
+            .await?;
+        let wrapped: DataEnvelope<Value> = Self::check_json(resp).await?;
+        let staged = wrapped.data.get("messageID").and_then(Value::as_str);
+        if staged != Some(message_id) || message_id.is_empty() {
+            return Err(OpenCodeError::Protocol(
+                "Revert stage response did not confirm the requested messageID".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Clears the active revert for a session.
+    pub async fn undo_revert(&self, sid: &str) -> Result<(), OpenCodeError> {
+        let url = format!("{}/api/session/{sid}/revert", self.base_url);
+        let resp = self.auth(self.http.delete(&url)).send().await?;
+        Self::check_empty(resp).await
+    }
+
+    /// Reads the session record's `data` payload.
+    pub async fn brain_state(&self, sid: &str) -> Result<Value, OpenCodeError> {
+        let url = format!("{}/api/session/{sid}", self.base_url);
+        let resp = self.auth(self.http.get(&url)).send().await?;
+        let wrapped: DataEnvelope<Value> = Self::check_json(resp).await?;
+        Ok(wrapped.data)
+    }
+
     /// Reads a concise plain-text excerpt of the latest assistant reply from a session
     /// (used only as a fallback when a worker finishes without calling `report_to_kova`).
     pub async fn latest_assistant_text(
@@ -911,6 +958,121 @@ struct WireModelRef {
 mod tests {
     use super::OpenCodeClient;
     use serde_json::json;
+
+    #[tokio::test]
+    async fn brain_turn_control_routes_and_envelopes() {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client =
+            OpenCodeClient::new(format!("http://{}", listener.local_addr().unwrap()), None).unwrap();
+        let server = tokio::spawn(async move {
+            let expected = [
+                (
+                    "GET /api/session/ses_brain/message?order=desc&limit=100".to_string(),
+                    None,
+                    r#"{"data":[{"id":"msg_new"},{"id":"msg_old"}]}"#,
+                ),
+                (
+                    "POST /api/session/ses_brain/revert/stage".to_string(),
+                    Some(json!({"messageID": "msg_old", "files": false})),
+                    r#"{"data":{"messageID":"msg_old"}}"#,
+                ),
+                (
+                    "DELETE /api/session/ses_brain/revert".to_string(),
+                    None,
+                    r#"{"data":true}"#,
+                ),
+                (
+                    "GET /api/session/ses_brain".to_string(),
+                    None,
+                    r#"{"data":{"id":"ses_brain","title":"Brain"}}"#,
+                ),
+            ];
+            for (line, body, reply_body) in expected {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut reader = BufReader::new(&mut socket);
+                let mut headers = String::new();
+                while !headers.ends_with("\r\n\r\n") {
+                    assert!(reader.read_line(&mut headers).await.unwrap() > 0);
+                }
+                assert!(headers.starts_with(&format!("{line} HTTP/1.1\r\n")));
+                let length = headers
+                    .lines()
+                    .find_map(|l| {
+                        l.to_lowercase()
+                            .strip_prefix("content-length: ")?
+                            .parse::<usize>()
+                            .ok()
+                    })
+                    .unwrap_or(0);
+                let mut bytes = vec![0; length];
+                reader.read_exact(&mut bytes).await.unwrap();
+                if let Some(expected_body) = body {
+                    let payload: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                    assert_eq!(payload, expected_body);
+                }
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply_body}",
+                    reply_body.len()
+                );
+                socket.write_all(reply.as_bytes()).await.unwrap();
+            }
+        });
+
+        let history = client.brain_history("ses_brain").await.unwrap();
+        assert_eq!(history[0]["id"], "msg_new");
+        assert_eq!(history[1]["id"], "msg_old");
+        client.stage_revert("ses_brain", "msg_old").await.unwrap();
+        client.undo_revert("ses_brain").await.unwrap();
+        let state = client.brain_state("ses_brain").await.unwrap();
+        assert_eq!(state["id"], "ses_brain");
+        assert_eq!(state["title"], "Brain");
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn stage_revert_requires_staged_message_id() {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::TcpListener;
+
+        for body in [r#"{"data":{}}"#, r#"{"data":{"messageID":""}}"#, r#"{"data":{"messageID":"msg_other"}}"#] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let client = OpenCodeClient::new(
+                format!("http://{}", listener.local_addr().unwrap()),
+                None,
+            )
+            .unwrap();
+            let server = tokio::spawn(async move {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut reader = BufReader::new(&mut socket);
+                let mut headers = String::new();
+                while !headers.ends_with("\r\n\r\n") {
+                    assert!(reader.read_line(&mut headers).await.unwrap() > 0);
+                }
+                let length = headers
+                    .lines()
+                    .find_map(|l| {
+                        l.to_lowercase()
+                            .strip_prefix("content-length: ")?
+                            .parse::<usize>()
+                            .ok()
+                    })
+                    .unwrap_or(0);
+                let mut bytes = vec![0; length];
+                reader.read_exact(&mut bytes).await.unwrap();
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                socket.write_all(reply.as_bytes()).await.unwrap();
+            });
+            let err = client.stage_revert("ses_brain", "msg_1").await.unwrap_err();
+            assert!(matches!(err, crate::OpenCodeError::Protocol(_)));
+            server.await.unwrap();
+        }
+    }
 
     #[test]
     fn idle_compaction_does_not_reuse_summary_cost_or_old_prompt_size() {

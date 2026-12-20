@@ -320,6 +320,13 @@ pub struct Timings {
     pub speech: Option<u64>,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatTurn {
+    pub can_retry: bool,
+    pub error: Option<String>,
+    pub reverted: bool,
+}
+
 /// Complete immutable snapshot shared between the daemon, UI, tray, and `kova ctl`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct RuntimeSnapshot {
@@ -342,6 +349,10 @@ pub struct RuntimeSnapshot {
     pub recent_turns: Vec<RecentTurn>,
     #[serde(default)]
     pub chat: Vec<ChatEntry>,
+    #[serde(default)]
+    pub chat_turns: std::collections::BTreeMap<String, ChatTurn>,
+    #[serde(default)]
+    pub revert_pending: bool,
     #[serde(default)]
     pub active_turn_tools: Vec<String>,
     #[serde(default)]
@@ -543,6 +554,9 @@ pub enum ControlRequest {
     SetAutostart { enabled: bool },
     SpeakTest { text: String },
     StopSpeaking,
+    RetryTurn { chat_id: String },
+    RevertTurn { chat_id: String },
+    UndoRevert,
     SendTextTurn {
         text: String,
         #[serde(default)]
