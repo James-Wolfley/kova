@@ -295,6 +295,7 @@ fn project_tool(name: &str) -> bool {
     matches!(
         name,
         "list_inventory"
+            | "start_project"
             | "search_sessions"
             | "inspect_session"
             | "attach_session"
@@ -425,7 +426,7 @@ async fn dispatch_brain_tool(
                 .await
                 .map(json_to_blocks)
         }
-        "search_sessions" | "inspect_session" | "attach_session" | "detach_session"
+        "start_project" | "search_sessions" | "inspect_session" | "attach_session" | "detach_session"
         | "focus_session" | "pin_session" | "send_to_session" => {
             backend.worker_session(name, args).await.map(json_to_blocks)
         }
@@ -686,7 +687,8 @@ fn brain_tool_schemas() -> Value {
                 ("kokoro_voice", json!({ "type": "string", "description": "Kokoro CPU voice ID (e.g. 'af_heart', 'af_bella', 'am_michael', 'bm_george')." })),
                 ("wake_engine", json!({ "type": "string", "enum": ["sherpa_kws", "open_wake_word"], "description": "Wake word engine ('sherpa_kws' for custom text phrases or 'open_wake_word' for .onnx classifier)." })),
                 ("wake_phrases", json!({ "type": "string", "description": "Comma-separated custom wake phrases for Sherpa KWS (e.g. 'Hey Kova, Hey Cova' or 'Kova, Cova')." })),
-                ("stop_phrases", json!({ "type": "string", "description": "Comma-separated spoken phrases that immediately stop Kova speaking (e.g. 'Stop Kova, Kova stop, Stop talking, Quiet, Cancel')." })),
+                ("stop_phrases", json!({ "type": "string", "description": "Comma-separated dismissals. Stop Kova and Go away Kova work throughout capture and playback. Other phrases are playback only." })),
+                ("finish_phrases", json!({ "type": "string", "description": "Assistant mode only. Comma-separated phrases that immediately submit the preceding spoken request without waiting for silence, e.g. 'I'm done Kova'. Empty disables the shortcut." })),
                 ("wake_threshold", json!({ "type": "number", "description": "Wake word trigger threshold (lower = more sensitive, higher = stricter)." })),
                 ("listening_mode", json!({ "type": "string", "enum": ["wake_word", "wake_word_follow_up", "ambient_live"], "description": "Listening mode: wake_word, wake_word_follow_up, or ambient_live (Always-on assistant)." })),
                 ("address_phrases", json!({ "type": "string", "description": "Comma-separated names/phrases that pull Kova into conversation anywhere in a sentence in Assistant Mode (e.g. 'Kova, Hey Kova, Hey Assistant')." })),
@@ -756,7 +758,7 @@ fn brain_tool_schemas() -> Value {
         }),
         json!({
             "name": "dispatch_task",
-            "description": "Continue an existing worker by session_id or the pinned default. Updates steer the next model call by default. Use queue to wait until idle. For 'tell it' or 'send that message', use relay_turn to send the complete original message. Never start a fresh chat for a follow-up. Only this dispatch reports back.",
+            "description": "Send work to an existing project. For a new project use start_project. Continue by session_id or pinned default. Updates steer by default. Use queue to wait until idle. Use relay_turn for the complete original message. Never start a fresh chat for a follow-up. Confirm delivery and end the turn.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -820,6 +822,8 @@ fn brain_tool_schemas() -> Value {
     let text = json!({"type":"string","minLength":1});
     let flag = json!({"type":"boolean"});
     for (name, description, properties, required) in [
+        ("start_project", "Create an empty folder under ~/Projects and select its verified OpenCode session. Supply name only (no path) and model as provider/model (defaults to target model). Omit prompt unless the user gave a first task. Leave Git and implementation decisions to the project. Never resend the first task.",
+         json!({"name":text,"model":text,"prompt":text}), vec!["name"]),
         ("search_sessions", "Find root chats by title and exact project directory across paired servers. Page with the returned connection ID and cursor. Activity does not indicate Desktop focus.",
          json!({"search":text,"connection":text,"directory":text,"cursor":text}), vec![]),
         ("inspect_session", "Check a chat by exact connection ID and session_id without posting. Only set excerpt=true when the user needs recent text shared with the Brain.",
@@ -1001,7 +1005,7 @@ mod tests {
     #[tokio::test]
     async fn session_tools_are_brain_only() {
         let args = json!({"handle":"w9","prompt":"Run the tests"});
-        for name in ["search_sessions", "inspect_session", "attach_session", "send_to_session",
+        for name in ["start_project", "search_sessions", "inspect_session", "attach_session", "send_to_session",
                      "pin_session", "focus_session", "detach_session"] {
             let blocks = dispatch_brain_tool(&DummyBackend, name, args.clone()).await.unwrap();
             let result: Value = serde_json::from_str(blocks[0].to_json()["text"].as_str().unwrap()).unwrap();
@@ -1012,7 +1016,7 @@ mod tests {
 
     #[tokio::test]
     async fn mcp_lists_brain_and_worker_tools() {
-        assert_eq!(brain_tool_schemas().as_array().unwrap().len(), 24);
+        assert_eq!(brain_tool_schemas().as_array().unwrap().len(), 25);
         assert_eq!(worker_tool_schemas().as_array().unwrap().len(), 3);
         assert!(dispatch_worker_tool(&DummyBackend,"diagnostic_logs",json!({"session_id":"fake"}),None).await.is_err());
         let backend = DummyBackend;

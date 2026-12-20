@@ -11,10 +11,6 @@ pub enum Ending<'a> {
 const NAMED_CONTROLS: &[&str] = &[
     "Stop",
     "Go away",
-    "I am done",
-    "I'm done",
-    "Dismiss",
-    "Stop listening",
 ];
 
 pub(crate) fn wake_keywords(configured: &str) -> String {
@@ -32,8 +28,20 @@ pub(crate) fn wake_keywords(configured: &str) -> String {
 pub(crate) fn named_control(hit: &str) -> bool {
     hit.rsplit_once(' ').is_some_and(|(control, name)| {
         (name.eq_ignore_ascii_case("kova") || name.eq_ignore_ascii_case("cova"))
-            && NAMED_CONTROLS.contains(&control)
+            && NAMED_CONTROLS.iter().any(|c| c.eq_ignore_ascii_case(control))
     })
+}
+
+// STT can return a full phrase before the streaming spotter has seen enough
+// trailing blanks. Only use configured named controls, never a generic stop.
+pub fn dismissal_suffix<'a>(text: &'a str, configured: &str) -> Option<(&'a str, String)> {
+    configured.split([',', ';', '\n']).map(str::trim).filter(|s| named_control(s))
+        .find_map(|phrase| {
+            let (control, _) = phrase.rsplit_once(' ')?;
+            let variants = format!("{control} Kova,{control} Cova");
+            kova_core::dictation_text::phrase_suffix(text, &variants)
+                .map(|body| (body, phrase.to_owned()))
+        })
 }
 
 // A retry can land in the same capture as the first dismissal. Consume
@@ -62,6 +70,29 @@ fn dismissal_sequence(mut words: &[&str]) -> bool {
 }
 
 pub fn spoken_ending(text: &str, whole: bool) -> Option<Ending<'_>> {
+    configured_ending(text, whole, "I'm done Kova")
+}
+
+pub(crate) fn finish_keywords(configured: &str) -> String {
+    let mut list = Vec::new();
+    for phrase in configured.split([',', ';', '\n']).map(str::trim).filter(|p| !p.is_empty()) {
+        list.push(phrase.replace('’', "'"));
+        if phrase.replace('’', "'").eq_ignore_ascii_case("I'm done Kova") {
+            list.extend(["I am done Kova", "I'm done Cova", "I am done Cova"].map(String::from));
+        }
+    }
+    list.join(",")
+}
+
+pub fn configured_ending<'a>(text: &'a str, whole: bool, configured: &str) -> Option<Ending<'a>> {
+    parse_ending(text, whole, configured, false)
+}
+
+pub fn explicit_finish<'a>(text: &'a str, configured: &str) -> Option<Ending<'a>> {
+    parse_ending(text, true, configured, true)
+}
+
+fn parse_ending<'a>(text: &'a str, whole: bool, configured: &str, explicit_only: bool) -> Option<Ending<'a>> {
     let mut words = Vec::new();
     let mut offsets = Vec::new();
     let mut tail = text.trim_start();
@@ -75,6 +106,14 @@ pub fn spoken_ending(text: &str, whole: bool) -> Option<Ending<'_>> {
         );
     }
     let tokens = words.iter().map(String::as_str).collect::<Vec<_>>();
+    let explicit = finish_keywords(configured).split(',').filter_map(|phrase| {
+        let expected = phrase.split_whitespace().map(|word| {
+            word.trim_matches(|c: char| !c.is_alphanumeric()).to_ascii_lowercase()
+        }).collect::<Vec<_>>();
+        let start = tokens.len().checked_sub(expected.len())?;
+        (!expected.is_empty() && tokens[start..] == expected).then_some(start)
+    }).min();
+    if explicit_only && explicit.is_none() { return None; }
     let mut rest = tokens.as_slice();
     loop {
         match rest {
@@ -83,15 +122,21 @@ pub fn spoken_ending(text: &str, whole: bool) -> Option<Ending<'_>> {
             _ => break,
         }
     }
-    let mut prefix = match rest {
-        [before @ .., "stop", "listening"] => before,
-        [before @ .., "i", "am", "done" | "finished"]
-        | [before @ .., "i'm" | "im", "done" | "finished"]
-        | [before @ .., "that's" | "thats", "all" | "it"]
-        | [before @ .., "that", "is", "all" | "it"] => before,
-        _ => rest,
+    let mut prefix = if let Some(start) = explicit {
+        &tokens[..start]
+    } else {
+        match rest {
+            [.., "i'm" | "im", "done"] | [.., "i", "am", "done"]
+                if matches!(tokens.get(rest.len()), Some(&"kova" | &"cova")) => return None,
+            [before @ .., "stop", "listening"] => before,
+            [before @ .., "i", "am", "done" | "finished"]
+            | [before @ .., "i'm" | "im", "done" | "finished"]
+            | [before @ .., "that's" | "thats", "all" | "it"]
+            | [before @ .., "that", "is", "all" | "it"] => before,
+            _ => rest,
+        }
     };
-    let finished = prefix.len() != rest.len();
+    let finished = explicit.is_some() || prefix.len() != rest.len();
     if finished {
         loop {
             prefix = match prefix {
@@ -150,9 +195,19 @@ pub fn spoken_ending(text: &str, whole: bool) -> Option<Ending<'_>> {
         "tell" | "text" | "message" | "email" | "send" | "write" | "type" | "quote"
         | "translate" | "repeat" | "say" | "saying" | "said" | "explain" | "ask"
     ));
+    // "Tell me ..." addresses the assistant, while "Tell Sam I'm done"
+    // can be the entire message. Keep the older unnamed endings conservative.
+    let addressed = explicit.is_some() && prefix.windows(2).any(|pair| {
+        matches!(pair, ["tell" | "show" | "write" | "send" | "give", "me"])
+    });
+    let mentioned = (relaying && !addressed && !matches!(tokens.get(prefix.len()), Some(&"ok" | &"okay" | &"alright")))
+        || (!request.ends_with(['.', '!', '?']) && if explicit.is_some() {
+            matches!(*prefix.last()?, "say" | "says" | "said" | "phrase" | "words" | "quote" | "repeat" | "translate" | "saying")
+        } else {
+            MENTIONS.contains(prefix.last()?)
+        });
     if request.ends_with(['"', '\'', '“', '‘', '`'])
-        || (relaying && !matches!(rest.get(prefix.len()), Some(&"ok" | &"okay" | &"alright")))
-        || (!request.ends_with(['.', '!', '?']) && MENTIONS.contains(prefix.last()?))
+        || mentioned
         || text[offsets[prefix.len()]..].starts_with(['"', '\'', '“', '‘', '`'])
         || text
             .trim_end_matches(['.', '!', '?'])
@@ -166,6 +221,25 @@ pub fn spoken_ending(text: &str, whole: bool) -> Option<Ending<'_>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn explicit_finish_is_configurable_and_preserves_mentions() {
+        for text in ["What time is it? I’m done, Kova.", "What time is it? I am done Cova!"] {
+            assert_eq!(spoken_ending(text, true), Some(Ending::Send("What time is it?")));
+            assert_eq!(configured_ending(text, true, ""), None);
+        }
+        assert_eq!(configured_ending("Check it. Your turn!", true, "all set, your turn"),
+            Some(Ending::Send("Check it.")));
+        assert_eq!(spoken_ending("I'm done Kova", true), Some(Ending::Dismiss));
+        assert_eq!(spoken_ending("Tell Sam I'm ready. I'm done Kova", true),
+            Some(Ending::Send("Tell Sam I'm ready.")));
+        assert_eq!(spoken_ending("Tell me the time I'm done Kova", true),
+            Some(Ending::Send("Tell me the time")));
+        for text in ["Tell Sam I'm done Kova", "Say I'm done Kova", "Quote \"I'm done Kova\"", "I'm done cooking",
+            "What time is it? I'm done Nova", "I'm done Kova and another thing"] {
+            assert_eq!(spoken_ending(text, true), None, "{text}");
+        }
+    }
 
     #[test]
     fn weather_request_and_dismissal_retries_from_live_capture() {
@@ -197,10 +271,24 @@ mod tests {
     }
 
     #[test]
+    fn named_fallback_respects_the_enabled_list() {
+        let list = "Stop Kova, Go away Kova, Quiet";
+        assert_eq!(dismissal_suffix("Draft. Go away, Cova!", list).unwrap().0, "Draft.");
+        for phrase in ["Quiet", "Stop dictation", "Stop coffee", "Stop Kova tomorrow"] {
+            assert!(dismissal_suffix(phrase, list).is_none());
+        }
+        assert!(dismissal_suffix("Stop Kova", "").is_none());
+    }
+
+    #[test]
     fn trailing_name_controls_require_a_configured_bare_wake_name() {
         assert_eq!(wake_keywords("Hey Kova"), "Hey Kova");
         assert!(wake_keywords("Kova, Cova").contains("Go away Cova"));
         assert!(named_control("Stop Kova"));
+        assert!(named_control("go away KOVA"));
+        for old in ["Cancel", "Quiet", "Stop talking", "Dismiss Kova", "I am done Kova"] {
+            assert!(!named_control(old));
+        }
         assert!(!named_control("Hey Kova"));
         assert!(!named_control("Kova"));
     }

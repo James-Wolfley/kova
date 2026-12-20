@@ -55,4 +55,6 @@ pub use tts::{
     SpeakRequest, StreamingAudioDecoder, StreamingOutputNormalizer, TtsEngine, parse_wav_bytes,
     read_wav_mono_f32, resample_linear, write_wav_mono_f32,
 };
+#[cfg(feature = "onnx")]
+mod commands;
 mod dictation;

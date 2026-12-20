@@ -63,6 +63,7 @@ const PORTABLE: &[(&str, &[&str])] = &[
         &[
             "wake_phrases",
             "stop_phrases",
+            "finish_phrases",
             "wake_threshold",
             "kws_threshold",
             "cue_enabled",
@@ -319,6 +320,7 @@ fn apply_preferences(
     s.tts_inputs_synced = false;
     s.address_phrases_synced = false;
     s.stop_phrases_synced = false;
+    s.finish_phrases_synced = false;
     s.wake_phrases_synced = false;
     let installed = Package::restore_all(&config, skills)?;
     s.cmd_tx
@@ -2037,9 +2039,11 @@ mod tests {
         cfg.tts.remote_base_url = "https://secret@example.org".into();
         cfg.ambient.openai_base_url = "https://secret@example.org".into();
         cfg.panel.text_scale = 1.25;
+        cfg.voice.finish_phrases = "Wrap up now".into();
         let mut portable = json!({});
         transfer(&mut portable, &serde_json::to_value(cfg).unwrap(), None);
         assert_eq!(portable["panel"]["text_scale"], 1.25);
+        assert_eq!(portable["voice"]["finish_phrases"], "Wrap up now");
         assert!(!portable.to_string().contains("secret"));
         assert!(portable.get("brain").is_none());
         assert!(portable.get("connections").is_none());
@@ -2051,5 +2055,8 @@ mod tests {
         );
         assert_eq!(dest["panel"]["text_scale"], 1.5);
         assert!(dest["brain"]["session_id"].is_null());
+        let defaults = serde_json::to_value(KovaConfig::default()).unwrap();
+        transfer(&mut dest, &defaults, Some("voice"));
+        assert_eq!(dest["voice"]["finish_phrases"], "I'm done Kova");
     }
 }

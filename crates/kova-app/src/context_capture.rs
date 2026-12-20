@@ -27,6 +27,93 @@ pub struct CaptureIntent {
     pub clipboard: bool,
 }
 
+const NEGATED_PHRASES: &[&str] = &[
+    "don't",
+    "dont",
+    "do not",
+    "never",
+    "without",
+    "stop",
+    "tell it",
+    "tell the agent",
+    "tell that session",
+    "send this to",
+    "forward this to",
+];
+
+const SCREEN_CAPTURE_PHRASES: &[&str] = &[
+    "look at my screen",
+    "look at the screen",
+    "look at this screen",
+    "what's on my screen",
+    "whats on my screen",
+    "what is on my screen",
+    "see my screen",
+    "check my screen",
+    "read my screen",
+    "show me on the screen",
+    "take a screenshot",
+    "grab a screenshot",
+    "capture my screen",
+    "screenshot my screen",
+    "look at my monitor",
+    "what's on my monitor",
+];
+
+const CLIPBOARD_CAPTURE_PHRASES: &[&str] = &[
+    "look at my clipboard",
+    "read my clipboard",
+    "check my clipboard",
+    "what's on my clipboard",
+    "what is on my clipboard",
+    "what's in my clipboard",
+    "read the clipboard",
+    "from my clipboard",
+    "from the clipboard",
+    "summarize my clipboard",
+    "what i copied",
+    "what i just copied",
+    "check this link i copied",
+    "check my paste",
+];
+
+// "look at my screenshot" may refer to an image already in the conversation or
+// a file the user meant to attach. It must never silently authorize a capture.
+const EXISTING_SCREENSHOT_PHRASES: &[&str] = &[
+    "look at my screenshot",
+    "look at the screenshot",
+    "look at this screenshot",
+    "check my screenshot",
+    "check the screenshot",
+    "read my screenshot",
+    "see my screenshot",
+    "what's on my screenshot",
+    "what is on my screenshot",
+    "what's in my screenshot",
+    "what is in my screenshot",
+];
+
+fn normalized_phrase(text: &str) -> String {
+    let words = text
+        .to_lowercase()
+        .replace('’', "'")
+        .split(|c: char| !c.is_alphanumeric() && c != '\'')
+        .filter(|word| !word.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    format!(" {words} ").replace(" screen shot ", " screenshot ")
+}
+
+fn has_any_phrase(phrase: &str, patterns: &[&str]) -> bool {
+    patterns
+        .iter()
+        .any(|pattern| phrase.contains(&format!(" {pattern} ")))
+}
+
+fn is_negated_phrase(phrase: &str) -> bool {
+    has_any_phrase(phrase, NEGATED_PHRASES)
+}
+
 impl CaptureIntent {
     pub fn intersect(self, other: Self) -> Self {
         Self {
@@ -36,67 +123,21 @@ impl CaptureIntent {
     }
 
     pub fn from_text(text: &str) -> Self {
-        let words = text
-            .to_lowercase()
-            .replace('’', "'")
-            .split(|c: char| !c.is_alphanumeric() && c != '\'')
-            .filter(|word| !word.is_empty())
-            .collect::<Vec<_>>()
-            .join(" ");
-        let phrase = format!(" {words} ");
-        let has = |patterns: &[&str]| patterns.iter().any(|p| phrase.contains(&format!(" {p} ")));
+        let phrase = normalized_phrase(text);
         // Prefer asking for an attachment over guessing from a negated or relayed request.
-        if has(&[
-            "don't",
-            "dont",
-            "do not",
-            "never",
-            "without",
-            "stop",
-            "tell it",
-            "tell the agent",
-            "tell that session",
-            "send this to",
-            "forward this to",
-        ]) {
+        if is_negated_phrase(&phrase) {
             return Self::default();
         }
         Self {
-            screen: has(&[
-                "look at my screen",
-                "look at the screen",
-                "look at this screen",
-                "what's on my screen",
-                "whats on my screen",
-                "what is on my screen",
-                "see my screen",
-                "check my screen",
-                "read my screen",
-                "show me on the screen",
-                "take a screenshot",
-                "grab a screenshot",
-                "capture my screen",
-                "screenshot my screen",
-                "look at my monitor",
-                "what's on my monitor",
-            ]),
-            clipboard: has(&[
-                "look at my clipboard",
-                "read my clipboard",
-                "check my clipboard",
-                "what's on my clipboard",
-                "what is on my clipboard",
-                "what's in my clipboard",
-                "read the clipboard",
-                "from my clipboard",
-                "from the clipboard",
-                "summarize my clipboard",
-                "what i copied",
-                "what i just copied",
-                "check this link i copied",
-                "check my paste",
-            ]),
+            screen: has_any_phrase(&phrase, SCREEN_CAPTURE_PHRASES),
+            clipboard: has_any_phrase(&phrase, CLIPBOARD_CAPTURE_PHRASES),
         }
+    }
+
+    pub fn refers_to_existing_screenshot(text: &str) -> bool {
+        let phrase = normalized_phrase(text);
+        !is_negated_phrase(&phrase)
+            && has_any_phrase(&phrase, EXISTING_SCREENSHOT_PHRASES)
     }
 }
 
@@ -117,6 +158,29 @@ fn capture_intent_requires_a_request_in_the_current_and_selected_speech() {
         CaptureIntent::from_text("Tell that session to take a screenshot."),
         CaptureIntent::default()
     );
+}
+
+#[test]
+fn screen_shot_variant_captures_but_an_existing_screenshot_does_not() {
+    assert!(CaptureIntent::from_text("Kova, take a screen shot.").screen);
+    assert!(!CaptureIntent::from_text("Kova, take a screenshot.").clipboard);
+
+    let reference = "Kova, look at my screenshot.";
+    assert!(!CaptureIntent::from_text(reference).screen);
+    assert!(!CaptureIntent::from_text("Look at my screen shot.").screen);
+    assert!(CaptureIntent::refers_to_existing_screenshot(reference));
+    assert!(CaptureIntent::refers_to_existing_screenshot(
+        "What's in my screenshot?"
+    ));
+    assert!(!CaptureIntent::refers_to_existing_screenshot(
+        "Don't look at my screenshot."
+    ));
+    assert!(!CaptureIntent::refers_to_existing_screenshot(
+        "Take a screenshot."
+    ));
+    assert!(!CaptureIntent::refers_to_existing_screenshot(
+        "Look at my screen."
+    ));
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -235,31 +235,7 @@ impl OpenCodeClient {
             .data
             .into_iter()
             .filter(|m| m.enabled.unwrap_or(true))
-            .filter_map(|m| {
-                let provider_id = m.provider_id?;
-                let model_id = m.id;
-                let name = m
-                    .name
-                    .unwrap_or_else(|| format!("{provider_id}/{model_id}"));
-                let variants = m
-                    .variants
-                    .into_iter()
-                    .map(|v| v.id)
-                    .filter(|v| ModelRef::accepts_variant(&provider_id, &model_id, v))
-                    .collect();
-                let (context_limit, input_limit) = m
-                    .limit
-                    .map(|l| (l.context, l.input))
-                    .unwrap_or((None, None));
-                Some(InventoryModel {
-                    provider_id,
-                    model_id,
-                    name,
-                    variants,
-                    context_limit,
-                    input_limit,
-                })
-            })
+            .filter_map(WireModel::into_inventory)
             .collect())
     }
 
@@ -894,6 +870,47 @@ struct WireModel {
     variants: Vec<WireVariant>,
     #[serde(default)]
     limit: Option<WireModelLimit>,
+    #[serde(default)]
+    capabilities: Option<WireModelCapabilities>,
+}
+
+impl WireModel {
+    fn into_inventory(self) -> Option<InventoryModel> {
+        let provider_id = self.provider_id?;
+        let model_id = self.id;
+        let name = self
+            .name
+            .unwrap_or_else(|| format!("{provider_id}/{model_id}"));
+        let variants = self
+            .variants
+            .into_iter()
+            .map(|v| v.id)
+            .filter(|v| ModelRef::accepts_variant(&provider_id, &model_id, v))
+            .collect();
+        let (context_limit, input_limit) = self
+            .limit
+            .map(|l| (l.context, l.input))
+            .unwrap_or((None, None));
+        let input_capabilities = self
+            .capabilities
+            .map(|capabilities| capabilities.input)
+            .unwrap_or_default();
+        Some(InventoryModel {
+            provider_id,
+            model_id,
+            name,
+            variants,
+            context_limit,
+            input_limit,
+            input_capabilities,
+        })
+    }
+}
+
+#[derive(Deserialize)]
+struct WireModelCapabilities {
+    #[serde(default)]
+    input: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -956,8 +973,46 @@ struct WireModelRef {
 
 #[cfg(test)]
 mod tests {
-    use super::OpenCodeClient;
+    use super::{OpenCodeClient, WireModel};
     use serde_json::json;
+
+    #[test]
+    fn v2_model_inventory_preserves_explicit_input_capabilities() {
+        let image_model: WireModel = serde_json::from_value(json!({
+            "id": "vision",
+            "providerID": "provider",
+            "name": "Vision",
+            "capabilities": { "input": ["text", "image"], "output": ["text"] }
+        }))
+        .unwrap();
+        let image_model = image_model.into_inventory().unwrap();
+        assert!(image_model.supports_image_input());
+
+        let missing_capabilities: WireModel = serde_json::from_value(json!({
+            "id": "text-only",
+            "providerID": "provider"
+        }))
+        .unwrap();
+        assert!(
+            !missing_capabilities
+                .into_inventory()
+                .unwrap()
+                .supports_image_input()
+        );
+
+        let other_input: WireModel = serde_json::from_value(json!({
+            "id": "files",
+            "providerID": "provider",
+            "capabilities": { "input": ["text", "file"] }
+        }))
+        .unwrap();
+        assert!(
+            !other_input
+                .into_inventory()
+                .unwrap()
+                .supports_image_input()
+        );
+    }
 
     #[tokio::test]
     async fn brain_turn_control_routes_and_envelopes() {

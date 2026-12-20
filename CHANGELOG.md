@@ -4,6 +4,32 @@ This changelog tracks changes after [v0.1.0](https://github.com/James-Wolfley/ko
 
 ## Unreleased
 
+## [0.4.0](https://github.com/James-Wolfley/kova/releases/tag/v0.4.0) · Dev · 2026-12-20
+
+- Say "I'm done Kova" to submit a voice request without waiting for silence. Kova keeps the phrase in reported speech like "Tell Sam I'm done Kova". You can change the phrase or clear it in settings.
+
+- Kova checks spoken dictation commands while you pause. Keep talking within 700 milliseconds to retract "paste and send".
+
+- Read replies and follow Kova's progress while dictating in the same panel. Replies arrive silently during dictation. Finish or cancel the draft separately.
+- Click a long question to expand it. Scroll up to read earlier messages and select the new message count to return to incoming replies. At the bottom, replies appear one at a time.
+
+- Long dictation segments no longer cut off a spoken command at the buffer boundary.
+
+- Automatic paste now puts your signature on a new line when you turn off the same-line setting.
+
+- "Scratch that" deletes the previous sentence even when Kova transcribes the command and surrounding sentences together.
+
+- Dismissing Kova also silences replies that were just about to start playing.
+
+- Kova listens for the final syllable in "Go away Kova" with a separate keyword score. Wake sensitivity and voice matching stay unchanged.
+
+- Say "Stop Kova" or "Go away Kova" to silence Kova and clear the overlay, even during dictation. Any available draft stays in Dictation without pasting or sending. The default list now contains just these two phrases.
+
+- Kova keeps more of the beginning of a wake phrase after quiet pauses and checks more possible pronunciations to reduce missed wakes.
+- Kova disables subagents for the Brain. Project sessions keep their own permissions.
+- Kova checks whether the active Brain model can see images before taking a screenshot. If it can't, Kova explains why in chat and the overlay. "Take a screen shot" now works too.
+- Starting a project creates an empty folder under `~/Projects`, opens an OpenCode session and checks its lead model. Kova sends a first task only when requested. The project handles Git and setup.
+
 ## [0.3.1](https://github.com/James-Wolfley/kova/releases/tag/v0.3.1) · Dev · 2026-12-19
 
 - When a model rejects a request, the overlay and chat suggest starting a new conversation before trying again.

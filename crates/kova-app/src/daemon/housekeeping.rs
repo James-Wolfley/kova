@@ -4,7 +4,7 @@ use kova_core::memory::{MemoryPolicy, MemoryView};
 
 #[derive(Default)]
 pub(super) struct Schedule {
-    pending: bool,
+    pub(super) pending: bool,
     completed: usize,
     activity: Option<Instant>,
     attempted: bool,

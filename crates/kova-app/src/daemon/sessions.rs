@@ -168,6 +168,7 @@ impl DaemonCore {
 
     pub(super) async fn session_action(&self, action: &str, args: Value) -> Result<Value> {
         match action {
+            "start_project" => return self.start_project(&args).await,
             "search_sessions" => return self.find_sessions(&args).await,
             "attach_session" | "inspect_session" => {
                 let cid = field(&args, "connection")?;

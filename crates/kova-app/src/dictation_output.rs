@@ -14,6 +14,7 @@ pub fn deliver(
     original: Option<&str>,
     keep: bool,
     submit: bool,
+    signature_break: Option<usize>,
 ) -> Result<&'static str, String> {
     if text.trim().is_empty() || text.contains('\0') {
         return Err("No usable dictation to copy.".into());
@@ -46,7 +47,7 @@ pub fn deliver(
             == Some(text)
     };
     let mut sent = false;
-    let status = after_copy(text, paste, original, |id| {
+    let status = after_copy(text, signature_break, paste, original, |id| {
         // Don't send a paste shortcut if another app has replaced our text.
         sent = unchanged() && platform::shortcut(id, false);
         sent
@@ -74,6 +75,7 @@ pub fn deliver(
 
 fn after_copy(
     text: &str,
+    signature_break: Option<usize>,
     paste: bool,
     original: Option<&str>,
     send: impl FnOnce(&str) -> bool,
@@ -81,11 +83,13 @@ fn after_copy(
     if !paste {
         return COPIED;
     }
-    // Terminals can also be embedded in otherwise ordinary editors. Never
-    // automatically paste a command terminator, escape sequence or other control.
+    // Only Kova's own separator may pass. Never infer it from a matching suffix.
     if text
-        .chars()
-        .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
+        .char_indices()
+        .any(|(i, c)| {
+            (c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
+                && !(c == '\n' && Some(i) == signature_break && i > 0 && i + 1 < text.len())
+        })
     {
         return MANUAL;
     }
@@ -322,8 +326,8 @@ mod tests {
     #[test]
     fn copy_only_or_unsafe_text_never_sends_keys() {
         let never = |_: &str| -> bool { panic!("unexpected paste") };
-        assert_eq!(after_copy("hello", false, Some("1"), never), COPIED);
-        assert_eq!(after_copy("hello", true, None, never), MANUAL);
+        assert_eq!(after_copy("hello", None, false, Some("1"), never), COPIED);
+        assert_eq!(after_copy("hello", None, true, None, never), MANUAL);
         for text in [
             "cmd\n",
             "cmd\r",
@@ -332,15 +336,31 @@ mod tests {
             "a\u{2028}b",
             "\u{2029}",
         ] {
-            assert_eq!(after_copy(text, true, Some("1"), never), MANUAL);
+            assert_eq!(after_copy(text, None, true, Some("1"), never), MANUAL);
+        }
+        for text in ["a\nb\nc", "a\rb", "a\n", "a\nb\t", "a\nb\u{2029}"] {
+            assert_eq!(after_copy(text, Some(1), true, Some("1"), never), MANUAL);
+        }
+    }
+
+    #[test]
+    fn signed_messages_are_eligible_in_desktop_editors() {
+        for class in ["ai.opencode.desktop", "firefox", "brave-browser", "discord", "org.gnome.TextEditor"] {
+            assert!(eligible(class));
+            let target = "hypr:0x123";
+            let paste = |id: &str| id == target;
+            let signed = "Hello.\nDictated with Kova";
+            assert_eq!(after_copy(signed, None, true, Some(target), paste), MANUAL);
+            assert!(after_copy(signed, Some(6), true, Some(target), paste).contains("sent"));
+            assert!(after_copy("Hello. Dictated with Kova", None, true, Some(target), paste).contains("sent"));
         }
     }
 
     #[test]
     fn paste_requires_the_original_window() {
         let send = |id: &str| id == "2";
-        assert_eq!(after_copy("hello", true, Some("1"), send), MANUAL);
-        assert!(after_copy("café", true, Some("2"), send).contains("sent"));
+        assert_eq!(after_copy("hello", None, true, Some("1"), send), MANUAL);
+        assert!(after_copy("café", None, true, Some("2"), send).contains("sent"));
     }
 
     #[test]

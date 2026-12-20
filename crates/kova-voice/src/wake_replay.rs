@@ -27,6 +27,7 @@ struct Clip {
 
 pub(crate) struct Replay {
     audio: VecDeque<f32>,
+    voice_rejections: VecDeque<usize>,
     tx: SyncSender<Clip>,
 }
 
@@ -51,18 +52,32 @@ impl Replay {
         });
         Self {
             audio: VecDeque::with_capacity(SAMPLES),
+            voice_rejections: VecDeque::new(),
             tx,
         }
     }
 
     pub fn clear(&mut self) {
         self.audio.clear();
+        self.voice_rejections.clear();
+    }
+
+    pub fn voice_rejected(&mut self) {
+        if !self.audio.is_empty() {
+            self.voice_rejections.push_back(self.audio.len());
+        }
     }
 
     pub fn push(&mut self, samples: &[f32]) {
         let samples = &samples[samples.len().saturating_sub(SAMPLES)..];
-        self.audio
-            .drain(..(self.audio.len() + samples.len()).saturating_sub(SAMPLES));
+        let dropped = (self.audio.len() + samples.len()).saturating_sub(SAMPLES);
+        self.audio.drain(..dropped);
+        if dropped > 0 {
+            self.voice_rejections.retain_mut(|end| {
+                *end = end.saturating_sub(dropped);
+                *end > 0
+            });
+        }
         self.audio.extend(samples);
     }
 
@@ -84,6 +99,7 @@ impl Replay {
             metadata: serde_json::json!({
                 "unix_ms": time, "hit": hit, "phrases": phrases, "engine": voice.wake_engine,
                 "threshold": voice.kws_threshold, "score": voice.kws_score,
+                "voice_rejection_offsets_ms": self.voice_rejections.drain(..).map(|n| n / 16).collect::<Vec<_>>(),
                 "echo_cancel_requested": voice.echo_cancel, "device": voice.input_device,
                 "sample_rate": 16000, "stage": "before wake gain", "stt_model": voice.stt_model,
             }),
@@ -166,7 +182,7 @@ fn clip_writes_audio_and_cpu_transcript() {
     let (rate, samples) = crate::tts::read_wav_mono_f32(Path::new(&path)).unwrap();
     let samples = crate::tts::resample_linear(&samples, rate, 16000);
     let (tx, rx) = mpsc::sync_channel(1);
-    let mut replay = Replay { audio: VecDeque::new(), tx };
+    let mut replay = Replay { audio: VecDeque::new(), voice_rejections: VecDeque::new(), tx };
     replay.push(&samples);
     replay.save("Hey Kova", &KovaConfig::default(), "Hey Kova");
     let clip = rx.recv().unwrap();
@@ -208,16 +224,23 @@ fn only_the_recent_uninterrupted_window_is_saved() {
     let (tx, rx) = mpsc::sync_channel(1);
     let mut replay = Replay {
         audio: VecDeque::new(),
+        voice_rejections: VecDeque::new(),
         tx,
     };
     replay.push(&vec![0.1; SAMPLES]);
+    replay.voice_rejected();
     replay.push(&[0.2; 80]);
+    assert_eq!(replay.voice_rejections, [SAMPLES - 80]);
     assert_eq!(replay.audio.len(), SAMPLES);
     assert_eq!(replay.audio.back(), Some(&0.2));
     assert!(rx.try_recv().is_err());
     replay.clear();
     replay.push(&[0.3; 160]);
+    replay.voice_rejected();
     replay.save("Hey Kova", &KovaConfig::default(), "Hey Kova");
-    assert_eq!(rx.recv().unwrap().audio, [0.3; 160]);
+    let clip = rx.recv().unwrap();
+    assert_eq!(clip.audio, [0.3; 160]);
+    assert_eq!(clip.metadata["voice_rejection_offsets_ms"], serde_json::json!([10]));
+    assert!(replay.voice_rejections.is_empty());
     assert!(replay.audio.is_empty());
 }

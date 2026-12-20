@@ -90,6 +90,7 @@ pub struct UiState {
     pub brain_dir: TextEdit,
     pub wake_phrases: TextEdit,
     pub stop_phrases: TextEdit,
+    pub finish_phrases: TextEdit,
     pub wake_model_path: TextEdit,
     pub address_phrases: TextEdit,
     pub gate_base_url: TextEdit,
@@ -111,6 +112,7 @@ pub struct UiState {
     pub brain_dir_synced: bool,
     pub wake_phrases_synced: bool,
     pub stop_phrases_synced: bool,
+    pub finish_phrases_synced: bool,
     pub wake_path_synced: bool,
     pub address_phrases_synced: bool,
     pub gate_url_synced: bool,
@@ -171,6 +173,7 @@ impl Default for UiState {
         let brain_dir = snap.config.brain.project_dir.to_string_lossy().into_owned();
         let wake_phrases = snap.config.voice.wake_phrases.clone();
         let stop_phrases = snap.config.voice.stop_phrases.clone();
+        let finish_phrases = snap.config.voice.finish_phrases.clone();
         let wake_path = snap
             .config
             .voice
@@ -223,6 +226,7 @@ impl Default for UiState {
             brain_dir: TextEdit::new(brain_dir),
             wake_phrases: TextEdit::new(wake_phrases),
             stop_phrases: TextEdit::new(stop_phrases),
+            finish_phrases: TextEdit::new(finish_phrases),
             wake_model_path: TextEdit::new(wake_path),
             address_phrases: TextEdit::new(address_phrases),
             gate_base_url: TextEdit::new(gate_url),
@@ -244,6 +248,7 @@ impl Default for UiState {
             brain_dir_synced: false,
             wake_phrases_synced: false,
             stop_phrases_synced: false,
+            finish_phrases_synced: false,
             wake_path_synced: false,
             address_phrases_synced: false,
             gate_url_synced: false,
@@ -397,6 +402,7 @@ impl UiState {
         };
         sync(&mut self.wake_phrases, &previous.voice.wake_phrases, &snap.config.voice.wake_phrases);
         sync(&mut self.stop_phrases, &previous.voice.stop_phrases, &snap.config.voice.stop_phrases);
+        sync(&mut self.finish_phrases, &previous.voice.finish_phrases, &snap.config.voice.finish_phrases);
         sync(&mut self.wake_model_path, &previous.voice.wake_word_model.to_string_lossy(), &snap.config.voice.wake_word_model.to_string_lossy());
         let (a,b) = (&previous.ambient, &snap.config.ambient);
         sync(&mut self.address_phrases, &a.address_phrases, &b.address_phrases);
@@ -418,6 +424,10 @@ impl UiState {
         if !self.stop_phrases_synced {
             self.stop_phrases = TextEdit::new(&snap.config.voice.stop_phrases);
             self.stop_phrases_synced = true;
+        }
+        if !self.finish_phrases_synced {
+            self.finish_phrases = TextEdit::new(&snap.config.voice.finish_phrases);
+            self.finish_phrases_synced = true;
         }
         if !self.wake_path_synced {
             self.wake_model_path =
@@ -2402,7 +2412,7 @@ fn overlay_page(state: &UiState, k: &Kit, overlays: &mut Vec<El>, mut page: El) 
         vec![setting_row("Opacity",&format!("Background opacity: {opacity_pct}%"),slider(state,"opacity",ov.opacity,0.25,1.,0.05,|cfg,v|cfg.overlay.opacity=v,k),k),
             setting_row(
                 "Overlay width",
-                &format!("Chat card width: {width_px} px (300 – 760 px)."),
+                &format!("Base width: {width_px} px. Long replies and dictation can widen the panel."),
                 row()
                     .gap(6.0)
                     .center_y()
@@ -2436,8 +2446,8 @@ fn overlay_page(state: &UiState, k: &Kit, overlays: &mut Vec<El>, mut page: El) 
                 k,
             ),
             setting_row(
-                "Messages per turn",
-                "The overlay fits the latest interaction. Scroll up for earlier messages.",
+                "Messages in view",
+                "Sets how many recent messages size the panel. Scroll up to read earlier messages.",
                 row()
                     .gap(6.0)
                     .center_y()
@@ -4482,7 +4492,7 @@ fn ambient_page(state: &UiState, k: &Kit, overlays: &mut Vec<El>, mut page: El) 
                 .color(k.c.text_base),
         )
         .child(
-            text("Separate playback stop phrases with commas. After a wake-word request, say “I’m done” or “stop listening” to send it early. Said alone, either dismisses the overlay.")
+            text("Stop Kova and Go away Kova dismiss the overlay and stop capture, including dictation, without pasting. Other comma-separated phrases work during playback only.")
                 .font(k.ty.caption())
                 .color(k.c.text_muted)
                 .wrap(),
@@ -4493,7 +4503,7 @@ fn ambient_page(state: &UiState, k: &Kit, overlays: &mut Vec<El>, mut page: El) 
                 .gap(8.0)
                 .child(
                     TextInput::new(&state.stop_phrases)
-                        .placeholder("Stop Kova, Kova stop, Stop talking, Shut up, Quiet, Cancel")
+                        .placeholder("Stop Kova, Go away Kova")
                         .on_edit(|s: &mut UiState| &mut s.stop_phrases)
                         .build(k)
                         .grow(1.0),
@@ -4507,6 +4517,45 @@ fn ambient_page(state: &UiState, k: &Kit, overlays: &mut Vec<El>, mut page: El) 
                             s.send(ControlRequest::UpdateConfig { config: next });
                         })
                         .build(k),
+                ),
+        );
+
+    let finish_phrases_row = col()
+        .w_full()
+        .gap(6.0)
+        .child(
+            text("Finish phrases")
+                .font(k.ty.ui_medium)
+                .color(k.c.text_base),
+        )
+        .child(
+            text("Assistant mode only. Comma-separated phrases, such as I'm done Kova, that immediately submit your preceding request without waiting for silence. Leave empty to disable this shortcut.")
+                .font(k.ty.caption())
+                .color(k.c.text_muted)
+                .wrap(),
+        )
+        .child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .child(
+                    TextInput::new(&state.finish_phrases)
+                        .placeholder("I'm done Kova")
+                        .on_edit(|s: &mut UiState| &mut s.finish_phrases)
+                        .build(k)
+                        .key("finish-phrases-input")
+                        .grow(1.0),
+                )
+                .child(
+                    Button::new("Save")
+                        .variant(ButtonVariant::Neutral)
+                        .on_press(|s: &mut UiState| {
+                            let mut next = s.snapshot.config.clone();
+                            next.voice.finish_phrases = s.finish_phrases.text.trim().to_string();
+                            s.send(ControlRequest::UpdateConfig { config: next });
+                        })
+                        .build(k)
+                        .key("save-finish-phrases"),
                 ),
         );
 
@@ -4560,6 +4609,7 @@ fn ambient_page(state: &UiState, k: &Kit, overlays: &mut Vec<El>, mut page: El) 
         ));
     }
     conversation.push(stop_phrases_row);
+    conversation.push(finish_phrases_row);
     page = page.child(section_card("Conversation", conversation, k));
     const ENROLL_SCRIPTS: &[&str] = &[
         "Hey Kova, can you check on my current project and tell me what's running?",
@@ -6072,6 +6122,7 @@ fn preview_state(page: NavPage) -> UiState {
                     variants: vec!["low".into(), "medium".into(), "high".into(), "max".into()],
                     context_limit: Some(200_000),
                     input_limit: Some(180_000),
+                    input_capabilities: vec![],
                 },
                 InventoryModel {
                     provider_id: "openai".into(),
@@ -6080,6 +6131,7 @@ fn preview_state(page: NavPage) -> UiState {
                     variants: vec!["low".into(), "medium".into(), "high".into(), "xhigh".into()],
                     context_limit: Some(262_144),
                     input_limit: Some(245_760),
+                    input_capabilities: vec![],
                 },
             ],
         },
@@ -7105,6 +7157,33 @@ mod tests {
             rt.frame(0.2);
             assert!(rt.find("chat-revert-pending").is_none());
             assert!(rt.find("chat-undo-revert").is_none());
+        }
+    }
+
+    #[test]
+    fn finish_phrases_are_assistant_only_shortcuts_and_can_be_empty() {
+        for (input, expected) in [("  I'm done Kova, wrap up  ", "I'm done Kova, wrap up"), ("   ", "")] {
+            let mut state = preview_state(NavPage::Ambient);
+            state.stop_phrases = TextEdit::new("Stop Kova, Go away Kova");
+            state.finish_phrases = TextEdit::new(input);
+            let (tx, rx) = std_mpsc::channel();
+            state.cmd_tx = Some(tx);
+            let mut rt = rune::Runtime::new(state, view, (980., 4000.), rune::Env::new(false, 1.));
+            rt.frame(0.);
+            let copy = rendered_text(&rt);
+            assert!(copy.contains("Finish phrases"), "{copy}");
+            assert!(copy.contains("Assistant mode only"), "{copy}");
+            assert!(copy.contains("immediately submit"), "{copy}");
+            assert!(copy.contains("without waiting for silence"), "{copy}");
+            assert!(copy.contains("disable this shortcut"), "{copy}");
+            assert!(!copy.contains("700 ms"), "{copy}");
+            assert!(!copy.contains("retracted"), "{copy}");
+            tap(&mut rt, "save-finish-phrases");
+            let (ControlRequest::UpdateConfig { config }, _) = rx.try_recv().unwrap() else {
+                panic!()
+            };
+            assert_eq!(config.voice.finish_phrases, expected);
+            assert_eq!(config.voice.stop_phrases, "Stop Kova, Go away Kova");
         }
     }
 }

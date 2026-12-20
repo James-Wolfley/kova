@@ -33,11 +33,15 @@ Choose **Dictation only** in setup, pick your microphone and install the listeni
 
 **YOLO mode** controls when Kova presses Enter after a paste. It defaults to **Never**. Choose **Only with send phrase** to finish by saying "paste and send" or "YOLO". Edit **Send phrases** to add or remove phrases, separated by commas. A matching stop phrase takes priority and finishes without sending. Choose **Always** to send after every normal paste. Kova checks window focus but can't confirm which field is active or whether it accepted the paste. Choose **Never** anywhere Enter could run a command or send something sensitive.
 
+If you keep speaking before the confirmation pause ends, "paste and send" stays in your text. All destinations use your chosen signature layout. Line breaks inside your message or signature still require manual paste. Use **Clipboard** in editors with an embedded terminal. Kova can only check the window, and a pasted signature line break could run a command in a terminal.
+
+Say "Stop Kova" or "Go away Kova" to silence Kova and hide the overlay. During dictation, Kova keeps any available draft in Dictation without copying, pasting or sending it. Work you already submitted can finish in the background.
+
 Change your microphone or speaker in **System → Audio devices**. **Test dictation** keeps the result in Kova even when you normally paste into another app.
 
 The pill shows up to three lines and scrolls as you speak. Turn on **System → Diagnostics → Preview diagnostics** to see how often live text changes earlier words. Counts reset with each recording. The diagnostic log excludes your words and audio.
 
-In **Dictation → Recording**, edit the lists for starting, stopping, canceling and deleting the last sentence. Separate phrases with commas and select **Save** beside each list. For example, use "stop dictation, finish dictation, stop typing" to finish. Say "scratch that" between pauses to delete the last sentence. Choose distinct start phrases that don't include your assistant wake word.
+In **Dictation → Recording**, edit the lists for starting, stopping, canceling and deleting the last sentence. Separate phrases with commas and select **Save** beside each list. For example, use "stop dictation, finish dictation, stop typing" to finish. Say "scratch that" as its own sentence to delete the previous sentence. Choose distinct start phrases that don't include your assistant wake word.
 
 **Listening → Live text** shows your words in the dictation pill and opens the chat overlay with a draft when you speak to the assistant. Use **Copy** beside the latest dictation or any history entry to put it on the clipboard.
 

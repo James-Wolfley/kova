@@ -492,6 +492,7 @@ pub struct VoiceConfig {
     pub wake_engine: WakeWordEngine,
     pub wake_phrases: String,
     pub stop_phrases: String,
+    pub finish_phrases: String,
     pub kws_model_dir: PathBuf,
     pub kws_score: f32,
     pub kws_threshold: f32,
@@ -517,7 +518,8 @@ impl Default for VoiceConfig {
             echo_cancel: true,
             wake_engine: WakeWordEngine::SherpaKws,
             wake_phrases: "Hey Kova, Hey Cova".to_string(),
-            stop_phrases: "Stop Kova, Kova stop, Stop talking, Shut up, Quiet, Cancel, Go away Kova, Kova go away, Never mind Kova, Dismiss Kova".to_string(),
+            stop_phrases: "Stop Kova, Go away Kova".to_string(),
+            finish_phrases: "I'm done Kova".to_string(),
             kws_model_dir: models.join("kws"),
             kws_score: 1.5,
             kws_threshold: 0.25,
@@ -1369,6 +1371,10 @@ impl KovaConfig {
             source,
         })?;
         let mut cfg = Self::parse_file(&raw)?;
+        // Only migrate the exact shipped list. Empty and custom lists are deliberate.
+        if cfg.voice.stop_phrases == "Stop Kova, Kova stop, Stop talking, Shut up, Quiet, Cancel, Go away Kova, Kova go away, Never mind Kova, Dismiss Kova" {
+            cfg.voice.stop_phrases = VoiceConfig::default().stop_phrases;
+        }
         if paths.is_portable() {
             cfg.make_portable(paths);
         }

@@ -5,6 +5,7 @@ pub(super) struct Capture {
     pub raw: bool,
     pub text: String,
     pub samples: usize,
+    pub chunk_hold_until: usize,
     pub send: bool,
     #[cfg(feature = "onnx")]
     pub previous: Option<(Vec<f32>, String)>,
@@ -52,6 +53,28 @@ fn exact_extension(before: &str, combined: &str) -> bool {
 }
 
 #[test]
+fn paste_and_send_respects_signature_layout() {
+    use kova_core::dictation::Destination;
+    let mut cfg = KovaConfig::default();
+    cfg.dictation.signature = true;
+    cfg.dictation.signature_same_line = false;
+    cfg.dictation.spoken_send = true;
+    cfg.dictation.destination = Destination::Paste;
+    let mut d = Capture::default();
+    assert_eq!(d.append("Message. Paste and send.", &cfg), Some(Command::Stop));
+    assert!(d.send);
+    assert_eq!(d.sign(d.text.clone(), &cfg), ("Message.\nDictated with Kova".into(), Some(8)));
+    assert_eq!(d.sign("first\nsecond".into(), &cfg).1, Some(12));
+    cfg.dictation.signature_same_line = true;
+    assert_eq!(d.sign("Hello".into(), &cfg), ("Hello Dictated with Kova".into(), None));
+    cfg.dictation.signature_same_line = false;
+    for destination in [Destination::Clipboard, Destination::Scratchpad] {
+        cfg.dictation.destination = destination;
+        assert_eq!(d.sign("Hello".into(), &cfg).0, "Hello\nDictated with Kova");
+    }
+}
+
+#[test]
 fn contextual_edit_requires_unchanged_prefix_and_isolated_command() {
     assert!(exact_extension("At noon.", "At noon, scratch that!"));
     for text in ["At night. Scratch that.", "At noon. Scratch the surface.",
@@ -95,15 +118,19 @@ fn contextual_edit_audio() {
 }
 
 impl Capture {
-    pub fn sign(&self, mut text: String, cfg: &KovaConfig) -> String {
+    pub fn sign(&self, mut text: String, cfg: &KovaConfig) -> (String, Option<usize>) {
+        let mut signature_break = None;
         let d = &cfg.dictation;
         let signature = d.signature_text.trim();
         if !self.raw && d.signature && !signature.is_empty() && !text.trim().is_empty() {
             text.truncate(text.trim_end().len());
+            if !d.signature_same_line {
+                signature_break = Some(text.len());
+            }
             text.push(if d.signature_same_line { ' ' } else { '\n' });
             text.push_str(signature);
         }
-        text
+        (text, signature_break)
     }
     fn classify<'a>(&self, text: &'a str, cfg: &KovaConfig) -> (&'a str, Option<Command>, bool) {
         let d = &cfg.dictation;
@@ -135,17 +162,24 @@ impl Capture {
             self.text.clear();
             return command;
         }
-        if command == Some(Command::DeleteLastSentence) && !self.raw {
-            tracing::info!("Dictation delete matched");
-            delete_last_sentence(&mut self.text);
-            return None;
-        }
         if command == Some(Command::Stop) {
             tracing::info!(send, "Dictation stop matched");
         }
-        let literal = self.raw && command == Some(Command::DeleteLastSentence);
-        self.append_text(if literal { text } else { body }, cfg);
-        command
+        // Include a terminal edit in the same ordered pass as earlier edits.
+        let body = if command == Some(Command::DeleteLastSentence) { text } else { body };
+        if self.raw {
+            self.append_text(body, cfg);
+            return command;
+        }
+        let mut start = 0;
+        for edit in edit_sentences(body, &cfg.dictation) {
+            self.append_text(body[start..edit.start].trim(), cfg);
+            delete_last_sentence(&mut self.text);
+            tracing::info!("Dictation sentence edit matched");
+            start = edit.end;
+        }
+        self.append_text(&body[start..], cfg);
+        command.filter(|c| *c != Command::DeleteLastSentence)
     }
 
     pub fn append_text(&mut self, body: &str, cfg: &KovaConfig) {
@@ -285,10 +319,37 @@ fn spoken_send_is_explicit_and_only_for_paste() {
     cfg.dictation.signature = true;
     cfg.dictation.signature_text = "Sent by Alex".into();
     cfg.dictation.signature_same_line = false;
-    assert_eq!(d.sign(d.text.clone(), &cfg), "Okay\nSent by Alex");
-    assert!(d.sign(String::new(), &cfg).is_empty());
+    assert_eq!(d.sign(d.text.clone(), &cfg).0, "Okay\nSent by Alex");
+    assert!(d.sign(String::new(), &cfg).0.is_empty());
     d.raw = true;
-    assert_eq!(d.sign("Raw".into(), &cfg), "Raw");
+    assert_eq!(d.sign("Raw".into(), &cfg), ("Raw".into(), None));
+}
+
+#[test]
+fn edits_within_a_transcript_preserve_following_speech() {
+    let mut cfg = KovaConfig::default();
+    let mut d = Capture::default();
+    let prefix = "Hey, so I'm doing this thing or whatever I also have sentence two that I am worried about But I want to know how this works.";
+    d.append(&format!("{prefix} I want to know how that works too. Scratch that. Well scratch that didn't work."), &cfg);
+    assert_eq!(d.text, format!("{prefix} Well scratch that didn't work."));
+    for text in ["Please scratch that idea.", "He said. \"Scratch that.\"", "Don't scratch that.", "Scratch that didn't work."] {
+        let mut d = Capture::default();
+        d.append(text, &cfg);
+        assert_eq!(d.text, text);
+    }
+    cfg.dictation.delete_phrases = "undo that".into();
+    let mut d = Capture::default();
+    d.append("One. Scratch that. Two. Undo that! Three.", &cfg);
+    assert_eq!(d.text, "One. Scratch that. Three.");
+    cfg.dictation.destination = kova_core::dictation::Destination::Paste;
+    cfg.dictation.spoken_send = true;
+    cfg.dictation.send_phrase = "undo that".into();
+    assert_eq!(d.append("Four. Undo that. Undo that.", &cfg), None);
+    assert!(!d.send);
+    assert_eq!(d.text, "One. Scratch that.");
+    d.raw = true;
+    d.append("Four. Undo that.", &cfg);
+    assert!(d.text.ends_with("Four. Undo that."));
 }
 
 #[cfg(test)]

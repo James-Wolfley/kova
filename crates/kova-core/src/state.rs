@@ -233,6 +233,9 @@ pub struct InventoryModel {
     pub context_limit: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub input_limit: Option<u64>,
+    /// OpenCode V2 `Model.Info.capabilities.input`. Empty when the server did not report it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub input_capabilities: Vec<String>,
 }
 
 impl InventoryModel {
@@ -246,6 +249,13 @@ impl InventoryModel {
             model_id: self.model_id.clone(),
             variant,
         }
+    }
+
+    /// Only an explicit `image` input capability permits screenshot and image attachments.
+    pub fn supports_image_input(&self) -> bool {
+        self.input_capabilities
+            .iter()
+            .any(|input| input.trim().eq_ignore_ascii_case("image"))
     }
 
     /// Matches OpenCode V2's effective input window (`min(input, context)` when both are set).
@@ -355,6 +365,9 @@ pub struct RuntimeSnapshot {
     pub revert_pending: bool,
     #[serde(default)]
     pub active_turn_tools: Vec<String>,
+    /// Submitted work can outlive the microphone phase that started it.
+    #[serde(default)]
+    pub brain_pending: bool,
     #[serde(default)]
     pub ambient_events: Vec<AmbientEvent>,
     #[serde(default)]
@@ -427,6 +440,20 @@ fn monkey_persona_reaches_chat_and_spoken_turns() {
     }
 }
 
+#[test]
+fn brain_role_stays_in_the_first_header_line() {
+    let mut s = RuntimeSnapshot::default();
+    for mode in [OutputMode::ChatOnly, OutputMode::VoiceOnly, OutputMode::Both] {
+        s.config.output_mode = mode;
+        let header = s.context_header();
+        assert_eq!(header.lines().count(), 1);
+        assert!(header.contains("start_project"));
+        assert!(header.contains("dispatch_task"));
+        assert!(!header.contains("Delegate"));
+        assert!(header.contains("short standalone tasks"));
+    }
+}
+
 impl RuntimeSnapshot {
     pub fn live_message(&self) -> Option<&str> {
         (self.config.dictation.live_text
@@ -487,6 +514,9 @@ impl RuntimeSnapshot {
         let mut header = format!(
             "[OutputMode: {output_mode}] [Target: {conn} | {project} | {agent} | {model}] [SessionPolicy: {policy}] [DefaultSession: {session}] [ScreenCapture: {screen_ok}] [Clipboard: {clip_ok}]"
         );
+        // Existing conversations and adopted agents may still have older instructions.
+        // Keep the header on one line for chat turn correlation.
+        header.push_str(" [Brain role: Do simple short standalone tasks yourself. For projects use ONLY Kova tools. Load kova-projects when available. New project: start_project with the requested lead model. Omit prompt unless the user gave a task. Existing project: dispatch_task or send_to_session. Relay only the user's request. Leave Git, setup and implementation to the project. Never run shell, edit files or launch subagents for projects. Report the tool result or blocker promptly and stop.]");
         header.push_str(&format!(" [Persona: {persona}]"));
         if self.config.output_mode != OutputMode::ChatOnly {
             header.push_str(&format!(

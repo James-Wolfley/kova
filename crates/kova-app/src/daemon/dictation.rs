@@ -12,6 +12,29 @@ pub(super) struct State {
 }
 
 impl State {
+    fn remember(&mut self, paths: &KovaPaths, days: u32, text: String) {
+        let timestamp_ms = now_ms();
+        let id = self.entries.first().map_or(timestamp_ms, |e| timestamp_ms.max(e.id + 1));
+        self.entries.insert(0, Entry { text, timestamp_ms, id });
+        self.retain(paths, days);
+    }
+
+    // A dismissal never goes through the output path, even in Always send mode.
+    pub(super) fn dismiss(&mut self, paths: &KovaPaths, days: u32, text: String) {
+        self.target = None;
+        self.test = false;
+        let preview = std::mem::take(&mut self.status.preview);
+        if !std::mem::take(&mut self.status.active) {
+            return;
+        }
+        let draft = if preview.starts_with(&text) { preview } else { text };
+        self.status.status = "Dictation dismissed.".into();
+        if !draft.trim().is_empty() {
+            self.status.status = "Dismissed. Partial draft saved in Dictation.".into();
+            self.remember(paths, days, draft);
+        }
+    }
+
     fn path(paths: &KovaPaths) -> PathBuf {
         paths.state_dir.join("dictations.json")
     }
@@ -135,26 +158,13 @@ impl DaemonCore {
                 match result {
                     Err(message) => inner.dictation.status.status = message.into(),
                     Ok(_) if !valid => inner.dictation.status.status = "Dictation canceled.".into(),
-                    Ok((text, _)) if text.trim().is_empty() => {
+                    Ok(done) if done.text.trim().is_empty() => {
                         inner.dictation.status.status = "No words detected.".into()
                     }
-                    Ok((text, send)) => {
-                        let timestamp_ms = now_ms();
-                        let id = inner
-                            .dictation
-                            .entries
-                            .first()
-                            .map_or(timestamp_ms, |e| timestamp_ms.max(e.id + 1));
-                        inner.dictation.entries.insert(
-                            0,
-                            Entry {
-                                text: text.clone(),
-                                timestamp_ms,
-                                id,
-                            },
-                        );
+                    Ok(done) => {
+                        let text = done.text;
                         inner.dictation.status.status = "Dictation ready.".into();
-                        inner.dictation.retain(&self.paths, cfg.history_days);
+                        inner.dictation.remember(&self.paths, cfg.history_days, text.clone());
                         drop(inner);
                         if !test && cfg.destination != Destination::Scratchpad {
                             let message = tokio::task::spawn_blocking(move || {
@@ -163,7 +173,8 @@ impl DaemonCore {
                                     cfg.destination == Destination::Paste,
                                     target.as_deref(),
                                     cfg.keep_clipboard,
-                                    send,
+                                    done.send,
+                                    done.signature_break,
                                 )
                             })
                             .await
@@ -230,7 +241,7 @@ impl DaemonCore {
                 };
                 if !matches!(
                     tokio::task::spawn_blocking(move || dictation_output::deliver(
-                        &text, false, None, true, false
+                        &text, false, None, true, false, None
                     ))
                     .await,
                     Ok(Ok(_))
@@ -245,6 +256,23 @@ impl DaemonCore {
         self.publish_snapshot().await;
         self.ok_snap(None)
     }
+}
+
+#[test]
+fn dismissal_recovers_only_an_active_draft_and_forgets_the_target() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = KovaPaths { state_dir: dir.path().to_owned(), ..KovaPaths::resolve() };
+    let mut state = State::default();
+    state.status.active = true;
+    state.target = Some("hypr:0x123".into());
+    state.status.preview = "First sentence. Next".into();
+    state.dismiss(&paths, 0, "First sentence.".into());
+    assert!(!state.status.active && state.status.preview.is_empty() && state.target.is_none());
+    assert_eq!(state.entries[0].text, "First sentence. Next");
+    assert!(!State::path(&paths).exists());
+    state.dismiss(&paths, 7, "late".into());
+    assert_eq!(state.entries.len(), 1);
+    assert!(!State::path(&paths).exists());
 }
 
 #[test]

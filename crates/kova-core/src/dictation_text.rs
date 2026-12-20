@@ -64,8 +64,10 @@ pub fn configured_command<'a>(
     if let Some(prefix) = phrase_suffix(text, &cfg.cancel_phrases) {
         return (prefix, Some(Command::Cancel));
     }
-    if phrase_suffix(text, &cfg.delete_phrases) == Some("") {
-        return ("", Some(Command::DeleteLastSentence));
+    let trimmed = text.trim_end();
+    if let Some(edit) = edit_sentences(trimmed, cfg).find(|edit| edit.end == trimmed.len())
+    {
+        return (trimmed[..edit.start].trim_end(), Some(Command::DeleteLastSentence));
     }
     let stop = if cfg.stop_phrase.trim().is_empty() {
         "stop dictation"
@@ -77,6 +79,36 @@ pub fn configured_command<'a>(
         Some(prefix) => (prefix, Some(Command::Stop)),
         None => (text, None),
     }
+}
+
+fn is_edit(text: &str, cfg: &crate::dictation::Settings) -> bool {
+    !text.contains(['"', '“', '”', '‘', '`'])
+        && !text.starts_with('\'')
+        && !text.trim_end_matches(['.', '?', '!', '…']).ends_with(['\'', '’'])
+        && phrase_suffix(text, &cfg.delete_phrases) == Some("")
+}
+
+/// Find complete edit sentences without splitting the surrounding prose for formatting.
+pub fn edit_sentences<'a>(
+    text: &'a str,
+    cfg: &'a crate::dictation::Settings,
+) -> impl Iterator<Item = std::ops::Range<usize>> + 'a {
+    let mut start = 0;
+    let mut quoted = false;
+    text.char_indices().filter_map(move |(i, c)| {
+        if matches!(c, '"' | '“' | '”' | '`') {
+            quoted = !quoted;
+        }
+        let end = i + c.len_utf8();
+        if end != text.len()
+            && !(matches!(c, '.' | '?' | '!' | '…') && text[end..].starts_with(char::is_whitespace))
+        {
+            return None;
+        }
+        let range = start..end;
+        start = end;
+        (!quoted && is_edit(text[range.clone()].trim(), cfg)).then_some(range)
+    })
 }
 
 #[test]

@@ -287,7 +287,7 @@ fn phrase_editor(state: &UiState, k: &Kit, kind: Phrase) -> El {
         ),
         Delete => (
             "Delete last sentence phrases",
-            "Separate phrases with commas. In continuous dictation, pause about a second before and after the phrase.",
+            "Separate phrases with commas. Say the command as its own sentence. A brief pause helps Kova hear the break.",
             "delete last sentence, scratch that",
             &cfg.delete_phrases,
             &state.panel.delete_phrases,
@@ -295,7 +295,7 @@ fn phrase_editor(state: &UiState, k: &Kit, kind: Phrase) -> El {
         ),
         Send => (
             "Send phrases",
-            "Separate phrases with commas. Say one at the end to paste and press Enter. Stop phrases take priority.",
+            "Separate phrases with commas. Pause for about 700 ms after the phrase to paste and press Enter. Keep talking before then to retract it. Stop phrases take priority.",
             "paste and send, YOLO",
             &cfg.send_phrase,
             &state.send_phrase,
@@ -622,7 +622,7 @@ pub(super) fn page(state: &UiState, k: &Kit, overlays: &mut Vec<El>, page: El) -
         ));
         signature.push(toggle(
             "Same line",
-            "Turn off to start the signature on a new line.",
+            "Turn off to put the signature on a new line.",
             cfg.signature_same_line,
             |c, v| c.dictation.signature_same_line = v,
             k,

@@ -62,6 +62,7 @@ pub struct SessionSummary {
     pub project_id: String,
     pub busy: bool,
     pub updated: i64,
+    pub model: Option<kova_core::ModelRef>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -106,6 +107,15 @@ struct Session {
     project_id: String,
     location: Location,
     time: Times,
+    model: Option<SessionModel>,
+}
+
+#[derive(Deserialize)]
+struct SessionModel {
+    id: String,
+    #[serde(rename = "providerID")]
+    provider_id: String,
+    variant: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -152,9 +162,18 @@ impl Session {
         Ok(())
     }
 
+    fn selected_model(&self) -> Option<kova_core::ModelRef> {
+        self.model.as_ref().map(|model| kova_core::ModelRef {
+            provider_id: model.provider_id.clone(),
+            model_id: model.id.clone(),
+            variant: model.variant.clone(),
+        })
+    }
+
     fn summary(self, active: &Active) -> SessionSummary {
         // A previous turn's outcome and idle timestamp can survive a new execution.
         let busy = active.contains_key(&self.id) || self.time.busy > self.time.idle;
+        let model = self.selected_model();
         SessionSummary {
             title: self.title.unwrap_or_else(|| self.id.clone()),
             id: self.id,
@@ -162,6 +181,7 @@ impl Session {
             project_id: self.project_id,
             busy,
             updated: self.time.updated,
+            model,
         }
     }
 }
@@ -343,6 +363,15 @@ impl OpenCodeClient {
         })
     }
 
+    /// Reads the model currently selected on the session, not Kova's saved picker preference.
+    pub async fn session_model(&self, id: &str) -> Result<Option<kova_core::ModelRef>> {
+        ensure!(valid_id(id), "Invalid OpenCode session ID");
+        let session: Session = self.session_data(id).await?;
+        ensure!(session.id == id, "OpenCode returned another session");
+        session.validate()?;
+        Ok(session.selected_model())
+    }
+
     /// Compare this marker before and after an out-of-band generation.
     pub async fn idle_marker(&self, id: &str) -> Result<String> {
         let info = self.inspect_session(id, false).await?;
@@ -448,4 +477,56 @@ fn recovery_scopes_results_to_dispatched_message() {
     assert!(scan.visit(&json!({"type":"user","id":"dispatch"}), "dispatch"));
     assert_eq!(scan.phase, Some(ExecutionPhase::Failed));
     assert_eq!(scan.excerpt.as_deref(), Some("worker reply"));
+}
+
+#[test]
+fn session_summary_exposes_optional_v2_model() {
+    use serde_json::json;
+
+    let base = json!({
+        "id": "ses_a",
+        "title": "Project",
+        "projectID": "proj",
+        "location": {"directory": "/project"},
+        "time": {"updated": 42}
+    });
+
+    let mut with_model = base.clone();
+    with_model["model"] = json!({
+        "id": "deepseek-v4.1-flash",
+        "providerID": "opencode-go",
+        "variant": "high"
+    });
+    let session: Session = serde_json::from_value(with_model).unwrap();
+    assert_eq!(
+        session.selected_model(),
+        Some(kova_core::ModelRef {
+            provider_id: "opencode-go".into(),
+            model_id: "deepseek-v4.1-flash".into(),
+            variant: Some("high".into()),
+        })
+    );
+    let summary = session.summary(&Active::new());
+    assert_eq!(
+        summary.model,
+        Some(kova_core::ModelRef {
+            provider_id: "opencode-go".into(),
+            model_id: "deepseek-v4.1-flash".into(),
+            variant: Some("high".into()),
+        })
+    );
+    let serialized = serde_json::to_value(&summary).unwrap();
+    assert_eq!(
+        serialized["model"],
+        json!({
+            "provider_id": "opencode-go",
+            "model_id": "deepseek-v4.1-flash",
+            "variant": "high"
+        })
+    );
+
+    let session: Session = serde_json::from_value(base).unwrap();
+    let summary = session.summary(&Active::new());
+    assert_eq!(summary.model, None);
+    assert!(serde_json::to_value(&summary).unwrap()["model"].is_null());
 }
