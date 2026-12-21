@@ -359,6 +359,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn open_database_blocks_snapshot_and_appdata_is_restored() -> Result<()> {
+        let _guard = crate::managed::LOCK_TEST.blocking_lock();
         let (temp, pins) = fixture()?;
         let locked = Locked::open(temp.path())?;
         let old = selected(&locked.runtime, "current", pins)?;
@@ -382,6 +383,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn failed_start_restores_matching_state_and_executable() -> Result<()> {
+        let _guard = crate::managed::LOCK_TEST.lock().await;
         let (temp, pins) = fixture()?;
         let base = temp.path();
         let root = base.join("runtime/opencode");
@@ -407,6 +409,7 @@ mod tests {
 
     #[test]
     fn interrupted_switch_rechecks_previous_and_recovers_offline() -> Result<()> {
+        let _guard = crate::managed::LOCK_TEST.blocking_lock();
         let (temp, pins) = fixture()?;
         let base = temp.path();
         let locked = Locked::open(base)?;
@@ -444,6 +447,7 @@ mod tests {
 
     #[test]
     fn completed_switch_does_not_replay_backup() -> Result<()> {
+        let _guard = crate::managed::LOCK_TEST.blocking_lock();
         let (temp, pins) = fixture()?;
         let locked = Locked::open(temp.path())?;
         let old = selected(&locked.runtime, "current", pins)?;
@@ -472,6 +476,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn redirected_state_fails_before_switch() -> Result<()> {
+        let _guard = crate::managed::LOCK_TEST.blocking_lock();
         let (temp, pins) = fixture()?;
         let locked = Locked::open(temp.path())?;
         let old = selected(&locked.runtime, "current", pins)?;

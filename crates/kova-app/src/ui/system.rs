@@ -66,6 +66,8 @@ const PORTABLE: &[(&str, &[&str])] = &[
             "kws_threshold",
             "cue_enabled",
             "cue_volume",
+            "microphone_level",
+            "speech_volume",
             "end_silence_ms",
             "max_command_ms",
             "wake_grace_ms",
@@ -79,7 +81,9 @@ const PORTABLE: &[(&str, &[&str])] = &[
         &[
             "mode",
             "diagnostics_enabled",
+            "detailed_logging",
             "record_activity",
+            "dataset_logging_enabled",
             "wake_replay",
             "address_phrases",
             "allow_follow_ups",
@@ -166,6 +170,89 @@ fn transfer(target: &mut Value, source: &Value, section: Option<&str>) {
         }
         target["output_mode"] = json!(OutputMode::ChatOnly);
     }
+}
+fn portable_preferences(source: &Value) -> Value {
+    let mut target = json!({});
+    transfer(&mut target, source, None);
+    target
+}
+fn validate_preferences(config: &KovaConfig) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        config.panel.custom_theme.len() < 128000 && (0.85..=1.5).contains(&config.panel.text_scale),
+        "Invalid appearance preferences"
+    );
+    let mut shortcuts = std::collections::HashSet::new();
+    for (id, _) in KEYS {
+        let value = if id == "overlay" {
+            config.overlay.toggle_hotkey.as_ref()
+        } else {
+            config.panel.shortcuts.get(id)
+        };
+        if let Some(value) = value {
+            let chord = value
+                .parse::<rune::Shortcut>()
+                .map_err(|_| anyhow::anyhow!("Invalid shortcut: {value}"))?;
+            anyhow::ensure!(
+                shortcuts.insert(chord.to_string()),
+                "Duplicate shortcut: {value}"
+            );
+        }
+    }
+    Ok(())
+}
+// Restored backups must never opt a device into new recording. Turning an
+// already enabled flag off remains allowed.
+fn preserve_disabled_opt_ins(
+    current: &KovaConfig,
+    config: &mut KovaConfig,
+) -> Vec<(&'static str, &'static str)> {
+    let mut skipped = Vec::new();
+    if !current.dictation.preview_stats && config.dictation.preview_stats {
+        config.dictation.preview_stats = false;
+        skipped.push(("preview_stats", "Preview diagnostics"));
+    }
+    if !current.ambient.diagnostics_enabled && config.ambient.diagnostics_enabled {
+        config.ambient.diagnostics_enabled = false;
+        skipped.push(("diagnostics_enabled", "Record diagnostics"));
+    }
+    if !current.ambient.wake_replay && config.ambient.wake_replay {
+        config.ambient.wake_replay = false;
+        skipped.push(("wake_replay", "Wake replay"));
+    }
+    if !current.ambient.record_activity && config.ambient.record_activity {
+        config.ambient.record_activity = false;
+        skipped.push(("record_activity", "Listening activity history"));
+    }
+    if !current.ambient.detailed_logging && config.ambient.detailed_logging {
+        config.ambient.detailed_logging = false;
+        skipped.push(("detailed_logging", "Detailed logging"));
+    }
+    if !current.ambient.dataset_logging_enabled && config.ambient.dataset_logging_enabled {
+        config.ambient.dataset_logging_enabled = false;
+        skipped.push(("dataset_logging_enabled", "Gatekeeper dataset"));
+    }
+    skipped
+}
+fn merge_preferences(
+    current: &KovaConfig,
+    source: &Value,
+    section: Option<&str>,
+) -> anyhow::Result<(KovaConfig, Vec<(&'static str, &'static str)>)> {
+    let mut merged = serde_json::to_value(current)?;
+    transfer(&mut merged, source, section);
+    let mut config: KovaConfig = serde_json::from_value(merged)
+        .map_err(|_| anyhow::anyhow!("These settings are incompatible with Kova."))?;
+    validate_preferences(&config)?;
+    let skipped = preserve_disabled_opt_ins(current, &mut config);
+    Ok((config, skipped))
+}
+fn skipped_opt_in_note(skipped: &[&str]) -> Option<String> {
+    (!skipped.is_empty()).then(|| {
+        format!(
+            "These options will stay off on this device: {}. You can turn them on in Diagnostics.",
+            skipped.join(", ")
+        )
+    })
 }
 fn read_backup(path: &Path) -> anyhow::Result<Backup> {
     let folder = path.join("config.toml");
@@ -279,11 +366,15 @@ pub(super) fn import_setup(s: &mut UiState, path: &std::path::Path) -> anyhow::R
     }
     let mut config:KovaConfig=serde_json::from_value(current)
         .map_err(|_|anyhow::anyhow!("These settings are incompatible with Kova."))?;
+    preserve_disabled_opt_ins(&s.snapshot.config, &mut config);
     config.voice.clamp();
-    #[cfg(windows)]
-    if config.voice.stt_model != SttModel::Sherpa {
-        config.voice.stt_model = SttModel::Sherpa;
-        s.notice = Some(("This Windows build uses Parakeet with Sherpa for speech recognition.".into(), false));
+    if !config.voice.stt_model.available() {
+        let fallback = config.voice.stt_model.effective();
+        s.notice = Some((format!(
+            "This build uses {} for speech recognition. Your saved {} choice is kept for builds that support it.",
+            fallback.label(),
+            config.voice.stt_model.label()
+        ), false));
     }
     config.tts.clamp();
     if let Some(terms) = backup.vocabulary {
@@ -303,30 +394,7 @@ fn apply_preferences(
     vocab: Option<Vec<VocabEntry>>,
     skills: &[Package],
 ) -> anyhow::Result<()> {
-    let mut current = serde_json::to_value(&s.snapshot.config)?;
-    transfer(&mut current, data, section);
-    let mut config: KovaConfig = serde_json::from_value(current)?;
-    anyhow::ensure!(
-        config.panel.custom_theme.len() < 128000 && (0.85..=1.5).contains(&config.panel.text_scale),
-        "Invalid appearance preferences"
-    );
-    let mut shortcuts = std::collections::HashSet::new();
-    for (id, _) in KEYS {
-        let value = if id == "overlay" {
-            config.overlay.toggle_hotkey.as_ref()
-        } else {
-            config.panel.shortcuts.get(id)
-        };
-        if let Some(value) = value {
-            let chord = value
-                .parse::<rune::Shortcut>()
-                .map_err(|_| anyhow::anyhow!("Invalid shortcut: {value}"))?;
-            anyhow::ensure!(
-                shortcuts.insert(chord.to_string()),
-                "Duplicate shortcut: {value}"
-            );
-        }
-    }
+    let (mut config, _) = merge_preferences(&s.snapshot.config, data, section)?;
     if let Some(terms) = vocab {
         config.vocabulary = terms;
     }
@@ -383,6 +451,41 @@ fn local_chat_and_settings_can_be_restored_independently() -> anyhow::Result<()>
     Ok(())
 }
 
+#[test]
+fn restore_keeps_saved_input_model_and_custom_folder() -> anyhow::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let path = tmp.path().join("settings.zip");
+    let backup = Backup {
+        history: None,
+        version: 1,
+        preferences: json!({"voice":{"cue_volume":11}}),
+        vocabulary: None,
+        skills: vec![],
+    };
+    write_backup(&path, &backup)?;
+    let mut s = UiState::default();
+    let model = SttModel::ALL
+        .into_iter()
+        .find(|&model| !model.available())
+        .unwrap_or(SttModel::Sherpa);
+    let custom = std::path::PathBuf::from("/custom/asr");
+    s.snapshot.config.voice.stt_model = model;
+    s.snapshot.config.voice.stt_model_dir = custom.clone();
+    import_setup(&mut s, &path)?;
+    assert_eq!(s.snapshot.config.voice.stt_model, model);
+    assert_eq!(s.snapshot.config.voice.stt_model_dir, custom);
+    assert_eq!(s.snapshot.config.voice.cue_volume, 11);
+    if model.available() {
+        assert!(s.notice.is_none());
+    } else {
+        let (text, error) = s.notice.as_ref().expect("fallback notice");
+        assert!(!error);
+        assert!(text.contains(model.label()));
+        assert!(text.contains(model.effective().label()));
+    }
+    Ok(())
+}
+
 pub(super) fn source_picker(k: &Kit, select: fn(&mut UiState, TextEdit)) -> El {
     Button::new("Browse…")
         .on_press(move |_: &mut UiState, tx: &mut Tx| {
@@ -424,6 +527,7 @@ pub(super) fn source_hint(error: Option<&str>, ready: bool, k: &Kit) -> El {
 fn check_restore(s: &mut UiState, input: TextEdit) {
     let path = Path::new(input.text.trim());
     s.panel.system.pending = None;
+    s.panel.system.restore_skipped.clear();
     let error = if input.text.trim().is_empty() {
         None
     } else {
@@ -441,26 +545,26 @@ fn recheck_restore(s: &mut UiState) {
 fn review_backup(s: &mut UiState, path: &Path) -> anyhow::Result<()> {
     let sys = &mut s.panel.system;
     sys.pending = None;
+    sys.restore_skipped.clear();
     let mut backup = read_backup(path)?;
-    if !sys.exclude_settings
-        && backup
-            .preferences
-            .as_object()
-            .is_some_and(|p| !p.is_empty())
-    {
-        let mut current = serde_json::to_value(&s.snapshot.config)?;
-        transfer(&mut current, &backup.preferences, None);
-        serde_json::from_value::<KovaConfig>(current)
-            .map_err(|_| anyhow::anyhow!("These settings are incompatible with Kova."))?;
+    let mut preferences = portable_preferences(&backup.preferences);
+    if !sys.exclude_settings && preferences.as_object().is_some_and(|p| !p.is_empty()) {
+        let (_, skipped) = merge_preferences(&s.snapshot.config, &preferences, None)?;
+        for (key, _) in &skipped {
+            let group = if *key == "preview_stats" { "dictation" } else { "ambient" };
+            preferences[group][*key] = json!(false);
+        }
+        sys.restore_skipped = skipped.iter().map(|(_, label)| *label).collect();
     }
     if !sys.include_chat {
         backup.history = None;
     }
     if sys.exclude_settings {
-        backup.preferences = json!({});
+        preferences = json!({});
         backup.vocabulary = None;
         backup.skills.clear();
     }
+    backup.preferences = preferences;
     anyhow::ensure!(
         backup
             .preferences
@@ -653,6 +757,9 @@ pub(super) fn general_controls(state: &UiState, k: &Kit, mut page: El) -> El {
                 }
             }
         }
+        if let Some(note) = skipped_opt_in_note(&sys.restore_skipped) {
+            changes.push(note);
+        }
         if let Some(terms) = &b.vocabulary {
             changes.push(format!("Replace vocabulary with {} terms", terms.len()));
         }
@@ -743,11 +850,18 @@ pub(super) struct SystemState {
     backup_vocab: bool,
     backup_skills: bool,
     pending: Option<Backup>,
+    restore_skipped: Vec<&'static str>,
     confirm: Option<&'static str>,
     pub hardware: Option<Hardware>,
     checking_hardware: bool,
     loading_logs: bool,
+    exporting_test: bool,
+    delete_recording: Option<u64>,
 }
+pub(super) fn shortcut_count() -> String {
+    format!("{} actions", KEYS.len())
+}
+
 const KEYS: [(&str, &str); 9] = [
     ("mute", "Mute or unmute"),
     ("overlay", "Toggle overlay"),
@@ -762,6 +876,11 @@ const KEYS: [(&str, &str); 9] = [
 impl SystemState {
     pub fn clear_confirmation(&mut self) {
         self.confirm = None;
+    }
+
+    pub(super) fn keep_on_quit(&self, snap: &RuntimeSnapshot) -> bool {
+        self.exporting_test || self.pending.is_some()
+            || self.mcp_synced && self.mcp.text.trim() != snap.config.brain.mcp_bind
     }
     pub fn sync(&mut self, snap: &RuntimeSnapshot) {
         if !self.mcp_synced {
@@ -805,25 +924,12 @@ impl UiState {
         if logs && !sys.loading_logs {
             sys.loading_logs = true;
             std::thread::spawn(move || {
-                #[cfg(windows)]
-                let output = crate::service::recent_logs(150)
-                    .map(|lines| lines.into_iter().collect::<Vec<_>>().join("\n"))
-                    .unwrap_or_else(|e| format!("Cannot read daemon.log: {e}"));
-                #[cfg(unix)]
-                let output = command(
-                    "journalctl",
-                    &[
-                        "--user",
-                        "-u",
-                        "kova.service",
-                        "-n",
-                        "150",
-                        "--no-pager",
-                        "-o",
-                        "short-iso",
-                    ],
-                )
-                .unwrap_or_else(|| "No logs available".into());
+                let output = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .ok()
+                    .and_then(|rt| rt.block_on(crate::diagnostics::panel_logs()))
+                    .unwrap_or_else(|| "No logs available".into());
                 handle.update(move |s, _| {
                     s.panel.system.logs = output;
                     s.panel.system.loading_logs = false;
@@ -966,6 +1072,26 @@ impl Hardware {
         }
     }
 }
+fn missing_listening_models(snap: &RuntimeSnapshot) -> usize {
+    let input = snap.config.voice.stt_model.effective();
+    snap.models
+        .iter()
+        .filter(|m| {
+            [
+                "silero_vad",
+                input.id(),
+                if snap.config.voice.wake_engine == WakeWordEngine::SherpaKws {
+                    "kws"
+                } else {
+                    "openwakeword"
+                },
+            ]
+            .contains(&m.id.as_str())
+                && !m.installed
+        })
+        .count()
+}
+
 fn health(state: &UiState, k: &Kit) -> El {
     let snap = &state.snapshot;
     let h = &snap.health;
@@ -1002,23 +1128,7 @@ fn health(state: &UiState, k: &Kit) -> El {
             k,
         ));
     }
-    let missing = snap
-        .models
-        .iter()
-        .filter(|m| {
-            [
-                "silero_vad",
-                snap.config.voice.stt_model.id(),
-                if snap.config.voice.wake_engine == WakeWordEngine::SherpaKws {
-                    "kws"
-                } else {
-                    "openwakeword"
-                },
-            ]
-            .contains(&m.id.as_str())
-                && !m.installed
-        })
-        .count();
+    let missing = missing_listening_models(snap);
     if missing > 0 {
         rows.push(hint("Listening models are missing. Install them in the listening step or in System / Models & storage.",k));
     }
@@ -1053,10 +1163,84 @@ impl Hardware {
     }
 }
 
-// Step IDs are shared with the setup, audio and voice controls.
+fn export_test(s: &mut UiState, destination: &Path, id: u64) -> anyhow::Result<()> {
+    anyhow::ensure!(id == s.snapshot.support_session, "Recording changed. Select Export again.");
+    anyhow::ensure!(id != 0 && !s.snapshot.support_active && !s.snapshot.support_saving, "Wait for recording to finish saving.");
+    export_zip(s, destination, Some(id))
+}
+
+fn export_logs(s: &mut UiState, destination: &Path) -> anyhow::Result<()> {
+    export_zip(s, destination, None)
+}
+
+fn export_zip(s: &mut UiState, destination: &Path, session: Option<u64>) -> anyhow::Result<()> {
+    let handle = s.ui_handle.clone().ok_or_else(|| anyhow::anyhow!("Panel is unavailable"))?;
+    let dest = destination.to_owned();
+    s.panel.system.exporting_test = true;
+    std::thread::spawn(move || {
+        let result = (|| -> anyhow::Result<(usize,usize)> {
+            let paths = KovaPaths::resolve();
+            let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+            let request = match session {
+                Some(session) => ControlRequest::SupportReport { session },
+                None => ControlRequest::DiagnosticReport,
+            };
+            let data = match rt.block_on(crate::ipc::send_request(&paths, &request))? {
+                ControlResponse::Ok {message:Some(data),..} => data,
+                ControlResponse::Error {message} => anyhow::bail!("{message}"),
+                _ => anyhow::bail!("No support report available."),
+            };
+            let Some(id) = session else {
+                return crate::support_archive::export_diagnostics(&dest, &data);
+            };
+            let root = paths.state_dir.join("support").join(id.to_string());
+            crate::support_archive::export(&dest, &root, &data)
+        })();
+        handle.update(move |s, _| {
+            s.panel.system.exporting_test = false;
+            s.notice = Some(match result {
+                Ok(_) if session.is_none() => ("Saved diagnostics ZIP without audio or transcripts.".into(), false),
+                Ok((clips, skipped)) => (format!("Saved ZIP with {clips} audio clips. {skipped} omitted. Review before sharing."), skipped > 0 || clips == 0),
+                Err(e) => (format!("Couldn't save the test: {e:#}"), true),
+            });
+        });
+    });
+    Ok(())
+}
+
 pub(super) fn diagnostics(state: &UiState, k: &Kit, mut page: El) -> El {
     let snap = &state.snapshot;
     let sys = &state.panel.system;
+    {
+        let active = snap.support_active;
+        let session = snap.support_session;
+        let confirming = sys.delete_recording == Some(session);
+        let button = if active { "Stop recording" } else if snap.support_saving { "Saving recording…" } else { "Start 15-minute recording" };
+        page = page.child(section_card("Microphone diagnostics", vec![
+            hint("Records microphone audio between wake words, dictation, transcripts, typed requests, device names, settings and reply delivery events. Only start with everyone's permission. Avoid passwords and private conversations.", k),
+            hint("Stops after 15 minutes or when you stop it. Mute or pause to skip audio. Export before starting another test or quitting Kova. Nothing is uploaded automatically.", k),
+            hint("Raw recordings stay on this device after export. Kova keeps up to five tests and checks for recordings older than 72 hours at startup and hourly while running. Review the unencrypted ZIP before sharing.", k),
+            row().flex_wrap().gap(6.)
+                .child(Button::new(button).disabled(!active && (sys.exporting_test || snap.support_saving))
+                    .on_press(move |s: &mut UiState| s.send(ControlRequest::SupportRecording { start: !active })).build(k))
+                .child(Button::new(if sys.exporting_test { "Saving…" } else { "Export private ZIP" })
+                    .disabled(sys.exporting_test || active || snap.support_saving || snap.support_session == 0)
+                    .on_press(move |_: &mut UiState, tx: &mut Tx| tx.save_file(
+                        FileDialogOptions {file_name:Some("Kova export.zip".into()),..Default::default()},
+                        move |s: &mut UiState,r,_| dialog(s,r,|s,p| export_test(s,p,session))
+                    )).build(k))
+                .child(Button::new(if confirming { "Confirm deletion" } else { "Delete recording" })
+                    .disabled(sys.exporting_test || active || snap.support_saving || session == 0)
+                    .on_press(move |s: &mut UiState| {
+                        if confirming {
+                            s.panel.system.delete_recording = None;
+                            s.send(ControlRequest::DeleteRecording { session });
+                        } else {
+                            s.panel.system.delete_recording = Some(session);
+                        }
+                    }).build(k)),
+        ], k));
+    }
     let logs = sys
         .logs
         .lines()
@@ -1073,12 +1257,22 @@ pub(super) fn diagnostics(state: &UiState, k: &Kit, mut page: El) -> El {
         .find(|e| e.latency_ms > 0)
         .map(|e| e.latency_ms);
     let timing = |ms: Option<u64>| ms.map(|n| format!("{n} ms")).unwrap_or_else(|| "—".into());
+    page = page.child(section_card("Technical diagnostics", vec![
+        toggle("Detailed logging",
+            "Keep up to 4,096 technical events in memory without audio or transcripts. Turn off to freeze the log. Turning it back on clears previous events.",
+            snap.config.ambient.detailed_logging, |c, on| c.ambient.detailed_logging = on, k),
+        Button::new("Export diagnostics ZIP").disabled(sys.exporting_test)
+            .on_press(|_: &mut UiState, tx: &mut Tx| tx.save_file(
+                FileDialogOptions {file_name:Some("Kova diagnostics.zip".into()),..Default::default()},
+                |s: &mut UiState,r,_| dialog(s,r,export_logs)
+            )).build(k),
+    ], k));
     let mut listening = vec![toggle(
         "Record diagnostics",
         if snap.config.ambient.diagnostics_enabled {
             "Record the selected items below. Listening, replies and dictation work as usual."
         } else {
-            "Recording is off. Your choices below are saved. Regular service logs continue."
+            "Listening history and the options below are off. This does not stop a microphone recording or detailed logging."
         },
         snap.config.ambient.diagnostics_enabled,
         |c, on| c.ambient.diagnostics_enabled = on,
@@ -1101,15 +1295,13 @@ pub(super) fn diagnostics(state: &UiState, k: &Kit, mut page: El) -> El {
             k,
         ));
     }
-    if cfg!(feature = "local-dev") {
-        listening.push(toggle(
+    listening.push(toggle(
             "Wake replay",
-            "Save up to 30 seconds of audio and a local transcript before each wake. Keep up to 200 clips for 72 hours.",
+            "During a microphone diagnostic recording, include up to 30 seconds of audio and a local transcript before each wake.",
             snap.config.ambient.wake_replay,
             |c, on| c.ambient.wake_replay = on,
             k,
         ));
-    }
     if snap.config.gatekeeper_active() {
         listening.push(toggle(
             "Listening activity history",
@@ -1634,6 +1826,7 @@ pub(super) fn model_groups(state: &UiState, k: &Kit) -> Vec<El> {
 fn feature_rows(state: &UiState, k: &Kit, features: &'static [(&str, &[&str])]) -> Vec<El> {
     let snap = &state.snapshot;
     let advice = recommendations::Advice::for_state(state);
+    let active_input = snap.config.voice.stt_model.effective();
     let mut rows = vec![hint(
         &format!(
             "Installed: {} · Shared components count once.",
@@ -1643,7 +1836,7 @@ fn feature_rows(state: &UiState, k: &Kit, features: &'static [(&str, &[&str])]) 
     )];
     for &(label, deps) in features {
         let ids: Vec<_> = deps.iter().map(|&id| {
-            if id == "parakeet_stt" { snap.config.voice.stt_model.id() } else { id }
+            if id == "parakeet_stt" { active_input.id() } else { id }
         }).collect();
         let mut bytes = 0;
         let mut done = 0;
@@ -1767,7 +1960,8 @@ fn feature_rows(state: &UiState, k: &Kit, features: &'static [(&str, &[&str])]) 
 }
 
 fn dependency_in_use(snap: &RuntimeSnapshot, label: &str, id: &str) -> bool {
-    let id = if id == snap.config.voice.stt_model.id() { "parakeet_stt" } else { id };
+    let active_input = snap.config.voice.stt_model.effective();
+    let id = if id == active_input.id() { "parakeet_stt" } else { id };
     FEATURES.iter().any(|&(other, deps)| {
         other != label
             && deps.contains(&id)
@@ -1851,6 +2045,34 @@ mod tests {
     }
 
     #[test]
+    fn listening_model_check_uses_the_effective_input_model() {
+        let Some(unavailable) = SttModel::ALL
+            .into_iter()
+            .find(|model| !model.available())
+        else {
+            return;
+        };
+        let mut snap = preview_state(NavPage::System).snapshot;
+        snap.config.voice.stt_model = unavailable;
+        snap.config.voice.wake_engine = WakeWordEngine::SherpaKws;
+        let active = unavailable.effective();
+        for model in &mut snap.models {
+            model.installed = model.id == "silero_vad"
+                || model.id == "kws"
+                || model.id == active.id();
+        }
+        assert_eq!(missing_listening_models(&snap), 0);
+        assert_eq!(snap.config.voice.stt_model, unavailable);
+        let openwake = snap
+            .models
+            .iter_mut()
+            .find(|model| model.id == active.id())
+            .unwrap();
+        openwake.installed = false;
+        assert_eq!(missing_listening_models(&snap), 1);
+    }
+
+    #[test]
     fn voice_recommendations_render_without_switching_engines() {
         for dark in [true, false] {
             let mut state = preview_state(NavPage::Assistant);
@@ -1877,25 +2099,298 @@ mod tests {
         cfg.voice.finish_phrases = "Wrap up now".into();
         cfg.pause_media_assistant = true;
         cfg.pause_media_dictation = true;
+        cfg.ambient.detailed_logging = true;
+        cfg.ambient.dataset_logging_enabled = true;
+        cfg.ambient.dataset_dir = std::path::PathBuf::from("/device/private/datasets");
+        cfg.ambient.allow_screen_capture = kova_core::config::ContextAccess::AnyTime;
+        cfg.ambient.capture_speaker_context = true;
         let mut portable = json!({});
-        transfer(&mut portable, &serde_json::to_value(cfg).unwrap(), None);
+        transfer(&mut portable, &serde_json::to_value(&cfg).unwrap(), None);
         assert_eq!(portable["panel"]["text_scale"], 1.25);
         assert_eq!(portable["voice"]["finish_phrases"], "Wrap up now");
         assert_eq!(portable["pause_media_assistant"], true);
         assert_eq!(portable["pause_media_dictation"], true);
+        assert_eq!(portable["ambient"]["detailed_logging"], true);
+        assert_eq!(portable["ambient"]["dataset_logging_enabled"], true);
+        assert!(portable["ambient"].get("dataset_dir").is_none());
+        assert!(portable["ambient"].get("allow_screen_capture").is_none());
+        assert!(portable["ambient"].get("capture_speaker_context").is_none());
         assert!(!portable.to_string().contains("secret"));
+        assert!(!portable.to_string().contains("private/datasets"));
         assert!(portable.get("brain").is_none());
         assert!(portable.get("connections").is_none());
         let mut dest = serde_json::to_value(KovaConfig::default()).unwrap();
+        let dataset = dest["ambient"]["dataset_dir"].clone();
+        let consent = dest["ambient"]["allow_screen_capture"].clone();
         transfer(
             &mut dest,
-            &json!({"brain":{"session_id":"foreign"},"panel":{"text_scale":1.5}}),
+            &json!({
+                "brain":{"session_id":"foreign"},
+                "panel":{"text_scale":1.5},
+                "ambient":{
+                    "detailed_logging":true,
+                    "dataset_logging_enabled":true,
+                    "dataset_dir":"/foreign/datasets",
+                    "allow_screen_capture":"any_time"
+                }
+            }),
             None,
         );
         assert_eq!(dest["panel"]["text_scale"], 1.5);
+        assert_eq!(dest["ambient"]["detailed_logging"], true);
+        assert_eq!(dest["ambient"]["dataset_logging_enabled"], true);
+        assert_eq!(dest["ambient"]["dataset_dir"], dataset);
+        assert_eq!(dest["ambient"]["allow_screen_capture"], consent);
         assert!(dest["brain"]["session_id"].is_null());
         let defaults = serde_json::to_value(KovaConfig::default()).unwrap();
         transfer(&mut dest, &defaults, Some("voice"));
         assert_eq!(dest["voice"]["finish_phrases"], "I'm done Kova");
+    }
+
+    #[test]
+    fn reset_all_preferences_disables_logging_and_preserves_paths_and_consent() {
+        use kova_core::config::ContextAccess;
+
+        let mut cfg = KovaConfig::default();
+        cfg.ambient.diagnostics_enabled = true;
+        cfg.ambient.detailed_logging = true;
+        cfg.ambient.dataset_logging_enabled = true;
+        cfg.ambient.record_activity = true;
+        cfg.ambient.wake_replay = true;
+        cfg.ambient.allow_screen_capture = ContextAccess::AnyTime;
+        cfg.ambient.allow_clipboard_context = ContextAccess::Never;
+        cfg.ambient.capture_speaker_context = true;
+        let dataset = std::path::PathBuf::from("/device/datasets");
+        let models = std::path::PathBuf::from("/device/models");
+        cfg.ambient.dataset_dir = dataset.clone();
+        cfg.tts.models_dir = models.clone();
+
+        let defaults = serde_json::to_value(KovaConfig::default()).unwrap();
+        let (reset, skipped) = merge_preferences(&cfg, &defaults, None).unwrap();
+        assert!(skipped.is_empty());
+        assert!(!reset.ambient.diagnostics_enabled);
+        assert!(!reset.ambient.detailed_logging);
+        assert!(!reset.ambient.dataset_logging_enabled);
+        assert!(!reset.ambient.record_activity);
+        assert!(!reset.ambient.wake_replay);
+        assert_eq!(reset.ambient.dataset_dir, dataset);
+        assert_eq!(reset.tts.models_dir, models);
+        assert_eq!(reset.ambient.allow_screen_capture, ContextAccess::AnyTime);
+        assert_eq!(reset.ambient.allow_clipboard_context, ContextAccess::Never);
+        assert!(reset.ambient.capture_speaker_context);
+
+        let (reset_listening, skipped) =
+            merge_preferences(&cfg, &defaults, Some("ambient")).unwrap();
+        assert!(skipped.is_empty());
+        assert!(!reset_listening.ambient.detailed_logging);
+        assert!(!reset_listening.ambient.dataset_logging_enabled);
+        assert_eq!(reset_listening.ambient.dataset_dir, dataset);
+    }
+
+    #[test]
+    fn merge_preferences_never_enables_disabled_logging_opt_ins() {
+        let current = KovaConfig::default();
+        let (config, skipped) = merge_preferences(
+            &current,
+            &json!({
+                "dictation": {"preview_stats": true},
+                "ambient": {
+                    "diagnostics_enabled": true,
+                    "wake_replay": true,
+                    "record_activity": true,
+                    "detailed_logging": true,
+                    "dataset_logging_enabled": true,
+                    "dataset_dir": "/foreign/device/datasets"
+                }
+            }),
+            None,
+        )
+        .unwrap();
+        assert!(!config.ambient.detailed_logging);
+        assert!(!config.dictation.preview_stats);
+        assert!(!config.ambient.diagnostics_enabled);
+        assert!(!config.ambient.record_activity);
+        assert!(!config.ambient.wake_replay);
+        assert!(!config.ambient.dataset_logging_enabled);
+        assert_eq!(config.ambient.dataset_dir, current.ambient.dataset_dir);
+        assert_eq!(
+            skipped.iter().map(|(_, label)| *label).collect::<Vec<_>>(),
+            ["Preview diagnostics", "Record diagnostics", "Wake replay", "Listening activity history", "Detailed logging", "Gatekeeper dataset"]
+        );
+    }
+
+    #[test]
+    fn backup_review_skips_disabled_logging_opt_ins_and_excludes_paths_and_consent()
+    -> anyhow::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let path = tmp.path().join("settings.zip");
+        let backup = Backup {
+            history: None,
+            version: 1,
+            preferences: json!({
+                "ambient": {
+                    "detailed_logging": true,
+                    "dataset_logging_enabled": true,
+                    "dataset_dir": "/foreign/device/datasets",
+                    "allow_screen_capture": "any_time",
+                    "capture_speaker_context": true
+                },
+                "brain": {"session_id": "foreign"},
+                "connections": [{"id": "foreign"}]
+            }),
+            vocabulary: None,
+            skills: vec![],
+        };
+        write_backup(&path, &backup)?;
+        let mut s = UiState::default();
+        let dataset = s.snapshot.config.ambient.dataset_dir.clone();
+        let consent = s.snapshot.config.ambient.allow_screen_capture;
+        review_backup(&mut s, &path)?;
+        let pending = s.panel.system.pending.as_ref().unwrap();
+        assert_eq!(pending.preferences["ambient"]["detailed_logging"], false);
+        assert_eq!(
+            pending.preferences["ambient"]["dataset_logging_enabled"],
+            false
+        );
+        assert!(pending.preferences["ambient"].get("dataset_dir").is_none());
+        assert!(pending.preferences["ambient"].get("allow_screen_capture").is_none());
+        assert!(pending.preferences.get("brain").is_none());
+        assert!(pending.preferences.get("connections").is_none());
+        assert_eq!(
+            s.panel.system.restore_skipped,
+            ["Detailed logging", "Gatekeeper dataset"]
+        );
+        let note = skipped_opt_in_note(&s.panel.system.restore_skipped).unwrap();
+        assert!(note.contains("Detailed logging"));
+        assert!(note.contains("Gatekeeper dataset"));
+        assert!(note.contains("off on this device"));
+
+        let (merged, skipped) =
+            merge_preferences(&s.snapshot.config, &pending.preferences, None)?;
+        assert!(skipped.is_empty());
+        assert!(!merged.ambient.detailed_logging);
+        assert!(!merged.ambient.dataset_logging_enabled);
+        assert_eq!(merged.ambient.dataset_dir, dataset);
+        assert_eq!(merged.ambient.allow_screen_capture, consent);
+
+        let mut s = preview_state(NavPage::Preferences);
+        review_backup(&mut s, &path)?;
+        let mut rt = rune::Runtime::new(s, view, (1100., 5000.), rune::Env::new(false, 1.));
+        rt.frame(0.);
+        let copy = rt
+            .elements()
+            .iter()
+            .filter_map(|e| e.text.as_deref())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            copy.contains("stay off on this device: Detailed logging, Gatekeeper dataset"),
+            "{copy}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn backup_review_keeps_enabled_logging_and_allows_turning_it_off() -> anyhow::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let path = tmp.path().join("enabled.zip");
+        write_backup(
+            &path,
+            &Backup {
+                history: None,
+                version: 1,
+                preferences: json!({
+                    "ambient": {
+                        "detailed_logging": true,
+                        "dataset_logging_enabled": true
+                    }
+                }),
+                vocabulary: None,
+                skills: vec![],
+            },
+        )?;
+        let mut s = UiState::default();
+        s.snapshot.config.ambient.detailed_logging = true;
+        s.snapshot.config.ambient.dataset_logging_enabled = true;
+        review_backup(&mut s, &path)?;
+        assert!(s.panel.system.restore_skipped.is_empty());
+        let pending = s.panel.system.pending.as_ref().unwrap();
+        let (merged, skipped) =
+            merge_preferences(&s.snapshot.config, &pending.preferences, None)?;
+        assert!(skipped.is_empty());
+        assert!(merged.ambient.detailed_logging);
+        assert!(merged.ambient.dataset_logging_enabled);
+
+        let off = tmp.path().join("off.zip");
+        write_backup(
+            &off,
+            &Backup {
+                history: None,
+                version: 1,
+                preferences: json!({
+                    "ambient": {
+                        "detailed_logging": false,
+                        "dataset_logging_enabled": false
+                    }
+                }),
+                vocabulary: None,
+                skills: vec![],
+            },
+        )?;
+        review_backup(&mut s, &off)?;
+        let pending = s.panel.system.pending.as_ref().unwrap();
+        let (merged, skipped) =
+            merge_preferences(&s.snapshot.config, &pending.preferences, None)?;
+        assert!(skipped.is_empty());
+        assert!(!merged.ambient.detailed_logging);
+        assert!(!merged.ambient.dataset_logging_enabled);
+        Ok(())
+    }
+
+    #[test]
+    fn backup_review_rejects_invalid_or_excluded_only_settings() -> anyhow::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let invalid = tmp.path().join("invalid.zip");
+        write_backup(
+            &invalid,
+            &Backup {
+                history: None,
+                version: 1,
+                preferences: json!({"panel":{"text_scale":2.0}}),
+                vocabulary: None,
+                skills: vec![],
+            },
+        )?;
+        let mut s = UiState::default();
+        assert_eq!(
+            review_backup(&mut s, &invalid).unwrap_err().to_string(),
+            "Invalid appearance preferences"
+        );
+        assert!(s.panel.system.pending.is_none());
+
+        let excluded = tmp.path().join("excluded.zip");
+        write_backup(
+            &excluded,
+            &Backup {
+                history: None,
+                version: 1,
+                preferences: json!({
+                    "ambient": {
+                        "dataset_dir": "/foreign/datasets",
+                        "allow_screen_capture": "any_time"
+                    }
+                }),
+                vocabulary: None,
+                skills: vec![],
+            },
+        )?;
+        assert!(
+            review_backup(&mut s, &excluded)
+                .unwrap_err()
+                .to_string()
+                .contains("Select settings or local chat")
+        );
+        assert!(s.panel.system.pending.is_none());
+        Ok(())
     }
 }

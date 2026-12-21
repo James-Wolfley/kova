@@ -1,5 +1,36 @@
 # Rebuild Linux x64 speech libraries
 
+## Public releases
+
+Use the [Jammy builder](../scripts/public-build.md#prepare-the-linux-builder)
+for both the speech libraries and Kova. Start in the clean `prod` checkout
+at the release commit. Keep the exported tree for review. Choose a fresh
+directory each time, even if you have a previous build.
+
+```sh
+mkdir -p target
+src=$(mktemp -d "$PWD/target/jammy-XXXXXXXX")
+git archive HEAD | tar -x -C "$src"
+bash scripts/linux-builder.sh speech-download "$src"
+```
+
+To build offline, replace the last command with the following. The example
+assumes the full download cache is in the checkout's `target/speech/downloads`.
+The script verifies downloads against the pinned hashes.
+
+```sh
+mkdir -p "$src/target/speech"
+cp -a --reflink=auto target/speech/downloads "$src/target/speech/"
+bash scripts/linux-builder.sh speech "$src"
+```
+
+Run the [review checks](#review-the-output) under `$src` and keep the
+evidence there. Run the staging snippet from the `prod` checkout with
+`SPEECH_WORK="$src/target/speech"` exported. The builder checks the
+smoke executable against the same ABI limits as the final application.
+
+## Local development
+
 Run in a clean Linux x86-64 glibc checkout with Python 3.12+, curl, GNU patch,
 GCC and G++, GNU binutils, CMake, Ninja, pkg-config and ALSA development
 headers. Use a path without spaces. The reference build used CMake 4.5.1
@@ -76,10 +107,11 @@ above, run this from the checkout root with a fresh destination:
 ```sh
 PYTHONPATH=scripts python3 -B - <<'PY'
 from pathlib import Path
+import os
 from shutil import copyfile
 from native_inputs import LINUX
 
-work = Path("target/speech")
+work = Path(os.environ.get("SPEECH_WORK", "target/speech"))
 dest = Path("target/native/linux")
 (dest / "lib").mkdir(parents=True)
 pins = {line.split()[1]: line.split()[0]

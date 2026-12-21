@@ -4,6 +4,98 @@ This changelog tracks changes after [v0.1.0](https://github.com/James-Wolfley/ko
 
 ## Unreleased
 
+## [0.6.0](https://github.com/James-Wolfley/kova/releases/tag/v0.6.0) · Dev · 2026-12-21
+
+- Quitting Kova closes Chat and the Control Panel on Linux and Windows. Windows with unsaved work stay open.
+
+- The Control Panel no longer blames the microphone when a speech model is missing.
+
+- Kova waits until you finish setup to enable startup at login. Closing unfinished setup stops Kova. The Control Panel tells you when switching to window-only mode needs a restart.
+
+- The Control Panel now shows logs from the running copy of Kova. Restoring settings can't turn on diagnostic recording or detailed logging without your consent.
+
+- Choosing to erase personal data during setup now removes chat history, worker turns, diagnostic recordings and wake replays. Setup and uninstall keep your assistant workspaces and personal skills.
+
+- If a speech recognition model isn't supported on this computer, Kova uses Sherpa without overwriting your saved choice. If a new model fails to load, the previous one keeps working.
+
+- Stop now cancels queued screen, clipboard and attachment reads. Kova discards late results instead of caching images or showing an error for a canceled request.
+
+- On Linux, Kova reconnects the microphone after PipeWire restarts and falls back to the original microphone if echo cancellation stops working.
+
+- Windows now has a Kova tray icon with the same status and controls as Linux.
+
+- You can export a diagnostic recording even if Kova stayed muted or paused the whole time. The ZIP includes no audio from those periods.
+
+- Kova now rejects unknown settings instead of telling the Brain they were saved. Only you can change diagnostic recording preferences.
+
+- Setup now warns you if the installed app does not confirm that it opened.
+
+- Kova waits until setup is finished before checking for or installing updates.
+
+- On Windows, reopening Chat after dismissing it and changing corners now shows the full card instead of a thin strip.
+
+- On Windows, temporary speaker muting follows the same default output as playback, even when multimedia uses a different device.
+
+- Kova skips speech requested while the speaker is offline and discards interrupted speech when playback stalls. Windows now supports microphones and speakers that use integer PCM.
+
+- Kokoro keeps titles like "Dr. Smith" and times like "3:15 p.m. today" together instead of starting a new sentence.
+
+- Each private recording ZIP now shows when Kova accepted Chat or speech, suppressed duplicate replies, asked for a missing reply, or failed to deliver it. You can still export technical events separately without audio or transcripts.
+
+- On Windows, clicking Dismiss now targets the visible Kova card or pill without taking keyboard focus from your app.
+
+- After setup, Kova opens the installed app so you can delete the installer without closing Kova. Linux portable mode still uses the downloaded executable.
+
+- Linux downloads now target glibc 2.35, the version shipped with Ubuntu 22.04.
+
+- Kova ignores repeated Chat replies on the same request and asks OpenCode to stop if they keep coming.
+
+- Voice + Chat now keeps one written answer in Chat. Kova speaks a short version without adding a second message or announcing routine progress.
+
+- Export technical diagnostics without audio or transcripts. A separate 15-minute microphone recording includes private troubleshooting data. Both are opt-in and stay on your device until you share them.
+
+- Choose Never, Only when asked or Any time separately for screen and clipboard access in Privacy. Kova can list displays by position and capture a specific monitor on supported desktops.
+
+- Kova now keeps persona, output mode and other Brain settings in OpenCode session instructions instead of repeating them in every message.
+
+- Ask Kova where to find a setting. It uses the Control Panel's search index to give menu directions without reading or changing your preferences.
+
+- Volume, mute and stop controls stay responsive during voice tests. Audio meters pause while you search settings.
+
+- Adjust microphone level and assistant volume in Audio devices. Live meters show quiet speech and warn about distortion without changing system or other apps’ volume.
+
+- Kokoro leaves a shorter pause between sentences and treats dashes as word breaks. Chat and transcripts keep the original punctuation.
+
+- Chat and the floating conversation show names without bubbles. Your name and short messages sit on the right. Wrapped text and Kova’s messages start on the left.
+
+- Windows can use echo cancellation when the microphone supports it. Both desktops fall back to normal microphone input if echo cancellation can’t start.
+
+- Setup uses the same “Start at login” wording on both desktops. Windows settings search now finds echo cancellation.
+
+- Windows microphone audio and streamed speech now keep consistent timing across audio packets, including at 44.1 kHz.
+
+- Setup, settings and imported configurations now use the same list of speech recognition engines supported by your build.
+
+- Windows and Linux now use the same quiet-speech adjustment for Sherpa wake and stop phrases. It doesn’t change microphone volume or dictation audio.
+
+- Live dictation now applies the same vocabulary, formatting and spacing rules as the finished text. Raw dictation keeps the original words.
+
+- Kova keeps the answer visible while waiting for a follow-up and clears leftover speaker audio before hearing the next question.
+
+- Windows setup now checks for microphone input when listening is enabled. As on Linux, setup speech stays out of chat and you can finish by voice or button.
+
+- Dictation links to speech recognition settings on both desktops. Preferences explains what happens when you close the window, and shortcut counts now match.
+
+- Setup can find an installed OpenCode V2 even when it’s closed. Choose **Start OpenCode here and connect** to start its service at installation.
+
+- Windows now tells you if it can’t open your browser for provider sign-in. Retrying clears the error when the browser opens.
+
+- Setup shows how to try your chosen listening mode. Click **Listen now** in General to ask a question without a wake phrase.
+
+- A short follow-up question now fits directly below the overlay header. Scroll up to read earlier messages.
+
+- Kova says "Waiting for wake word" when it needs a wake phrase. It shows "Thinking" between spoken replies while a request is still running.
+
 ## [0.5.0](https://github.com/James-Wolfley/kova/releases/tag/v0.5.0) · Dev · 2026-12-20
 
 - Hear the full start sound before Kova mutes your speakers. Recording still starts immediately.

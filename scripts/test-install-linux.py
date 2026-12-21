@@ -36,7 +36,8 @@ cat > /bin-test/systemctl <<'SH'
 case "$2" in
   is-enabled) test -f /tmp/enabled;;
   is-active) test -f /tmp/started;;
-  enable) touch /tmp/enabled;;
+  enable) touch /tmp/enabled; test ! -f /tmp/fail-login;;
+  disable) rm -f /tmp/enabled;;
   start) touch /tmp/started
     "$HOME/.local/bin/kova" daemon </dev/null >/tmp/service.log 2>&1 & ;;
   show-environment|daemon-reload) exit 0;;
@@ -96,6 +97,13 @@ with subprocess.Popen([app, "daemon"], stdin=subprocess.PIPE, env=dict(os.enviro
             assert not (home / ".config/kova").exists()
     finally:
         daemon.stdin.close()
+        if case == "service":
+            try:
+                daemon.wait(timeout=1)
+            except subprocess.TimeoutExpired:
+                subprocess.run([app, "ctl", "quit"], check=True, capture_output=True, timeout=5)
+            else:
+                raise RuntimeError("Closing the setup window stopped background Kova")
         assert daemon.wait(timeout=10) == 0
 PY
 SESSION

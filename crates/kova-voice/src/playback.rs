@@ -1,14 +1,14 @@
 use std::collections::VecDeque;
 use std::sync::{
     Arc, Condvar, Mutex,
-    atomic::{AtomicBool, AtomicU64, Ordering},
+    atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering},
 };
 use std::time::Duration;
 
 use crate::cue::PLAYBACK_SAMPLE_RATE;
 use crate::error::VoiceError;
 
-#[cfg(any(windows, test))]
+#[cfg(any(windows, feature = "pipewire", test))]
 pub(crate) mod recovery;
 
 /// Default queue limit for engines without a known generation bound.
@@ -21,6 +21,10 @@ const PREBUFFER_SAMPLES: usize = (PLAYBACK_SAMPLE_RATE as usize * 300) / 1000;
 const REBUFFER_SAMPLES: usize = (PLAYBACK_SAMPLE_RATE as usize * 1_200) / 1000;
 /// Smooth fade-out length on underrun or instant cancel (~2.7 ms).
 const FADE_SAMPLES: usize = 64;
+/// Default speech volume (100% = unchanged PCM).
+const DEFAULT_SPEECH_VOLUME_PERCENT: u8 = 100;
+/// Maximum selectable speech boost.
+const MAX_SPEECH_VOLUME_PERCENT: u8 = 150;
 
 /// Audio sink receiving 24 kHz mono f32 PCM chunks from a TTS engine.
 pub trait AudioSink: Send + Sync {
@@ -186,8 +190,14 @@ impl SharedQueue {
 #[derive(Clone)]
 pub struct PlaybackBuffer {
     inner: Arc<(Mutex<SharedQueue>, Condvar)>,
+    #[cfg(any(windows, feature = "pipewire", test))]
+    output: Arc<Mutex<Option<Arc<AtomicU64>>>>,
     playing: Arc<AtomicBool>,
     epoch: Arc<AtomicU64>,
+    /// Speech-only gain in whole percent (0..=150). Read once per callback.
+    speech_volume_percent: Arc<AtomicU8>,
+    /// Maximum absolute rendered sample since the last `take_output_peak`, stored as f32 bits.
+    output_peak_bits: Arc<AtomicU32>,
 }
 
 impl Default for PlaybackBuffer {
@@ -200,13 +210,32 @@ impl PlaybackBuffer {
     pub fn new() -> Self {
         Self {
             inner: Arc::new((Mutex::new(SharedQueue::default()), Condvar::new())),
+            #[cfg(any(windows, feature = "pipewire", test))]
+            output: Arc::default(),
             playing: Arc::new(AtomicBool::new(false)),
             epoch: Arc::new(AtomicU64::new(0)),
+            speech_volume_percent: Arc::new(AtomicU8::new(DEFAULT_SPEECH_VOLUME_PERCENT)),
+            output_peak_bits: Arc::new(AtomicU32::new(0.0f32.to_bits())),
         }
     }
 
     pub fn is_playing(&self) -> bool {
         self.playing.load(Ordering::Relaxed)
+    }
+
+    /// Sets the playback gain for queued speech only, as a percentage of unity.
+    /// Values above 150% saturate; cues, OS volume and interruption behavior are unaffected.
+    pub fn set_speech_volume(&self, percent: u8) {
+        self.speech_volume_percent.store(
+            percent.min(MAX_SPEECH_VOLUME_PERCENT),
+            Ordering::Relaxed,
+        );
+    }
+
+    /// Returns the maximum absolute rendered output sample (post-volume, including cues
+    /// and fades) since the previous call, and resets the measurement.
+    pub fn take_output_peak(&self) -> f32 {
+        f32::from_bits(self.output_peak_bits.swap(0, Ordering::AcqRel))
     }
 
     /// A wake word can interrupt loading, but stop phrases only apply once
@@ -218,6 +247,29 @@ impl PlaybackBuffer {
 
     pub(crate) fn epoch(&self) -> u64 {
         self.epoch.load(Ordering::SeqCst)
+    }
+
+    #[cfg(any(windows, feature = "pipewire", test))]
+    pub(crate) fn bind_output(&self, generation: Arc<AtomicU64>) {
+        let mut output = self.output.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(previous) = output.as_ref() {
+            if Arc::ptr_eq(previous, &generation) {
+                return;
+            }
+            previous.fetch_or(1, Ordering::SeqCst);
+        }
+        *output = Some(generation);
+    }
+
+    // Only the actor and request submitters use this lock, never the audio thread.
+    #[cfg(any(windows, feature = "pipewire", test))]
+    pub(crate) fn reserve_output(&self) -> Option<recovery::OutputTicket> {
+        let output = self.output.lock().unwrap_or_else(|e| e.into_inner());
+        let generation = output.as_ref()?;
+        let current = generation.load(Ordering::SeqCst);
+        current
+            .is_multiple_of(2)
+            .then(|| recovery::OutputTicket(generation.clone(), current))
     }
 
     /// Marks the start of a new streaming utterance (enables prebuffering).
@@ -265,13 +317,14 @@ impl PlaybackBuffer {
         self.clear(Some(cancel), Some((window, spoken)))
     }
 
-    #[cfg(any(windows, test))]
+    #[cfg(any(windows, feature = "pipewire", test))]
     pub(crate) fn reset_endpoint(&self) {
         let mut q = self.inner.0.lock().unwrap_or_else(|e| e.into_inner());
         q.cues.clear();
         q.last_sample = 0.0;
         q.fade_remaining = 0;
         self.discard_speech(&mut q);
+        self.inner.1.notify_all();
     }
 
     fn clear(&self, cancel: Option<&AtomicBool>, stop: Option<(u64, &AtomicBool)>) -> bool {
@@ -358,6 +411,9 @@ impl PlaybackBuffer {
             out.fill(0.0);
             return;
         };
+        let speech_gain =
+            self.speech_volume_percent.load(Ordering::Relaxed) as f32 / 100.0;
+        let mut peak = 0.0f32;
 
         // Prebuffer gate: wait until prebuffer_target is queued unless utterance finished.
         if !q.draining {
@@ -367,21 +423,28 @@ impl PlaybackBuffer {
             }
         }
 
+        // Never replay a partial fade after new audio has superseded it.
+        if !out.is_empty() && (!q.cues.is_empty() || (q.draining && !q.samples.is_empty())) {
+            q.fade_remaining = 0;
+        }
         let mut i = 0;
         while i < out.len() {
             let Some(sample) = q.cues.pop_front() else {
                 break;
             };
+            // Cues bypass speech volume so alerts remain at their authored level.
             out[i] = sample.clamp(-1.0, 1.0);
             q.last_sample = out[i];
+            peak = peak.max(out[i].abs());
             i += 1;
         }
         if q.draining {
             while i < out.len() {
                 if let Some(s) = q.samples.pop_front() {
                     q.started = true;
-                    out[i] = s.clamp(-1.0, 1.0);
+                    out[i] = (s * speech_gain).clamp(-1.0, 1.0);
                     q.last_sample = out[i];
+                    peak = peak.max(out[i].abs());
                     i += 1;
                 } else {
                     // Buffer ran dry!
@@ -400,15 +463,17 @@ impl PlaybackBuffer {
                             q.fade_start_sample = q.last_sample;
                             q.fade_remaining = FADE_SAMPLES;
                         }
-                    } else {
-                        q.draining = false;
-                        self.playing.store(false, Ordering::Relaxed);
                     }
                     break;
                 }
             }
         }
 
+        // An exact callback-sized tail never enters the empty pop branch.
+        if q.draining && !q.producing && q.samples.is_empty() {
+            q.draining = false;
+            self.playing.store(false, Ordering::Relaxed);
+        }
         // Apply any smooth fade-out tail and fill the remainder with silence.
         while i < out.len() {
             if q.fade_remaining > 0 {
@@ -416,11 +481,18 @@ impl PlaybackBuffer {
                 out[i] = q.fade_start_sample * ratio;
                 q.fade_remaining -= 1;
                 q.last_sample = out[i];
+                peak = peak.max(out[i].abs());
             } else {
                 out[i] = 0.0;
                 q.last_sample = 0.0;
             }
             i += 1;
+        }
+
+        // One atomic update per callback keeps hot-loop peak tracking allocation- and sync-free.
+        if peak > 0.0 {
+            self.output_peak_bits
+                .fetch_max(peak.to_bits(), Ordering::Relaxed);
         }
 
         cvar.notify_all();
@@ -485,8 +557,9 @@ impl AudioSink for PlaybackBuffer {
         let (lock, cvar) = &*self.inner;
         let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
         q.producing = false;
-        if !q.samples.is_empty() {
-            q.draining = true;
+        q.draining = !q.samples.is_empty();
+        if !q.draining {
+            self.playing.store(false, Ordering::Relaxed);
         }
         cvar.notify_all();
     }
@@ -495,6 +568,100 @@ impl AudioSink for PlaybackBuffer {
 #[cfg(test)]
 mod cadence_tests {
     use super::*;
+
+    #[cfg(all(target_os = "linux", feature = "pipewire"))]
+    #[test]
+    #[ignore = "requires scripts/test-playback-linux.sh and a private audio server"]
+    fn isolated_speaker_recovery() {
+        use std::process::{Command, Stdio};
+        assert_eq!(std::env::var("KOVA_PRIVATE_AUDIO").as_deref(), Ok("1"));
+        fn until(mut check: impl FnMut() -> bool) {
+            let start = std::time::Instant::now();
+            while !check() {
+                assert!(start.elapsed() < Duration::from_secs(10), "audio transition timed out");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+        let speaker = || {
+            let mut child = Command::new("pw-cli")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .spawn().unwrap();
+            use std::io::Write;
+            writeln!(child.stdin.as_mut().unwrap(),
+                "create-node adapter {{ factory.name=support.null-audio-sink node.name=kova-test-output media.class=Audio/Sink audio.position=[ FL FR ] }}").unwrap();
+            child
+        };
+        let mut first = speaker();
+        let buffer = PlaybackBuffer::new();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let _stream = PipeWirePlayback::spawn_managed(
+            buffer.clone(), Some("kova-test-output".into()), cancel.clone(),
+        ).unwrap();
+        until(|| buffer.reserve_output().is_some());
+        let old = buffer.reserve_output().unwrap();
+        buffer.push_immediate(&[0.25; 2400]);
+        until(|| buffer.take_output_peak() == 0.25);
+        first.kill().unwrap();
+        first.wait().unwrap();
+        until(|| !old.valid() && cancel.load(Ordering::SeqCst));
+        assert!(buffer.reserve_output().is_none());
+        buffer.take_output_peak();
+        buffer.push_immediate(&[0.75; 2400]);
+        let mut second = speaker();
+        until(|| buffer.reserve_output().is_some());
+        assert!(!old.valid());
+        buffer.push_immediate(&[0.5; 2400]);
+        until(|| {
+            let peak = buffer.take_output_peak();
+            assert!(peak <= 0.5, "replayed an offline cue");
+            peak == 0.5
+        });
+        second.kill().unwrap();
+        second.wait().unwrap();
+    }
+
+    #[test]
+    fn pipewire_respects_quantum_and_capacity() {
+        assert_eq!(output_frames(Some(128), 8192), 128);
+        assert_eq!(output_frames(Some(4096), 8192), 4096);
+        assert_eq!(output_frames(Some(u64::MAX), 2048), 2048);
+        assert_eq!(output_frames(Some(0), 8192), 512);
+        assert_eq!(output_frames(Some(0), 32), 32);
+        assert_eq!(output_frames(Some(1024), 0), 0);
+        assert_eq!(output_frames(None, 8192), 1024);
+        assert_eq!(output_frames(None, 256), 256);
+        assert_eq!(output_frames(None, 0), 0);
+    }
+
+    #[test]
+    fn pipewire_requested_requires_a_known_compatible_runtime() {
+        assert!(!supports_requested("0.3.48"));
+        assert!(!supports_requested("0.3.48-1ubuntu3"));
+        assert!(!supports_requested("unknown"));
+        assert!(!supports_requested("0.3"));
+        assert!(supports_requested("0.3.49"));
+        assert!(supports_requested("0.3.80"));
+        assert!(supports_requested("1.0.0"));
+    }
+
+    #[test]
+    fn short_final_chunk_after_underrun_replaces_partial_fade() {
+        let pb = PlaybackBuffer::new();
+        let cancel = Arc::new(AtomicBool::new(false));
+        pb.begin_utterance();
+        pb.push_samples(&[0.5; PREBUFFER_SAMPLES], &cancel).unwrap();
+        pb.read_into(&mut [0.0; PREBUFFER_SAMPLES + 1]);
+        assert_eq!(pb.inner.0.lock().unwrap().underruns, 1);
+        pb.push_samples(&[0.25; 2], &cancel).unwrap();
+        pb.finish_utterance();
+        let mut out = [0.0; 2];
+        pb.read_into(&mut out);
+        assert_eq!(out, [0.25; 2]);
+        assert!(!pb.is_playing());
+        pb.read_into(&mut out);
+        assert_eq!(out, [0.0; 2]);
+    }
 
     #[test]
     fn http_fragments_and_slow_bursts_wait_for_eof_without_altering_pcm() {
@@ -743,12 +910,92 @@ mod cadence_tests {
         pb.read_into(&mut out);
         assert_eq!(out, [0.25; 8]);
     }
+
+    #[test]
+    fn speech_volume_defaults_to_unity_and_scales_only_speech() {
+        let pb = PlaybackBuffer::new();
+        let cancel = Arc::new(AtomicBool::new(false));
+        pb.begin_utterance();
+        pb.push_samples(&[0.5; 8], &cancel).unwrap();
+        pb.finish_utterance();
+        pb.push_immediate(&[0.25; 4]);
+        let mut out = [0.0; 12];
+        pb.read_into(&mut out);
+        assert_eq!(out[..4], [0.25; 4]);
+        assert_eq!(out[4..], [0.5; 8]);
+        assert_eq!(pb.take_output_peak(), 0.5);
+        assert_eq!(pb.take_output_peak(), 0.0);
+
+        pb.set_speech_volume(150);
+        pb.begin_utterance();
+        pb.push_samples(&[0.5; 4], &cancel).unwrap();
+        pb.finish_utterance();
+        pb.push_immediate(&[0.25; 4]);
+        let mut out = [0.0; 8];
+        pb.read_into(&mut out);
+        assert_eq!(out[..4], [0.25; 4]);
+        assert_eq!(out[4..], [0.75; 4]);
+        assert_eq!(pb.take_output_peak(), 0.75);
+    }
+
+    #[test]
+    fn speech_volume_clamps_percent_and_rendered_samples() {
+        let pb = PlaybackBuffer::new();
+        let cancel = Arc::new(AtomicBool::new(false));
+        pb.set_speech_volume(u8::MAX);
+        pb.begin_utterance();
+        pb.push_samples(&[0.5, -0.5, 0.9, -0.9], &cancel).unwrap();
+        pb.finish_utterance();
+        let mut out = [0.0; 4];
+        pb.read_into(&mut out);
+        assert_eq!(out, [0.75, -0.75, 1.0, -1.0]);
+        assert_eq!(pb.take_output_peak(), 1.0);
+
+        pb.set_speech_volume(0);
+        pb.begin_utterance();
+        pb.push_samples(&[0.5; 4], &cancel).unwrap();
+        pb.finish_utterance();
+        pb.push_immediate(&[0.75, -0.25, 0.0, 0.0]);
+        let mut out = [1.0; 8];
+        pb.read_into(&mut out);
+        assert_eq!(out[..4], [0.75, -0.25, 0.0, 0.0]);
+        assert_eq!(out[4..], [0.0; 4]);
+        assert_eq!(pb.take_output_peak(), 0.75);
+
+        let mut silence = [1.0; 8];
+        pb.read_into(&mut silence);
+        assert_eq!(silence, [0.0; 8]);
+        assert_eq!(pb.take_output_peak(), 0.0);
+    }
+
+    #[test]
+    fn volume_scaled_fade_is_measured_without_double_application() {
+        let pb = PlaybackBuffer::new();
+        let cancel = Arc::new(AtomicBool::new(false));
+        pb.set_speech_volume(150);
+        pb.begin_utterance();
+        pb.push_samples(&[0.5; 16], &cancel).unwrap();
+        pb.finish_utterance();
+        let mut first = [0.0; 1];
+        pb.read_into(&mut first);
+        assert_eq!(first, [0.75]);
+        assert_eq!(pb.take_output_peak(), 0.75);
+
+        pb.clear_immediately();
+        let mut fade = [0.0; FADE_SAMPLES];
+        pb.read_into(&mut fade);
+        assert_eq!(fade[0], 0.75);
+        assert_eq!(fade[FADE_SAMPLES - 1], 0.75 / FADE_SAMPLES as f32);
+        assert_eq!(pb.take_output_peak(), 0.75);
+        assert!(!pb.is_playing());
+    }
 }
 
 /// PipeWire 24 kHz mono playback thread.
 #[cfg(all(unix, feature = "pipewire"))]
 pub struct PipeWirePlayback {
     stop: Arc<AtomicBool>,
+    generation: Arc<AtomicU64>,
     handle: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -758,37 +1005,92 @@ impl PipeWirePlayback {
         buffer: PlaybackBuffer,
         output_device: Option<String>,
     ) -> Result<Self, VoiceError> {
+        Self::start(buffer, output_device, Arc::new(AtomicBool::new(false)), false)
+    }
+
+    pub(crate) fn spawn_managed(
+        buffer: PlaybackBuffer,
+        output_device: Option<String>,
+        cancel: Arc<AtomicBool>,
+    ) -> Result<Self, VoiceError> {
+        Self::start(buffer, output_device, cancel, true)
+    }
+
+    fn start(
+        buffer: PlaybackBuffer,
+        output_device: Option<String>,
+        cancel: Arc<AtomicBool>,
+        retry_startup: bool,
+    ) -> Result<Self, VoiceError> {
         let stop = Arc::new(AtomicBool::new(false));
         let stop_thread = stop.clone();
+        let generation = Arc::new(AtomicU64::new(1));
+        let flag = generation.clone();
+        let shared = buffer.clone();
         let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
 
         let handle = std::thread::Builder::new()
             .name("kova-pw-play".into())
             .spawn(move || {
-                if let Err(err) = run_pw_playback(buffer, output_device, stop_thread, &ready_tx) {
-                    tracing::error!(error = %err, "PipeWire playback thread failed");
-                    let _ = ready_tx.send(Err(err));
+                let mut ready = Some(ready_tx);
+                while !stop_thread.load(Ordering::SeqCst) {
+                    buffer.reset_endpoint();
+                    let Err(err) = run_pw_playback(
+                        &buffer,
+                        output_device.clone(),
+                        &stop_thread,
+                        &mut ready,
+                        &flag,
+                    ) else {
+                        break;
+                    };
+                    if let Some(tx) = ready.take() {
+                        if !retry_startup {
+                            let _ = tx.send(Err(err));
+                            break;
+                        }
+                        // The actor can own a retrying worker without granting
+                        // any speech tickets. Standalone previews fail above.
+                        tracing::warn!(error = %err, "PipeWire output unavailable, retrying");
+                        if tx.send(Ok(())).is_err() {
+                            break;
+                        }
+                    }
+                    recovery::disconnect(&flag, || {
+                        tracing::warn!(error = %err, "PipeWire playback lost, retrying");
+                        buffer.interrupt(&cancel);
+                    });
+                    std::thread::park_timeout(recovery::RETRY_INTERVAL);
                 }
             })
             .map_err(|e| VoiceError::Audio(e.to_string()))?;
 
         match ready_rx.recv_timeout(Duration::from_secs(5)) {
-            Ok(Ok(())) => Ok(Self {
-                stop,
-                handle: Some(handle),
-            }),
+            Ok(Ok(())) => {
+                shared.bind_output(generation.clone());
+                Ok(Self {
+                    stop,
+                    generation,
+                    handle: Some(handle),
+                })
+            }
             Ok(Err(e)) => Err(VoiceError::Audio(e)),
-            Err(_) => Err(VoiceError::Audio(
-                "timed out starting PipeWire playback".into(),
-            )),
+            Err(_) => {
+                stop.store(true, Ordering::SeqCst);
+                Err(VoiceError::Audio(
+                    "timed out starting PipeWire playback".into(),
+                ))
+            }
         }
     }
 
     pub fn shutdown(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
         if let Some(h) = self.handle.take() {
+            h.thread().unpark();
             let _ = h.join();
         }
+        self.generation.fetch_or(1, Ordering::SeqCst);
     }
 }
 
@@ -801,16 +1103,19 @@ impl Drop for PipeWirePlayback {
 
 #[cfg(all(unix, feature = "pipewire"))]
 fn run_pw_playback(
-    buffer: PlaybackBuffer,
+    buffer: &PlaybackBuffer,
     output_device: Option<String>,
-    stop: Arc<AtomicBool>,
-    ready_tx: &std::sync::mpsc::SyncSender<Result<(), String>>,
+    stop: &AtomicBool,
+    ready: &mut Option<std::sync::mpsc::SyncSender<Result<(), String>>>,
+    generation: &AtomicU64,
 ) -> Result<(), String> {
     use pipewire as pw;
     use pw::spa::param::audio::{AudioFormat, AudioInfoRaw};
     use pw::spa::pod::Pod;
 
     pw::init();
+    #[cfg(feature = "pipewire-requested")]
+    let can_request = runtime_supports_requested();
     let mainloop = pw::main_loop::MainLoopBox::new(None).map_err(|e| e.to_string())?;
     let context =
         pw::context::ContextBox::new(mainloop.loop_(), None).map_err(|e| e.to_string())?;
@@ -831,12 +1136,27 @@ fn run_pw_playback(
         pw::stream::StreamBox::new(&core, "Kova Voice Output", props).map_err(|e| e.to_string())?;
 
     let buf_cb = buffer.clone();
+    let status = Arc::new(recovery::StreamStatus::default());
+    let state = status.clone();
+    let render = status.clone();
     let _listener = stream
         .add_local_listener_with_user_data(())
+        .state_changed(move |_, _, _, new| {
+            if matches!(
+                new,
+                pw::stream::StreamState::Error(_) | pw::stream::StreamState::Unconnected
+            ) {
+                state.failed.store(true, Ordering::Relaxed);
+            }
+        })
         .process(move |stream, _| {
             let Some(mut pw_buf) = stream.dequeue_buffer() else {
                 return;
             };
+            #[cfg(feature = "pipewire-requested")]
+            let requested = can_request.then(|| pw_buf.requested());
+            #[cfg(not(feature = "pipewire-requested"))]
+            let requested = None;
             let datas = pw_buf.datas_mut();
             if datas.is_empty() {
                 return;
@@ -845,9 +1165,11 @@ fn run_pw_playback(
             let Some(raw) = data.data() else {
                 return;
             };
-            let n_samples = (raw.len() / 4).min(1024);
-            let floats = bytemuck_cast_f32_mut(&mut raw[..n_samples * 4]);
-            buf_cb.read_into(floats);
+            let n_samples = output_frames(requested, raw.len() / 4);
+            if n_samples != 0 {
+                let floats = bytemuck_cast_f32_mut(&mut raw[..n_samples * 4]);
+                render.render(floats, 1, 0.0, |out| buf_cb.read_into(out));
+            }
 
             let chunk = data.chunk_mut();
             *chunk.offset_mut() = 0;
@@ -881,22 +1203,70 @@ fn run_pw_playback(
             pw::spa::utils::Direction::Output,
             None,
             pw::stream::StreamFlags::AUTOCONNECT
+                | pw::stream::StreamFlags::DONT_RECONNECT
                 | pw::stream::StreamFlags::MAP_BUFFERS
                 | pw::stream::StreamFlags::RT_PROCESS,
             &mut [pod],
         )
         .map_err(|e| e.to_string())?;
 
-    let _ = ready_tx.send(Ok(()));
-
     let loop_ref = mainloop.loop_();
+    let mut check = std::time::Instant::now();
     while !stop.load(Ordering::Relaxed) {
         loop_ref.iterate(Duration::from_millis(50));
+        if ready.is_some() || check.elapsed() >= recovery::CHECK_INTERVAL {
+            if !status.healthy(Some(generation), true) {
+                return Err("PipeWire output failed or stalled".into());
+            }
+            if generation.load(Ordering::SeqCst).is_multiple_of(2) {
+                if let Some(tx) = ready.take() {
+                    if tx.send(Ok(())).is_err() {
+                        return Ok(());
+                    }
+                }
+            }
+            check = std::time::Instant::now();
+        }
     }
 
     drop(_listener);
     drop(stream);
     Ok(())
+}
+
+#[cfg(all(unix, feature = "pipewire-requested"))]
+fn runtime_supports_requested() -> bool {
+    // SAFETY: PipeWire returns a static NUL-terminated library version string.
+    // Query the linked client library, which owns pw_buffer, not the server.
+    let version = unsafe { pipewire::sys::pw_get_library_version() };
+    if version.is_null() {
+        return false;
+    }
+    // SAFETY: the non-null pointer above remains valid for the process lifetime.
+    unsafe { std::ffi::CStr::from_ptr(version) }
+        .to_str()
+        .is_ok_and(supports_requested)
+}
+
+#[cfg(any(all(unix, feature = "pipewire-requested"), test))]
+fn supports_requested(version: &str) -> bool {
+    let mut parts = version.split('.').map(str::parse::<u32>);
+    matches!(
+        (parts.next(), parts.next(), parts.next()),
+        (Some(Ok(major)), Some(Ok(minor)), Some(Ok(patch)))
+            if (major, minor, patch) >= (0, 3, 49)
+    )
+}
+
+#[cfg(any(all(unix, feature = "pipewire"), test))]
+fn output_frames(requested: Option<u64>, capacity: usize) -> usize {
+    match requested {
+        // Pre-0.3.49 buffers expose capacity only. Retain the original limit
+        // so a large allocation does not drain seconds of queued speech.
+        None => capacity.min(1024),
+        Some(0) => capacity.min(512),
+        Some(frames) => frames.min(capacity as u64) as usize,
+    }
 }
 
 #[cfg(all(unix, feature = "pipewire"))]

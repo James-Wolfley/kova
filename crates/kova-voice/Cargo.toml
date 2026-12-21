@@ -6,10 +6,13 @@ license.workspace = true
 
 [features]
 default = []
+# Offline fixture and calibration tests only.
 local-dev = ["onnx"]
 native = ["pipewire", "onnx", "orpheus", "transcribe"]
 transcribe = ["onnx", "dep:transcribe-cpp", "kova-core/transcribe"]
 pipewire = ["dep:pipewire"]
+# Opt-in for builds with PipeWire >= 0.3.49 headers. Keep native compatible with Jammy.
+pipewire-requested = ["pipewire", "pipewire/v0_3_49"]
 onnx = ["dep:ort", "dep:sherpa-onnx", "dep:sha2"]
 orpheus = ["onnx", "dep:llama-cpp-2"]
 
@@ -44,6 +47,10 @@ windows = { version = "0.62.2", features = [
     "Win32_System_WinRT",
     "Win32_Foundation",
     "Win32_Media_Audio",
+    "Win32_Media_KernelStreaming",
+    "Win32_Security",
+    "Win32_System_Threading",
+    "Win32_UI_Shell_PropertiesSystem",
     "Win32_Media_Audio_Endpoints",
     "Win32_System_Com",
     "Win32_System_Com_StructuredStorage",

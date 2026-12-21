@@ -21,6 +21,29 @@ pub(super) fn runtime(s: &RuntimeSnapshot) -> Value {
     })
 }
 
+// User-only recording and privacy controls keep dedicated guidance.
+pub(super) fn validate_flat_fields(args: &Value, schema: &Value) -> Result<(), String> {
+    if args.get("dataset_logging_enabled").is_some() || args.get("dataset_dir").is_some() {
+        return Err("Only the user can change recording preferences in Diagnostics.".into());
+    }
+    if args.get("allow_screen_capture").is_some() || args.get("allow_clipboard_context").is_some() {
+        return Err("Only the user can change context access in Settings → Privacy.".into());
+    }
+    let fields = args.as_object().ok_or("Expected a settings object")?;
+    if fields.is_empty() {
+        return Err("Send at least one setting.".into());
+    }
+    let properties = schema["inputSchema"]["properties"]
+        .as_object()
+        .ok_or("Settings schema is unavailable")?;
+    for key in fields.keys() {
+        if !properties.contains_key(key) {
+            return Err(format!("Unknown setting '{key}'"));
+        }
+    }
+    Ok(())
+}
+
 // Validate every flat timing argument before changing the live configuration.
 pub(super) fn recording_times(args: &Value) -> Result<Value, String> {
     let mut patch = json!({});
@@ -72,6 +95,13 @@ pub(super) fn patched(old: &KovaConfig, patch: &Value) -> Result<KovaConfig> {
                         "Unknown setting {section}.{key}"
                     );
                     match (section.as_str(), key.as_str()) {
+                        ("ambient", "diagnostics_enabled" | "detailed_logging" | "record_activity" | "dataset_logging_enabled"
+                            | "dataset_dir" | "wake_replay") => {
+                            anyhow::bail!("Only the user can change recording preferences in Diagnostics")
+                        }
+                        ("ambient", "allow_screen_capture" | "allow_clipboard_context") => {
+                            anyhow::bail!("Only the user can change context access in Settings → Privacy")
+                        }
                         ("panel", "setup_pending" | "foreground_only")
                         | ("brain", "session_id" | "mcp_bind" | "project_dir" | "model") => {
                             anyhow::bail!("Use dedicated controls for {section}.{key}")
@@ -343,6 +373,62 @@ mod tests {
     }
 
     #[test]
+    fn flat_settings_validate_against_mcp_schema() {
+        let schema = crate::mcp::update_settings_schema();
+        let properties = schema["inputSchema"]["properties"].as_object().unwrap();
+        let all = Value::Object(
+            properties
+                .keys()
+                .map(|key| (key.clone(), Value::Null))
+                .collect(),
+        );
+        assert!(validate_flat_fields(&all, &schema).is_ok());
+        let error = validate_flat_fields(
+            &json!({"output_mode": "chat_only", "not_a_setting": true}),
+            &schema,
+        )
+        .unwrap_err();
+        assert!(error.contains("not_a_setting"));
+        assert!(validate_flat_fields(&json!(null), &schema).is_err());
+    }
+
+    #[test]
+    fn user_only_recording_and_privacy_controls_stay_rejected() {
+        let schema = crate::mcp::update_settings_schema();
+        for args in [
+            json!({"dataset_logging_enabled": true}),
+            json!({"dataset_logging_enabled": false}),
+            json!({"dataset_dir": "/tmp/kova-private"}),
+            json!({"allow_screen_capture": true}),
+            json!({"allow_clipboard_context": true}),
+        ] {
+            assert!(validate_flat_fields(&args, &schema).is_err());
+        }
+        assert!(validate_flat_fields(&json!({}), &schema).is_err());
+    }
+
+    #[test]
+    fn panel_patch_keeps_restricted_controls_and_aliases() {
+        let old = KovaConfig::default();
+        for patch in [
+            json!({"ambient":{"dataset_logging_enabled":true}}),
+            json!({"ambient":{"dataset_dir":"/tmp/elsewhere"}}),
+            json!({"ambient":{"allow_screen_capture":true}}),
+            json!({"ambient":{"allow_clipboard_context":"never"}}),
+            json!({"ambient":{"diagnostics_enabled":true,"detailed_logging":true}}),
+        ] {
+            assert!(patched(&old, &patch).is_err());
+        }
+        let aliases = patched(
+            &old,
+            &json!({"output_mode":"text_only","ambient":{"mode":"ambient_shadow"}}),
+        )
+        .unwrap();
+        assert_eq!(aliases.output_mode, OutputMode::ChatOnly);
+        assert_eq!(aliases.ambient.mode, ListeningMode::AmbientLive);
+    }
+
+    #[test]
     fn flat_media_pause_settings_apply_independently() {
         let mut cfg = KovaConfig::default();
         apply_flat_speaker_mute(&json!({"pause_media_assistant": true}), &mut cfg);
@@ -397,6 +483,7 @@ mod tests {
         assert!(control(json!({"op":"download_tts_tier_models","backend":"kokoro"})).is_ok());
         assert!(control(json!({"op":"delete_model","model_id":"kws"})).is_err());
         assert!(control(json!({"op":"quit","confirmed":true})).is_err());
+        assert!(control(json!({"op":"user_quit","confirmed":true})).is_err());
         assert!(control(json!({"op":"update_config","config":{}})).is_err());
     }
 }

@@ -16,6 +16,7 @@ use base64::Engine;
 use image::codecs::jpeg::JpegEncoder;
 use image::imageops::FilterType;
 use image::{DynamicImage, ImageFormat, RgbaImage};
+use serde::Serialize;
 #[cfg(target_os = "linux")]
 use serde::Deserialize;
 
@@ -115,6 +116,18 @@ fn is_negated_phrase(phrase: &str) -> bool {
 }
 
 impl CaptureIntent {
+    /// Resolve positions from the current layout, not the pointer. Even a
+    /// generic screenshot request can be qualified later in the sentence.
+    pub fn needs_display_selection(text: &str) -> bool {
+        let phrase = normalized_phrase(text);
+        has_any_phrase(&phrase, &["monitor", "display", "screens", "active window",
+            "left screen", "right screen", "other screen", "second screen",
+            "first screen", "third screen", "primary screen", "screen number"])
+            || phrase.split_once(" screen ").is_some_and(|(_, tail)| {
+                tail.starts_with(|c: char| c.is_ascii_digit())
+            })
+    }
+
     pub fn intersect(self, other: Self) -> Self {
         Self {
             screen: self.screen && other.screen,
@@ -129,7 +142,8 @@ impl CaptureIntent {
             return Self::default();
         }
         Self {
-            screen: has_any_phrase(&phrase, SCREEN_CAPTURE_PHRASES),
+            screen: has_any_phrase(&phrase, SCREEN_CAPTURE_PHRASES)
+                || asks_for_display(&phrase),
             clipboard: has_any_phrase(&phrase, CLIPBOARD_CAPTURE_PHRASES),
         }
     }
@@ -139,6 +153,28 @@ impl CaptureIntent {
         !is_negated_phrase(&phrase)
             && has_any_phrase(&phrase, EXISTING_SCREENSHOT_PHRASES)
     }
+}
+
+fn asks_for_display(phrase: &str) -> bool {
+    ["look at", "capture", "what's on", "what is on", "check"].iter().any(|verb| {
+        let Some((_, rest)) = phrase.split_once(&format!(" {verb} ")) else { return false; };
+        let mut words = rest.split_whitespace().peekable();
+        words.next_if(|w| matches!(*w, "my" | "the" | "this"));
+        words.next_if(|w| matches!(*w, "left" | "right" | "other" | "first" | "second" | "third" | "primary"));
+        matches!(words.next(), Some("monitor" | "display" | "screen"))
+    })
+}
+
+#[test]
+fn specific_display_requests_do_not_default_to_the_pointer() {
+    for request in ["Look at my left monitor", "Take a screenshot of the right display",
+        "What's on my second screen?", "Look at the screen 2"] {
+        assert!(CaptureIntent::from_text(request).screen);
+        assert!(CaptureIntent::needs_display_selection(request));
+    }
+    assert!(!CaptureIntent::from_text("Don't look at my left monitor").screen);
+    assert!(!CaptureIntent::from_text("Look at my notes about a monitor").screen);
+    assert!(!CaptureIntent::needs_display_selection("Look at my screen"));
 }
 
 #[test]
@@ -183,19 +219,53 @@ fn screen_shot_variant_captures_but_an_existing_screenshot_does_not() {
     ));
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CaptureTarget {
     CursorMonitor,
     ActiveWindow,
+    Monitor(String),
 }
 
 impl CaptureTarget {
-    pub fn parse(s: &str) -> Self {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "active_window" | "window" | "focused_window" => Self::ActiveWindow,
-            _ => Self::CursorMonitor,
+    pub fn parse(s: &str) -> Result<Self, String> {
+        let trimmed = s.trim();
+        if trimmed.is_empty() {
+            return Err("Capture target cannot be empty".into());
         }
+        if trimmed.eq_ignore_ascii_case("cursor_monitor") {
+            return Ok(Self::CursorMonitor);
+        }
+        if trimmed.eq_ignore_ascii_case("active_window")
+            || trimmed.eq_ignore_ascii_case("window")
+            || trimmed.eq_ignore_ascii_case("focused_window")
+        {
+            return Ok(Self::ActiveWindow);
+        }
+        if let Some((kind, name)) = trimmed.split_once(':') {
+            if kind.trim().eq_ignore_ascii_case("monitor") {
+                let name = name.trim();
+                if name.is_empty() {
+                    return Err("Monitor target requires a monitor name after 'monitor:'".into());
+                }
+                // Monitor names are case-sensitive and owned so later resolution uses the exact id.
+                return Ok(Self::Monitor(name.to_string()));
+            }
+        }
+        Err(format!(
+            "Invalid capture target '{s}'. Expected 'cursor_monitor', 'active_window', or 'monitor:<id>'."
+        ))
     }
+}
+
+/// Bounds in a single desktop coordinate space (physical on Windows, logical on Wayland).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct MonitorInfo {
+    pub id: String,
+    pub x: i32,
+    pub y: i32,
+    pub width: i32,
+    pub height: i32,
+    pub cursor: Option<bool>,
 }
 
 #[derive(Debug, Clone)]
@@ -341,39 +411,75 @@ pub fn load_attached_file(
 
 /// Returns the names of connected monitors when discoverable on this platform (e.g. `["DP-1", "DP-2"]`).
 pub fn list_monitors() -> Vec<String> {
-    #[cfg(target_os = "linux")]
-    {
-        if std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some() {
-            if let Ok(out) = Command::new("hyprctl").args(["monitors", "-j"]).output() {
-                if out.status.success() {
-                    if let Ok(mons) = serde_json::from_slice::<Vec<HyprMonitor>>(&out.stdout) {
-                        return mons.into_iter().map(|m| m.name).collect();
-                    }
-                }
-            }
-        }
-    }
-    #[cfg(windows)]
-    { screen::monitors() }
-    #[cfg(not(windows))]
-    Vec::new()
+    monitor_layout()
+        .map(|layout| layout.into_iter().map(|monitor| monitor.id).collect())
+        .unwrap_or_default()
 }
 
-/// Returns the monitor name currently containing the mouse cursor (when discoverable via Hyprland).
+/// Returns the current logical monitor layout (position and size already account for
+/// scale and rotation). Fails closed instead of inventing an all-screens fallback.
+pub fn monitor_layout() -> Result<Vec<MonitorInfo>, String> {
+    #[cfg(target_os = "linux")]
+    {
+        monitor_layout_linux()
+    }
+    #[cfg(windows)]
+    { screen::monitor_layout() }
+    #[cfg(not(any(target_os = "linux", windows)))]
+    {
+        Err("Monitor layout discovery is not implemented for this OS yet.".into())
+    }
+}
+
+fn normalized_scale(scale: f32) -> f32 {
+    if scale.is_finite() && scale > 0.05 {
+        scale
+    } else {
+        1.0
+    }
+}
+
+fn is_rotated_transform(transform: u8) -> bool {
+    matches!(transform, 1 | 3 | 5 | 7)
+}
+
+fn monitor_logical_size(width: i32, height: i32, scale: f32, rotated: bool) -> Option<(i32, i32)> {
+    if width <= 0 || height <= 0 {
+        return None;
+    }
+    let scale = normalized_scale(scale);
+    let (w, h) = if rotated {
+        (height, width)
+    } else {
+        (width, height)
+    };
+    Some((
+        (w as f32 / scale).round().max(1.0) as i32,
+        (h as f32 / scale).round().max(1.0) as i32,
+    ))
+}
+
+fn find_monitor_exact<'a>(layout: &'a [MonitorInfo], name: &str) -> Option<&'a MonitorInfo> {
+    layout.iter().find(|monitor| monitor.id == name)
+}
+
+/// Never substitute an unrelated monitor when the pointer cannot be located.
 pub fn cursor_monitor_name() -> Option<String> {
     #[cfg(target_os = "linux")]
     {
         if std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some() {
             return hyprland_cursor_monitor().map(|(name, _)| name);
         }
+        None
     }
     #[cfg(windows)]
     { screen::cursor().map(|m| m.0) }
-    #[cfg(not(windows))]
+    #[cfg(not(any(target_os = "linux", windows)))]
     None
 }
 
-/// Captures either the monitor currently containing the mouse cursor or the active window.
+/// Captures the monitor currently containing the mouse cursor, the active window,
+/// or a specifically named monitor.
 pub fn capture_screen(target: CaptureTarget, max_width: u32) -> Result<CapturedImage, String> {
     let max_width = max_width.clamp(640, 3840);
     #[cfg(target_os = "linux")]
@@ -600,38 +706,65 @@ pub fn cache_markdown_remote_images(dir: &Path, markdown: &str) -> String {
 fn capture_screen_linux(target: CaptureTarget, max_width: u32) -> Result<CapturedImage, String> {
     let is_hyprland = std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some();
 
-    if is_hyprland {
-        match target {
-            CaptureTarget::ActiveWindow => {
-                if let Some((geom, title)) = hyprland_active_window_geometry() {
-                    let raw = run_grim(&["-g", &geom, "-t", "png", "-"])?;
-                    let desc = if title.is_empty() {
-                        "Active window screenshot".to_string()
-                    } else {
-                        format!("Active window screenshot ({title})")
-                    };
-                    return normalize_encoded_image(&raw, max_width, desc);
-                }
+    match target {
+        CaptureTarget::ActiveWindow => {
+            if !is_hyprland {
+                return Err(
+                    "Active window capture on Linux requires Hyprland (`hyprctl` + `grim`)."
+                        .into(),
+                );
             }
-            CaptureTarget::CursorMonitor => {
-                if let Some((mon_name, desc)) = hyprland_cursor_monitor() {
-                    let raw = run_grim(&["-o", &mon_name, "-t", "png", "-"])?;
-                    return normalize_encoded_image(&raw, max_width, desc);
-                }
+            let (geom, title) = hyprland_active_window_geometry()
+                .ok_or_else(|| "Cannot determine the active window geometry.".to_string())?;
+            let raw = run_grim(&["-g", &geom, "-t", "png", "-"])?;
+            let desc = if title.is_empty() {
+                "Active window screenshot".to_string()
+            } else {
+                format!("Active window screenshot ({title})")
+            };
+            normalize_encoded_image(&raw, max_width, desc)
+        }
+        CaptureTarget::CursorMonitor => {
+            if !is_hyprland {
+                return Err(
+                    "Cursor monitor capture on Linux requires Hyprland (`hyprctl` + `grim`)."
+                        .into(),
+                );
+            }
+            let (mon_name, desc) = hyprland_cursor_monitor()
+                .ok_or_else(|| "Cannot determine the monitor under the cursor.".to_string())?;
+            let raw = run_grim(&["-o", &mon_name, "-t", "png", "-"])?;
+            normalize_encoded_image(&raw, max_width, desc)
+        }
+        CaptureTarget::Monitor(name) => {
+            let layout = monitor_layout()?;
+            let monitor = find_monitor_exact(&layout, &name)
+                .ok_or_else(|| format!("Monitor '{name}' was not found."))?;
+            let raw = run_grim(&["-o", &monitor.id, "-t", "png", "-"])?;
+            normalize_encoded_image(
+                &raw,
+                max_width,
+                format!("Monitor {} screenshot", monitor.id),
+            )
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn monitor_layout_linux() -> Result<Vec<MonitorInfo>, String> {
+    if std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some() {
+        match hyprland_monitor_layout() {
+            Ok(layout) => return Ok(layout),
+            Err(hypr_error) => {
+                return wlr_randr_layout().map_err(|wlr_error| {
+                    format!(
+                        "Hyprland monitor layout failed ({hypr_error}); wlr-randr fallback failed ({wlr_error})"
+                    )
+                });
             }
         }
     }
-
-    // Generic wlroots Wayland fallback (Sway, Niri, River, or Hyprland without monitor match).
-    if std::env::var_os("WAYLAND_DISPLAY").is_some() {
-        let raw = run_grim(&["-t", "png", "-"])?;
-        return normalize_encoded_image(&raw, max_width, "Wayland screen capture".into());
-    }
-
-    Err(
-        "Screen capture currently requires a Wayland session with `grim` (and `hyprctl` for cursor-monitor selection)."
-            .into(),
-    )
+    wlr_randr_layout()
 }
 
 #[cfg(target_os = "linux")]
@@ -723,6 +856,11 @@ fn default_scale() -> f32 {
 }
 
 #[cfg(target_os = "linux")]
+fn default_true() -> bool {
+    true
+}
+
+#[cfg(target_os = "linux")]
 #[derive(Debug, Deserialize)]
 struct HyprActiveWindow {
     at: [i32; 2],
@@ -737,21 +875,188 @@ fn select_hyprland_monitor<'a>(
     monitors: &'a [HyprMonitor],
 ) -> Option<&'a HyprMonitor> {
     // Prefer the monitor whose logical rectangle contains the cursor position.
-    let by_cursor = monitors.iter().find(|m| {
-        let scale = if m.scale > 0.05 { m.scale } else { 1.0 };
-        let rotated = matches!(m.transform, 1 | 3 | 5 | 7);
-        let (raw_w, raw_h) = if rotated {
-            (m.height, m.width)
-        } else {
-            (m.width, m.height)
+    monitors.iter().find(|m| {
+        let Some((log_w, log_h)) = monitor_logical_size(
+            m.width,
+            m.height,
+            m.scale,
+            is_rotated_transform(m.transform),
+        ) else {
+            return false;
         };
-        let log_w = (raw_w as f32 / scale).round() as i32;
-        let log_h = (raw_h as f32 / scale).round() as i32;
         cursor.x >= m.x && cursor.x < m.x + log_w && cursor.y >= m.y && cursor.y < m.y + log_h
-    });
-    by_cursor
-        .or_else(|| monitors.iter().find(|m| m.focused))
-        .or_else(|| monitors.first())
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn hypr_monitors_to_layout(
+    monitors: &[HyprMonitor],
+    cursor: Option<&HyprCursorPos>,
+) -> Result<Vec<MonitorInfo>, String> {
+    let mut layout = Vec::new();
+    for monitor in monitors {
+        let Some((width, height)) = monitor_logical_size(
+            monitor.width,
+            monitor.height,
+            monitor.scale,
+            is_rotated_transform(monitor.transform),
+        ) else {
+            continue;
+        };
+        let cursor_flag = cursor.map(|position| {
+            position.x >= monitor.x
+                && position.x < monitor.x + width
+                && position.y >= monitor.y
+                && position.y < monitor.y + height
+        });
+        layout.push(MonitorInfo {
+            id: monitor.name.clone(),
+            x: monitor.x,
+            y: monitor.y,
+            width,
+            height,
+            cursor: cursor_flag,
+        });
+    }
+    if layout.is_empty() {
+        return Err("No active Hyprland monitors were reported.".into());
+    }
+    Ok(layout)
+}
+
+#[cfg(target_os = "linux")]
+fn hyprland_monitor_layout() -> Result<Vec<MonitorInfo>, String> {
+    let mon_out = Command::new("hyprctl")
+        .args(["monitors", "-j"])
+        .output()
+        .map_err(|e| format!("Failed to run `hyprctl monitors -j`: {e}"))?;
+    if !mon_out.status.success() {
+        return Err(format!(
+            "`hyprctl monitors -j` failed: {}",
+            String::from_utf8_lossy(&mon_out.stderr).trim()
+        ));
+    }
+    let monitors: Vec<HyprMonitor> = serde_json::from_slice(&mon_out.stdout)
+        .map_err(|e| format!("Invalid `hyprctl monitors -j` JSON: {e}"))?;
+    let cursor = Command::new("hyprctl")
+        .args(["cursorpos", "-j"])
+        .output()
+        .ok()
+        .filter(|out| out.status.success())
+        .and_then(|out| serde_json::from_slice::<HyprCursorPos>(&out.stdout).ok());
+    hypr_monitors_to_layout(&monitors, cursor.as_ref())
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Debug, Deserialize)]
+struct WlrRandrOutput {
+    name: String,
+    #[serde(default = "default_true")]
+    enabled: bool,
+    #[serde(default)]
+    position: Option<serde_json::Value>,
+    #[serde(default = "default_scale")]
+    scale: f32,
+    #[serde(default)]
+    transform: serde_json::Value,
+    #[serde(default)]
+    current_mode: Option<WlrMode>,
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Debug, Deserialize)]
+struct WlrMode {
+    width: i32,
+    height: i32,
+}
+
+#[cfg(target_os = "linux")]
+fn wlr_transform_code(value: &serde_json::Value) -> u8 {
+    match value {
+        serde_json::Value::Number(number) => {
+            number.as_u64().map(|v| v as u8).unwrap_or(0)
+        }
+        serde_json::Value::String(text) => {
+            let normalized = text.trim().to_ascii_lowercase().replace(['_', ' '], "-");
+            match normalized.as_str() {
+                "90" | "rotate-90" => 1,
+                "180" | "rotate-180" => 2,
+                "270" | "rotate-270" => 3,
+                "flipped" | "flip" => 4,
+                "flipped-90" | "flip-90" => 5,
+                "flipped-180" | "flip-180" => 6,
+                "flipped-270" | "flip-270" => 7,
+                _ => 0,
+            }
+        }
+        _ => 0,
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn wlr_position(value: Option<&serde_json::Value>) -> (i32, i32) {
+    match value {
+        Some(serde_json::Value::Object(map)) => (
+            map.get("x").and_then(serde_json::Value::as_i64).unwrap_or(0) as i32,
+            map.get("y").and_then(serde_json::Value::as_i64).unwrap_or(0) as i32,
+        ),
+        Some(serde_json::Value::Array(values)) if values.len() >= 2 => (
+            values[0].as_i64().unwrap_or(0) as i32,
+            values[1].as_i64().unwrap_or(0) as i32,
+        ),
+        _ => (0, 0),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn wlr_outputs_to_layout(outputs: &[WlrRandrOutput]) -> Result<Vec<MonitorInfo>, String> {
+    let mut layout = Vec::new();
+    for output in outputs {
+        if !output.enabled {
+            continue;
+        }
+        let Some(mode) = output.current_mode.as_ref() else {
+            continue;
+        };
+        let Some((width, height)) = monitor_logical_size(
+            mode.width,
+            mode.height,
+            output.scale,
+            is_rotated_transform(wlr_transform_code(&output.transform)),
+        ) else {
+            continue;
+        };
+        let (x, y) = wlr_position(output.position.as_ref());
+        layout.push(MonitorInfo {
+            id: output.name.clone(),
+            x,
+            y,
+            width,
+            height,
+            cursor: None,
+        });
+    }
+    if layout.is_empty() {
+        return Err("No enabled outputs were reported by wlr-randr.".into());
+    }
+    Ok(layout)
+}
+
+#[cfg(target_os = "linux")]
+fn wlr_randr_layout() -> Result<Vec<MonitorInfo>, String> {
+    let out = Command::new("wlr-randr")
+        .arg("--json")
+        .output()
+        .map_err(|e| format!("Failed to run `wlr-randr --json`: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "`wlr-randr --json` failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    let outputs: Vec<WlrRandrOutput> = serde_json::from_slice(&out.stdout)
+        .map_err(|e| format!("Invalid `wlr-randr --json` output: {e}"))?;
+    wlr_outputs_to_layout(&outputs)
 }
 
 #[cfg(target_os = "linux")]
@@ -926,10 +1231,175 @@ mod tests {
         let right = select_hyprland_monitor(&HyprCursorPos { x: 3000, y: 2000 }, &monitors).unwrap();
         assert_eq!(right.name, "DP-2");
 
-        // Outside all bounds -> falls back to focused monitor.
-        let fallback =
-            select_hyprland_monitor(&HyprCursorPos { x: 9999, y: 9999 }, &monitors).unwrap();
-        assert_eq!(fallback.name, "DP-1");
+        assert!(select_hyprland_monitor(&HyprCursorPos { x: 9999, y: 9999 }, &monitors).is_none());
+    }
+
+    #[test]
+    fn parses_capture_targets_without_invalid_fallback() {
+        assert_eq!(
+            CaptureTarget::parse("cursor_monitor"),
+            Ok(CaptureTarget::CursorMonitor)
+        );
+        assert_eq!(
+            CaptureTarget::parse(" active_window "),
+            Ok(CaptureTarget::ActiveWindow)
+        );
+        assert_eq!(
+            CaptureTarget::parse("monitor:DP-1"),
+            Ok(CaptureTarget::Monitor("DP-1".into()))
+        );
+        assert_eq!(
+            CaptureTarget::parse("MONITOR: DP-2 "),
+            Ok(CaptureTarget::Monitor("DP-2".into()))
+        );
+        assert!(CaptureTarget::parse("").is_err());
+        assert!(CaptureTarget::parse("monitor:").is_err());
+        assert!(CaptureTarget::parse("monitor:   ").is_err());
+        assert!(CaptureTarget::parse("screen").is_err());
+        assert!(CaptureTarget::parse("all").is_err());
+    }
+
+    #[test]
+    fn logical_monitor_size_accounts_for_scale_and_rotation() {
+        assert_eq!(monitor_logical_size(3840, 2160, 1.5, false), Some((2560, 1440)));
+        assert_eq!(monitor_logical_size(2560, 1440, 1.0, true), Some((1440, 2560)));
+        assert_eq!(monitor_logical_size(1920, 1080, 1.25, true), Some((864, 1536)));
+        assert_eq!(monitor_logical_size(0, 1080, 1.0, false), None);
+        assert_eq!(monitor_logical_size(1920, 1080, 0.0, false), Some((1920, 1080)));
+    }
+
+    #[test]
+    fn resolves_named_monitor_by_exact_id_only() {
+        let layout = vec![
+            MonitorInfo {
+                id: "DP-1".into(),
+                x: 0,
+                y: 0,
+                width: 2560,
+                height: 1440,
+                cursor: Some(true),
+            },
+            MonitorInfo {
+                id: "DP-10".into(),
+                x: 2560,
+                y: 0,
+                width: 1920,
+                height: 1080,
+                cursor: Some(false),
+            },
+        ];
+        assert_eq!(find_monitor_exact(&layout, "DP-1").unwrap().id, "DP-1");
+        assert!(find_monitor_exact(&layout, "dp-1").is_none());
+        assert!(find_monitor_exact(&layout, "DP").is_none());
+    }
+
+    #[test]
+    fn monitor_info_serializes_logical_layout_fields() {
+        let value = serde_json::to_value(MonitorInfo {
+            id: "DP-1".into(),
+            x: -1920,
+            y: 0,
+            width: 1920,
+            height: 1080,
+            cursor: Some(true),
+        })
+        .unwrap();
+        assert_eq!(value["id"], "DP-1");
+        assert_eq!(value["x"], -1920);
+        assert_eq!(value["y"], 0);
+        assert_eq!(value["width"], 1920);
+        assert_eq!(value["height"], 1080);
+        assert_eq!(value["cursor"], true);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn builds_hyprland_monitor_layout_with_scale_rotation_and_cursor() {
+        let monitors = vec![
+            HyprMonitor {
+                name: "DP-1".into(),
+                description: "Left 4K".into(),
+                x: 0,
+                y: 0,
+                width: 3840,
+                height: 2160,
+                scale: 1.5,
+                transform: 0,
+                focused: true,
+            },
+            HyprMonitor {
+                name: "DP-2".into(),
+                description: "Right Vertical".into(),
+                x: 2560,
+                y: 0,
+                width: 2560,
+                height: 1440,
+                scale: 1.0,
+                transform: 1,
+                focused: false,
+            },
+        ];
+        let layout = hypr_monitors_to_layout(&monitors, Some(&HyprCursorPos { x: 3000, y: 2000 }))
+            .unwrap();
+        assert_eq!(
+            layout,
+            vec![
+                MonitorInfo {
+                    id: "DP-1".into(),
+                    x: 0,
+                    y: 0,
+                    width: 2560,
+                    height: 1440,
+                    cursor: Some(false),
+                },
+                MonitorInfo {
+                    id: "DP-2".into(),
+                    x: 2560,
+                    y: 0,
+                    width: 1440,
+                    height: 2560,
+                    cursor: Some(true),
+                },
+            ]
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn builds_wlr_randr_monitor_layout_from_json() {
+        let outputs: Vec<WlrRandrOutput> = serde_json::from_str(
+            r#"[
+                {
+                    "name": "HDMI-A-1",
+                    "enabled": true,
+                    "position": {"x": 0, "y": 0},
+                    "scale": 1.5,
+                    "transform": "90",
+                    "current_mode": {"width": 1920, "height": 1080}
+                },
+                {
+                    "name": "eDP-1",
+                    "enabled": false,
+                    "position": {"x": 1280, "y": 0},
+                    "scale": 1.0,
+                    "transform": "normal",
+                    "current_mode": {"width": 2560, "height": 1600}
+                }
+            ]"#,
+        )
+        .unwrap();
+        let layout = wlr_outputs_to_layout(&outputs).unwrap();
+        assert_eq!(
+            layout,
+            vec![MonitorInfo {
+                id: "HDMI-A-1".into(),
+                x: 0,
+                y: 0,
+                width: 720,
+                height: 1280,
+                cursor: None,
+            }]
+        );
     }
 
     #[test]

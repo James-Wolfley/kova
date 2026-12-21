@@ -13,30 +13,30 @@ use windows_registry::CURRENT_USER;
 const RUN: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 const VALUE: &str = "Kova";
 
-pub fn keep_running_after_close(config: &kova_core::KovaConfig) -> bool {
-    !config.panel.setup_pending && !config.panel.foreground_only && config.autostart
-}
-
 #[test]
-fn windows_setup_owns_daemon_until_background_confirmed() {
+fn windows_service_start_rejects_pending_setup() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let paths = KovaPaths {
+        config_dir: tmp.path().join("config"),
+        state_dir: tmp.path().join("state"),
+        data_dir: tmp.path().join("data"),
+        runtime_dir: tmp.path().join("runtime"),
+    };
     let mut config = kova_core::KovaConfig::default();
-    for pending in [false, true] {
-        for window in [false, true] {
-            for enabled in [false, true] {
-                config.panel.setup_pending = pending;
-                config.panel.foreground_only = window;
-                config.autostart = enabled;
-                assert_eq!(
-                    keep_running_after_close(&config),
-                    (pending, window, enabled) == (false, false, true)
-                );
-            }
-        }
-    }
+    config.ambient.dataset_dir = tmp.path().join("datasets");
+    config.panel.setup_pending = true;
+    config.save(&paths)?;
+    let error = start_service(&paths).unwrap_err().to_string();
+    assert!(error.contains("finish setup"), "{error}");
+    Ok(())
 }
 
 pub fn is_enabled() -> bool {
     !KovaPaths::resolve().is_portable() && !kova_core::paths::Locations::isolated() && login_command().is_some()
+}
+
+pub fn login_snapshot() -> Option<String> {
+    login_command()
 }
 
 pub fn login_command() -> Option<String> {
@@ -127,8 +127,9 @@ fn start(paths: &KovaPaths, window_owned: bool) -> Result<()> {
     let mut child = command
         .arg("daemon")
         .creation_flags(0x08000000) // CREATE_NO_WINDOW
-        .stdout(log.try_clone()?)
-        .stderr(log)
+        .stdout(log)
+        // Only stdout passes through the structured diagnostics filter.
+        .stderr(Stdio::null())
         .spawn()?;
     let deadline = std::time::Instant::now() + Duration::from_secs(15);
     while std::time::Instant::now() < deadline {
@@ -141,11 +142,7 @@ fn start(paths: &KovaPaths, window_owned: bool) -> Result<()> {
                 bail!("Another Kova instance started. Close it and try again.");
             }
             if window_owned {
-                let pipe = child.stdin.take().context("Missing window lifetime pipe")?;
-                std::thread::spawn(move || {
-                    let _pipe = pipe;
-                    let _ = child.wait();
-                });
+                crate::install::own_window_daemon(child)?;
             }
             return Ok(());
         }
@@ -175,6 +172,10 @@ pub fn stop_service(paths: &KovaPaths) -> Result<()> {
 }
 
 pub fn restart_service(paths: &KovaPaths) -> Result<()> {
+    anyhow::ensure!(
+        !kova_core::KovaConfig::load(paths)?.panel.setup_pending,
+        "Open Kova to finish setup first."
+    );
     stop_service(paths)?;
     start_service(paths)
 }

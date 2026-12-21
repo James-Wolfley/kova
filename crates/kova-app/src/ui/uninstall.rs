@@ -20,6 +20,10 @@ pub(super) struct State {
 }
 
 impl State {
+    pub(super) fn is_open(&self) -> bool {
+        self.stage != Stage::Closed
+    }
+
     fn open(&mut self) {
         *self = Self {
             stage: Stage::Choose,
@@ -311,7 +315,7 @@ fn choice_dialog(sys: &State, k: &Kit, overlays: &mut Vec<El>) {
                 ))
                 .child(choice_card(
                     "Delete my Kova data",
-                    "Also erase settings, chats, dictations, credentials, models, the local assistant workspace and managed OpenCode.",
+                    "Also erase settings, chats, dictations, credentials, models, managed OpenCode state and its installed runtime. Assistant workspaces and personal skills stay intact.",
                     sys.wipe,
                     true,
                     k,

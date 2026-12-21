@@ -429,6 +429,11 @@ impl ManagedRuntime {
     }
 }
 
+// A concurrent fork temporarily inherits open file descriptions until exec.
+// Keep child launches apart from tests that drop and immediately reacquire locks.
+#[cfg(test)]
+pub(crate) static LOCK_TEST: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -458,6 +463,7 @@ mod tests {
 
     #[test]
     fn private_root_excludes_other_supervisors() -> Result<()> {
+        let _guard = LOCK_TEST.blocking_lock();
         let temp = tempfile::tempdir()?;
         let root = temp.path().join("managed");
         let lock = prepare(&root)?;
@@ -486,6 +492,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn cancelled_start_kills_child_and_releases_lock() -> Result<()> {
+        let _guard = LOCK_TEST.lock().await;
         let temp = tempfile::tempdir()?;
         let root = temp.path().join("managed");
         let executable = temp.path().join("stub");

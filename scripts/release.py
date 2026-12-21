@@ -22,11 +22,13 @@ from urllib.parse import urlsplit
 
 sys.dont_write_bytecode = True
 from cross import package
+from linux_abi import check_linux_version_requirements
 from native_inputs import inventory
 
 ROOT = Path(__file__).resolve().parents[1]
 PIN = "crates/kova-app/src/update-key.txt"
 DOWNLOAD = "https://github.com/James-Wolfley/kova/releases/download"
+SOURCE = "https://raw.githubusercontent.com/James-Wolfley/kova/refs/tags"
 FEED = "https://github.com/James-Wolfley/kova/releases/latest/download"
 LINUX = "linux-x86_64"
 WINDOWS = "windows-x86_64-vulkan"
@@ -285,9 +287,13 @@ def stage_sources(staged, tag, hashes, key, markers):
     if (staged / sums.name).read_text() != expected:
         raise ValueError("Wrong MPL checksum list")
     text = (staged / notice.name).read_bytes()
-    if f"{DOWNLOAD}/{tag}/{archive.name}\n".encode() not in text:
+    if f"{SOURCE}/{tag}/docs/third-party/{archive.name}\n".encode() not in text:
         raise ValueError("Wrong MPL source URL")
     check_source_archive(staged / archive.name, text)
+    tracked = ROOT / "docs/third-party" / archive.name
+    git("ls-files", "--error-unmatch", f"docs/third-party/{archive.name}")
+    if tracked.is_symlink() or not tracked.is_file() or digest(tracked) != hashes[str(archive)]:
+        raise ValueError("Repository MPL archive differs from verified sources")
     with zipfile.ZipFile(staged / INPUTS[WINDOWS].name) as windows:
         if (text not in windows.read(package.NOTICES)
                 or text not in (staged / package.NOTICES).read_bytes()):
@@ -336,6 +342,7 @@ def stage(args):
                 raise ValueError(f"Verified checksum mismatch: {source}")
             if target == LINUX:
                 check_contents(artifact, markers, pin, target=LINUX)
+                check_linux_version_requirements(artifact)
                 if linux_version(artifact) != (target, args.version):
                     raise ValueError("Wrong Linux target or version")
                 expected = b"\n".join((staged / path.name).read_bytes() for path in LINUX_TEXTS)
@@ -355,9 +362,8 @@ def stage(args):
             raise ValueError(f"Verified checksum mismatch: {WINDOWS_EXE}")
         check_windows_setup(exe_artifact, verified[WINDOWS][0], markers)
         stage_sources(staged, tag, hashes, key, markers)
-        # Both downloads carry their notices. The source archive contains its
-        # own notice and full SHA256SUMS. Keep the review inputs off GitHub.
-        for path in (*LINUX_TEXTS, *mpl_files(tag)[1:]):
+        # Downloads carry notices. The tagged repository hosts the source archive.
+        for path in (*LINUX_TEXTS, *mpl_files(tag)):
             (staged / path.name).unlink()
         # Never use the signing key until every package has passed review checks.
         for target, (artifact, sha) in verified.items():

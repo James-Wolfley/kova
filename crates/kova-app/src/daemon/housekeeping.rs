@@ -51,7 +51,7 @@ impl DaemonInner {
     pub(super) fn quiet(&self) -> bool {
         !self.review.pending
             && self.turns.boundary.is_none()
-            && !self.brain_awaiting_speech
+            && self.delivery.slot.is_none()
             && !matches!(
                 self.phase,
                 VoicePhase::Thinking | VoicePhase::Capturing | VoicePhase::Speaking
@@ -357,6 +357,9 @@ mod tests {
         )?;
         assert_eq!(book.apply_housekeeping(edits, sid, 2)?, 1);
         let mut expected = book.projection()?;
+        client.set_brain_settings(sid, &json!({"current":"old"})).await?;
+        client.set_brain_settings(sid, &json!({"current":"new"})).await?;
+        assert!(client.set_brain_settings("ses_test/other", &json!({})).await.is_err());
         client.sync_memory(sid, &expected).await?;
         book.synced = Some((client.base_url().into(), sid.into()));
         client.compact_session(sid).await?;
@@ -373,6 +376,7 @@ mod tests {
         assert_eq!(book.projection()?, expected);
         client.sync_memory(sid, &book.projection()?).await?;
         expected.insert("other".into(), json!("keep"));
+        expected.insert("kova.settings".into(), json!({"current":"new"}));
         assert_eq!(*entries.lock().await, expected);
         server.abort();
         Ok(())

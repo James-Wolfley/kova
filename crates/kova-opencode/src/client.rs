@@ -102,16 +102,27 @@ impl OpenCodeClient {
             .collect())
     }
 
+    fn instruction_entries(&self, session: &str) -> Result<String, OpenCodeError> {
+        if !session.starts_with("ses_") || !session.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_') {
+            return Err(OpenCodeError::InvalidInput("Invalid Brain session ID".into()));
+        }
+        Ok(format!("{}/api/experimental/session/{session}/instructions/entries", self.base_url))
+    }
+
+    /// Replace only Kova's current settings, independently of notebook retention.
+    pub async fn set_brain_settings(&self, session: &str, settings: &Value) -> Result<(), OpenCodeError> {
+        let url = format!("{}/kova.settings", self.instruction_entries(session)?);
+        let request = self.http.put(url).json(&serde_json::json!({"value": settings}));
+        Self::check_empty(self.auth(request).send().await?).await
+    }
+
     /// Only reconcile the Brain's notebook. Never touch other instruction sources.
     pub async fn sync_memory(
         &self,
         session: &str,
         desired: &std::collections::BTreeMap<String, Value>,
     ) -> Result<(), OpenCodeError> {
-        if !session.starts_with("ses_") || !session.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_') {
-            return Err(OpenCodeError::InvalidInput("Invalid Brain session ID".into()));
-        }
-        let url = format!("{}/api/experimental/session/{session}/instructions/entries", self.base_url);
+        let url = self.instruction_entries(session)?;
         let resp = self.auth(self.http.get(&url)).send().await?;
         let remote: DataEnvelope<Vec<Value>> = Self::check_json(resp).await?;
         let current: std::collections::BTreeMap<_,_> = remote.data.iter().filter_map(|item| {
@@ -387,10 +398,18 @@ impl OpenCodeClient {
     }
 
     pub async fn completion_prompt(&self, session_id: &str, text: &str, inbox: &str) -> Result<String, OpenCodeError> {
-        // V2 returns the original item on retries, including while still queued.
-        self.post_prompt(session_id, serde_json::json!({
-            "id": format!("msg_kova_{inbox}"), "text": text, "delivery": "queue"
-        })).await
+        self.brain_prompt(session_id, &format!("msg_kova_{inbox}"), text, &[]).await
+    }
+
+    /// Register this ID locally before sending. V2 returns the same item on retries.
+    pub async fn brain_prompt(
+        &self, session_id: &str, inbox: &str, text: &str, files: &[PromptFileAttachment],
+    ) -> Result<String, OpenCodeError> {
+        let mut body = serde_json::json!({ "id": inbox, "text": text, "delivery": "queue" });
+        if !files.is_empty() {
+            body["files"] = serde_json::json!(files);
+        }
+        self.post_prompt(session_id, body).await
     }
 
     /// Sends an async prompt with optional file/image attachments (`data:` URIs or `file:` URIs)

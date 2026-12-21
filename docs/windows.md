@@ -31,8 +31,13 @@ Settings live under `%APPDATA%\kova`, with models, state and `daemon.log` under
 `%LOCALAPPDATA%\kova`. The log is append-only.
 
 The package uses WASAPI shared mode with floating-point endpoints, including
-speaker loopback. PipeWire echo cancellation and the Linux tray icon are
-Linux-only. Some applications return a blank image for window capture.
+speaker loopback. PipeWire echo cancellation is Linux-only. Some applications
+return a blank image for window capture.
+
+The notification-area icon uses the same controls as the Linux tray icon:
+left-click opens Chat; right-click offers Open chat, Open control panel, Listen
+now, Mute microphone, Stop responding, Pin overlay, Output mode and Quit Kova.
+The icon reflects the voice phase and follows reduced-motion settings.
 
 ## Speech and graphics requirements
 

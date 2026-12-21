@@ -4,6 +4,8 @@ mod brain_project;
 mod context_capture;
 mod daemon;
 mod diagnostics;
+mod support_archive;
+mod support_report;
 mod dictation_output;
 mod dataset;
 mod gatekeeper;
@@ -389,7 +391,6 @@ fn run_service(paths: &KovaPaths, action: ServiceAction) -> Result<()> {
             println!("Kova service restarted.");
         }
         ServiceAction::Enable => {
-            #[cfg(windows)]
             anyhow::ensure!(
                 !kova_core::KovaConfig::load(paths)?.panel.setup_pending,
                 "Finish setup before enabling startup at login."
@@ -427,7 +428,8 @@ fn ensure_daemon_started(paths: &KovaPaths) -> Result<()> {
     if rt.block_on(ipc::is_daemon_running(paths)) {
         return Ok(());
     }
-    if kova_core::KovaConfig::load(paths)?.panel.foreground_only {
+    let config = kova_core::KovaConfig::load(paths)?;
+    if config.panel.setup_pending || config.panel.foreground_only {
         return service::start_foreground(paths);
     }
     service::start_service(paths)
@@ -501,13 +503,13 @@ async fn run_ctl(paths: &KovaPaths, action: CtlAction) -> Result<()> {
                 let out = serde_json::json!({
                     "text": icon,
                     "class": class,
-                    "tooltip": format!("Kova: {} ({})", snap.phase.label(), snap.health.brain.detail),
+                    "tooltip": format!("Kova: {} ({})", snap.status_label(), snap.health.brain.detail),
                 });
                 println!("{out}");
             } else if json {
                 println!("{}", serde_json::to_string_pretty(&snap)?);
             } else {
-                println!("Phase:      {}", snap.phase.label());
+                println!("Phase:      {}", snap.status_label());
                 println!("Listening:  {}", snap.listening);
                 println!("Muted:      {}", snap.muted);
                 println!("Voice:      {}", snap.health.voice.detail);
@@ -561,7 +563,7 @@ async fn run_ctl(paths: &KovaPaths, action: CtlAction) -> Result<()> {
                 },
                 CtlAction::Unload => ControlRequest::UnloadModels,
                 CtlAction::Reload => ControlRequest::ReloadModels,
-                CtlAction::Quit => ControlRequest::Quit,
+                CtlAction::Quit => ControlRequest::UserQuit,
                 CtlAction::Status { .. } => unreachable!(),
             };
             match ipc::send_request(paths, &req).await? {
@@ -572,7 +574,7 @@ async fn run_ctl(paths: &KovaPaths, action: CtlAction) -> Result<()> {
                     Ok(())
                 }
                 ControlResponse::Error { message } => anyhow::bail!("{message}"),
-                ControlResponse::Dictations { .. } | ControlResponse::Snapshot { .. } | ControlResponse::Memory { .. } | ControlResponse::Provider { .. } => Ok(()),
+                ControlResponse::UserQuit | ControlResponse::AudioLevels { .. } | ControlResponse::Dictations { .. } | ControlResponse::Snapshot { .. } | ControlResponse::Memory { .. } | ControlResponse::Provider { .. } => Ok(()),
             }
         }
     }

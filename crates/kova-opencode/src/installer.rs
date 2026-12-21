@@ -436,6 +436,7 @@ mod tests {
 
     #[test]
     fn reinstall_repairs_tampered_binary_and_marker() -> Result<()> {
+        let _guard = crate::managed::LOCK_TEST.blocking_lock();
         let temp = tempfile::tempdir()?;
         let root = temp.path().join("runtime");
         let path = stage(&root, b"abc", 1)?;
@@ -452,6 +453,7 @@ mod tests {
 
     #[test]
     fn install_cannot_bypass_migration() -> Result<()> {
+        let _guard = crate::managed::LOCK_TEST.blocking_lock();
         let temp = tempfile::tempdir()?;
         let root = &temp.path().join("runtime");
         let old = stage(root, b"abc", 0)?;

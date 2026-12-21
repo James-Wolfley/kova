@@ -222,6 +222,7 @@ impl TtsEngine for KokoroTts {
 
             if !pcm.is_empty() {
                 suppress_kokoro_whine(&mut pcm);
+                let pcm = trim_sentence_padding(&pcm);
                 // Push in ~200 ms chunks so cancellation feels instant.
                 for chunk in pcm.chunks(4800) {
                     sink.push_samples(chunk, cancel)?;
@@ -341,7 +342,33 @@ fn load_lexicon(dir: &Path) -> HashMap<String, String> {
     map
 }
 
+// Kokoro pads each inference independently. Keep a short breath on either
+// side, including room for quiet consonants. Never cut inside the sentence.
+fn trim_sentence_padding(pcm: &[f32]) -> &[f32] {
+    const FRAME: usize = 240; // 10 ms at 24 kHz
+    let audible = |frame: &[f32]| {
+        frame.iter().map(|x| x * x).sum::<f32>() > frame.len() as f32 * 1e-6
+    };
+    let Some(first) = pcm.chunks(FRAME).position(audible) else {
+        return pcm;
+    };
+    let last = pcm.chunks(FRAME).rposition(audible).unwrap();
+    let start = first.saturating_sub(10) * FRAME;
+    let end = ((last + 1 + 16) * FRAME).min(pcm.len());
+    &pcm[start..end]
+}
+
 fn split_sentences(text: &str) -> Vec<String> {
+    // Expand only in the speech copy. Keep the period for a real sentence
+    // ending, and spell out both initials so "a.m." isn't read as the verb.
+    static TITLE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"\bDr\. (\p{Lu})").unwrap()
+    });
+    static TIME: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"([0-9]) ?([aApP])\.[mM]\. (\p{Ll})").unwrap()
+    });
+    let text = TITLE.replace_all(text, "Doctor $1");
+    let text = TIME.replace_all(&text, "$1 $2 M $3");
     let mut out = Vec::new();
     let mut cur = String::new();
     let chars: Vec<char> = text.chars().collect();
@@ -351,14 +378,14 @@ fn split_sentences(text: &str) -> Vec<String> {
         let next_space = chars.get(i + 1).is_some_and(|n| n.is_whitespace());
         if (matches!(c, '.' | '!' | '?' | ';') && (at_end || next_space)) || cur.len() >= 220 {
             let t = cur.trim().to_string();
-            if !t.is_empty() {
+            if t.chars().any(char::is_alphanumeric) {
                 out.push(t);
             }
             cur.clear();
         }
     }
     let rem = cur.trim().to_string();
-    if !rem.is_empty() {
+    if rem.chars().any(char::is_alphanumeric) {
         out.push(rem);
     }
     out
@@ -373,8 +400,17 @@ fn text_to_phonemes(text: &str, lexicon: &HashMap<String, String>) -> String {
             return;
         }
         let lower = w.to_ascii_lowercase();
-        if let Some(ipa) = lexicon.get(&lower) {
+        let bare = lower.trim_matches('\'');
+        if let Some(ipa) = lexicon.get(&lower).or_else(|| lexicon.get(bare)) {
             out.push_str(ipa);
+        } else if let Some((left, right)) = bare.split_once('\'')
+            && right.len() > 1 && !matches!(right, "ll" | "ve" | "re")
+            && let (Some(a), Some(b)) = (lexicon.get(left), lexicon.get(right))
+        {
+            // A closing quote without whitespace can separate two ordinary words.
+            out.push_str(a);
+            out.push(' ');
+            out.push_str(b);
         } else {
             out.push_str(&fallback_grapheme_to_ipa(&lower));
         }
@@ -382,17 +418,18 @@ fn text_to_phonemes(text: &str, lexicon: &HashMap<String, String>) -> String {
     };
 
     for ch in text.chars() {
-        if ch.is_ascii_alphabetic() || ch == '\'' {
-            word.push(ch);
+        if ch.is_ascii_alphabetic() || matches!(ch, '\'' | '’') {
+            word.push(if ch == '’' { '\'' } else { ch });
         } else {
             flush_word(&mut word, &mut out);
             match ch {
-                ' ' | '\t' | '\n' => {
+                // A dash is a word boundary, not a long prosodic pause.
+                ' ' | '\t' | '\n' | '—' | '–' | '―' | '‒' | '‑' | '-' | '…' => {
                     if !out.ends_with(' ') && !out.is_empty() {
                         out.push(' ');
                     }
                 }
-                ',' | '.' | '!' | '?' | ';' | ':' | '—' | '-' => out.push(ch),
+                ',' | '.' | '!' | '?' | ';' | ':' => out.push(ch),
                 '0'..='9' => {
                     let digit_word = match ch {
                         '0' => "zero",
@@ -469,6 +506,41 @@ fn fallback_grapheme_to_ipa(word: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn titles_and_times_do_not_split_continuing_sentences() {
+        assert_eq!(split_sentences("Ask Dr. Smith."), ["Ask Doctor Smith."]);
+        assert_eq!(split_sentences("At 3:15 p.m. today."), ["At 3:15 p M today."]);
+        assert_eq!(split_sentences("At 8A.M. tomorrow."), ["At 8 A M tomorrow."]);
+        assert_eq!(split_sentences("At 8 a.m. Then go."), ["At 8 a.m.", "Then go."]);
+        assert_eq!(split_sentences("I am ready."), ["I am ready."]);
+    }
+
+    #[test]
+    fn kokoro_preserves_word_boundaries_and_skips_punctuation_only_segments() {
+        let lex = HashMap::from([
+            ("yes".into(), "jɛs".into()),
+            ("now".into(), "naʊ".into()),
+            ("it's".into(), "ɪts".into()),
+        ]);
+        for mark in ["—", " — ", "–", " - ", "——", "…", "‑"] {
+            assert_eq!(text_to_phonemes(&format!("Yes{mark}now"), &lex), "jɛs naʊ");
+        }
+        assert_eq!(text_to_phonemes("It’s now.", &lex), "ɪts naʊ.");
+        assert_eq!(text_to_phonemes("Yes’now", &lex), "jɛs naʊ");
+        assert_eq!(text_to_phonemes("‘Yes’ now", &lex), "jɛs naʊ");
+        assert_eq!(split_sentences("Yes . . . now!"), ["Yes .", "now!"]);
+    }
+
+    #[test]
+    fn padding_trim_leaves_quiet_speech_and_internal_breaks_untouched() {
+        let mut pcm = vec![0.0001; 200 * 240];
+        pcm[50 * 240..51 * 240].fill(0.002);
+        pcm[150 * 240..151 * 240].fill(0.002);
+        assert_eq!(trim_sentence_padding(&pcm), &pcm[40 * 240..167 * 240]);
+        assert_eq!(trim_sentence_padding(&pcm[..100]), &pcm[..100]);
+        assert_eq!(trim_sentence_padding(&pcm[50 * 240..151 * 240]), &pcm[50 * 240..151 * 240]);
+    }
 
     #[test]
     fn notch_handles_short_or_silent_sentences() {

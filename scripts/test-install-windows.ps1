@@ -21,7 +21,12 @@ function Get-KovaStatus {
 
 function Start-KovaDaemon {
     param([string]$Exe)
-    $process = Start-Process -FilePath $Exe -ArgumentList 'daemon' -PassThru -WindowStyle Hidden
+    $info = [Diagnostics.ProcessStartInfo]::new($Exe, 'daemon')
+    $info.UseShellExecute = $false
+    $info.CreateNoWindow = $true
+    $info.RedirectStandardInput = $true
+    $info.EnvironmentVariables['KOVA_WINDOW_PIPE'] = '1'
+    $process = [Diagnostics.Process]::Start($info)
     $deadline = [DateTime]::UtcNow.AddSeconds(25)
     while ([DateTime]::UtcNow -lt $deadline) {
         if ($process.HasExited) { throw "Kova daemon exited during setup ($($process.ExitCode))" }
@@ -95,10 +100,23 @@ try {
     # the daemon profile used below.
     Set-KovaDirectories (Join-Path $root 'suite')
     New-Item -ItemType Directory -Force $env:KOVA_STATE_DIR | Out-Null
-    $results = & $suite windows_setup_uses_shared_onboarding local_setup_skips_brain brain_page_offers_pairing shared_voiceprint_is_recoverable windows_setup_owns_daemon_until_background_confirmed --test-threads=1
+    $wizardTests = @(
+        'ui::dictation::tests::setup_uses_shared_onboarding_consent_and_completion'
+        'ui::dictation::tests::local_setup_skips_brain_and_spoken_replies'
+        'ui::setup::tests::brain_page_offers_pairing_and_requires_install_confirmation'
+        'ui::tests::shared_voiceprint_is_recoverable'
+        'daemon::background_lifetime_and_pending_restart_are_derived_from_config'
+        'service::windows_service_start_rejects_pending_setup'
+    )
+    $results = & $suite --exact @wizardTests --test-threads=1 --format pretty --color never
+    $suiteExit = $LASTEXITCODE
     $results | Out-Host
-    if ($LASTEXITCODE -or !(($results -join "`n") -match 'test result: ok\. 5 passed')) {
-        throw 'Wizard test failed'
+    if ($suiteExit) { throw "Wizard tests exited with code $suiteExit" }
+    # Rust's test harness exits successfully even when a filter matches nothing.
+    foreach ($test in $wizardTests) {
+        if ($results -cnotcontains "test $test ... ok") {
+            throw "Wizard test missing or did not pass: $test"
+        }
     }
 
     Set-KovaDirectories (Join-Path $root 'run')
@@ -141,7 +159,10 @@ try {
     if ($saved -notmatch '(?m)^[ \t]*setup_pending[ \t]*=[ \t]*true[ \t]*\r?$') {
         throw 'Pending setup was not saved'
     }
-    Stop-KovaDaemon -Exe $exe -Process $daemon
+    $daemon.StandardInput.Close()
+    if (!$daemon.WaitForExit(15000) -or $daemon.ExitCode -ne 0) {
+        throw 'Pending setup did not stop when its window closed'
+    }
     $daemon = $null
 
     $started = Start-KovaDaemon -Exe $exe

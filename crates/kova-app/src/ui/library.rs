@@ -103,7 +103,7 @@ pub(super) struct Library {
     skills: Vec<Skill>,
     preview: Option<Package>,
     viewing: Option<String>,
-    edit: Option<(PathBuf, TextEdit)>,
+    pub(super) edit: Option<(PathBuf, TextEdit)>,
 }
 struct Skill {
     id: String,

@@ -10,6 +10,12 @@ pub(super) struct TasksPanel {
     drafts: HashMap<String, TextEdit>,
 }
 
+impl TasksPanel {
+    pub(super) fn has_drafts(&self) -> bool {
+        self.drafts.values().any(|draft| !draft.text.is_empty())
+    }
+}
+
 #[derive(Default, Deserialize)]
 struct Status {
     attachments: Vec<Attachment>,

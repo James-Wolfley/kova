@@ -63,6 +63,44 @@ pub fn resample_linear(input: &[f32], from_hz: u32, to_hz: u32) -> Vec<f32> {
     out
 }
 
+/// One per stream. Phase is relative to the first retained input sample,
+/// in units of 1 / output_rate. Never round each callback independently.
+#[derive(Default)]
+pub(crate) struct LinearStream {
+    pending: Vec<f32>,
+    phase: u64,
+}
+
+impl LinearStream {
+    pub(crate) fn convert(&mut self, input: &[f32], from: u32, to: u32, eof: bool) -> Vec<f32> {
+        let (step, unit) = (u64::from(from), u64::from(to));
+        if step == 0 || unit == 0 {
+            return Vec::new();
+        }
+        self.pending.extend_from_slice(input);
+        let end = self.pending.len() as u64 * unit;
+        let mut out = Vec::with_capacity((end / step + 1) as usize);
+        // Wait for half an output period before counting the next sample,
+        // and for its right neighbour before interpolating across a split.
+        while self.phase + step.div_ceil(2) <= end {
+            let index = (self.phase / unit) as usize;
+            let frac = self.phase % unit;
+            let left = self.pending[index];
+            let right = match self.pending.get(index + 1) {
+                Some(&value) => value,
+                None if eof || frac == 0 => left,
+                None => break,
+            };
+            out.push(left + (right - left) * (frac as f32 / unit as f32));
+            self.phase += step;
+        }
+        let consumed = (self.phase / unit).min(self.pending.len() as u64);
+        self.pending.drain(..consumed as usize);
+        self.phase -= consumed * unit;
+        out
+    }
+}
+
 /// Gentle real-time streaming output gain normalizer for chunked TTS playback.
 /// Brings quiet chunked streams cleanly up toward conversational loudness without pumping.
 pub struct StreamingOutputNormalizer {
@@ -271,7 +309,8 @@ pub struct StreamingAudioDecoder {
     sample_rate: u32,
     bits_per_sample: u16,
     pcm_carry: Vec<u8>,
-    aligned_blocks: bool,
+    resampler: LinearStream,
+    remaining: Option<usize>,
 }
 
 impl StreamingAudioDecoder {
@@ -286,7 +325,8 @@ impl StreamingAudioDecoder {
             sample_rate: default_rate,
             bits_per_sample: 16,
             pcm_carry: Vec::new(),
-            aligned_blocks: false,
+            resampler: LinearStream::default(),
+            remaining: None,
         }
     }
 
@@ -347,6 +387,9 @@ impl StreamingAudioDecoder {
                     ]);
                 } else if id == b"data" {
                     self.header_parsed = true;
+                    if size != 0 && size != u32::MAX as usize {
+                        self.remaining = Some(size);
+                    }
                     let remaining = self.header_buf[pos..].to_vec();
                     self.header_buf.clear();
                     return self.decode_chunk(&remaining);
@@ -363,30 +406,25 @@ impl StreamingAudioDecoder {
         self.decode_chunk(bytes)
     }
 
-    /// For 44.1 kHz input, Whole 40 ms blocks map to exactly 960
-    /// output samples, keeping both interpolation and gain independent of
-    /// HTTP fragmentation. Flush the final partial block at EOF.
-    #[cfg(test)]
-    pub(crate) fn align_blocks(&mut self) {
-        self.aligned_blocks = true;
-    }
-
-    #[cfg(test)]
     pub(crate) fn finish(&mut self) -> Result<Vec<f32>, String> {
-        self.aligned_blocks = false;
-        self.decode_chunk(&[])
+        let mut tail = Vec::new();
+        if !self.header_parsed && self.header_buf.len() < 4 {
+            let data = std::mem::take(&mut self.header_buf);
+            tail = self.decode_chunk(&data)?;
+        }
+        tail.extend(self.resampler.convert(&[], self.sample_rate, PLAYBACK_SAMPLE_RATE, true));
+        Ok(tail)
     }
 
     fn decode_chunk(&mut self, bytes: &[u8]) -> Result<Vec<f32>, String> {
-        self.pcm_carry.extend_from_slice(bytes);
+        let count = self.remaining.unwrap_or(bytes.len()).min(bytes.len());
+        if let Some(left) = &mut self.remaining {
+            *left -= count;
+        }
+        self.pcm_carry.extend_from_slice(&bytes[..count]);
         let bytes_per_sample = (self.bits_per_sample as usize / 8).max(2);
         let frame_bytes = bytes_per_sample * self.channels.max(1) as usize;
-        let block_bytes = if self.aligned_blocks && matches!(self.sample_rate, 44_100 | 24_000) {
-            frame_bytes * (self.sample_rate as usize / 25)
-        } else {
-            frame_bytes
-        };
-        let usable = (self.pcm_carry.len() / block_bytes) * block_bytes;
+        let usable = (self.pcm_carry.len() / frame_bytes) * frame_bytes;
         if usable == 0 {
             return Ok(Vec::new());
         }
@@ -394,7 +432,10 @@ impl StreamingAudioDecoder {
         self.pcm_carry.drain(..usable);
         let mono = decode_pcm_bytes(&chunk, self.audio_format, self.channels, self.bits_per_sample)?;
         if self.sample_rate != PLAYBACK_SAMPLE_RATE {
-            Ok(resample_linear(&mono, self.sample_rate, PLAYBACK_SAMPLE_RATE))
+            if !(8_000..=384_000).contains(&self.sample_rate) {
+                return Err("Unsupported audio stream sample rate".into());
+            }
+            Ok(self.resampler.convert(&mono, self.sample_rate, PLAYBACK_SAMPLE_RATE, false))
         } else {
             Ok(mono)
         }
@@ -409,15 +450,33 @@ mod tests {
     fn resampling_preserves_phase_and_tail_across_odd_reads() {
         let raw: Vec<_> = (0..9137_i16).flat_map(i16::to_le_bytes).collect();
         let mut decoder = StreamingAudioDecoder::new(44_100);
-        decoder.align_blocks();
         let mut pcm = Vec::new();
         for chunk in raw.chunks(17) {
             pcm.extend(decoder.push(chunk).unwrap());
         }
-        assert_eq!(pcm.len(), 5 * 960);
         pcm.extend(decoder.finish().unwrap());
-        let expected = StreamingAudioDecoder::new(44_100).push(&raw).unwrap();
-        assert_eq!(pcm, expected);
+        let samples: Vec<_> = (0..9137_i16).map(|v| v as f32 / 32768.).collect();
+        assert_eq!(pcm, resample_linear(&samples, 44_100, 24_000));
+    }
+
+    #[test]
+    fn stream_length_and_samples_do_not_depend_on_device_packet_size() {
+        for rate in [8_000, 16_000, 22_050, 44_100, 48_000, 96_000] {
+            let input: Vec<_> = (0..rate).map(|i| (i as f32 * 0.13).sin()).collect();
+            for target in [16_000, 24_000] {
+                let expected = resample_linear(&input, rate, target);
+                for size in [1, 127, 512] {
+                    let mut stream = LinearStream::default();
+                    let mut actual = Vec::new();
+                    for block in input.chunks(size) {
+                        actual.extend(stream.convert(block, rate, target, false));
+                    }
+                    actual.extend(stream.convert(&[], rate, target, true));
+                    assert_eq!(actual.len(), target as usize, "{rate} -> {target}, {size}");
+                    assert!(actual.iter().zip(&expected).all(|(a,b)| (a-b).abs() < 1e-6));
+                }
+            }
+        }
     }
 
     #[test]
@@ -432,6 +491,11 @@ mod tests {
 
         // Stream in tiny 19-byte chunks with provisional unknown data size (0xFFFFFFFF).
         let mut raw = std::fs::read(&path).unwrap();
+        let mut finite = StreamingAudioDecoder::new(24_000);
+        let mut tagged = raw.clone();
+        tagged.extend_from_slice(b"LIST\x04\0\0\0INFO");
+        assert_eq!(finite.push(&tagged).unwrap(), decoded);
+        assert!(finite.push(b"ignored").unwrap().is_empty());
         raw[40..44].copy_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
         let mut dec = StreamingAudioDecoder::new(24_000);
         let mut streamed = Vec::new();

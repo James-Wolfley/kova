@@ -1,5 +1,6 @@
 //! The panel reviews a fixed inventory. The independent removal window rebuilds
 //! it locally and checks the receipt before stopping or removing anything.
+use crate::install::{inspect, linked, private_inventory};
 use anyhow::{Context, Result, ensure};
 use kova_core::KovaPaths;
 use std::{
@@ -40,36 +41,6 @@ pub fn in_use(paths: &KovaPaths) -> Result<fs::File> {
     file.try_lock_shared()
         .context("Kova is being uninstalled")?;
     Ok(file)
-}
-
-fn linked(meta: &fs::Metadata) -> bool {
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        meta.file_attributes() & 0x400 != 0
-    }
-    #[cfg(unix)]
-    meta.is_symlink()
-}
-
-// Never interpret a redirected parent as permission to erase its contents.
-fn inspect(path: &Path) -> Result<Option<fs::Metadata>> {
-    ensure!(
-        path.is_absolute()
-            && !path
-                .components()
-                .any(|c| c == std::path::Component::ParentDir),
-        "Invalid uninstall path: {}",
-        path.display()
-    );
-    for p in path.ancestors() {
-        match p.symlink_metadata() {
-            Ok(m) => ensure!(!linked(&m), "Check the linked path: {}", p.display()),
-            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
-            Err(e) => return Err(e).with_context(|| format!("Cannot inspect {}", p.display())),
-        }
-    }
-    Ok(Some(path.symlink_metadata()?))
 }
 
 fn size(path: &Path, meta: &fs::Metadata) -> Result<u64> {
@@ -141,25 +112,6 @@ impl Plan {
         }
         #[cfg(windows)]
         self.add(p.state_dir.join("attachments.lock"), false)?;
-        if inspect(&p.state_dir)?.is_some() {
-            let mut pending = Vec::new();
-            for entry in fs::read_dir(&p.state_dir)? {
-                let entry = entry?;
-                if entry
-                    .file_name()
-                    .to_string_lossy()
-                    .strip_prefix("attachments.")
-                    .and_then(|name| name.strip_suffix(".tmp"))
-                    .is_some_and(|pid| !pid.is_empty() && pid.bytes().all(|b| b.is_ascii_digit()))
-                {
-                    pending.push(entry.path());
-                }
-            }
-            pending.sort();
-            for file in pending {
-                self.add(file, false)?;
-            }
-        }
         for name in [
             "locations.json",
             "muted",
@@ -167,15 +119,10 @@ impl Plan {
             "daemon.log",
             "setup.log",
             "setup.previous.log",
-            "attachments.toml",
-            "pending_handoff.json",
-            "pending_handoff.tmp",
         ] {
             self.add(p.state_dir.join(name), false)?;
         }
-        for name in ["tokens", "updates"] {
-            self.add(p.state_dir.join(name), true)?;
-        }
+        self.add(p.state_dir.join("updates"), true)?;
         let backups = p.state_dir.join("backups");
         if inspect(&backups)?.is_some() {
             let mut files = vec![];
@@ -197,26 +144,13 @@ impl Plan {
             }
             self.empty_dirs.push(backups);
         }
-        self.group("Chat, dictations and voice profile");
-        self.add(p.chat_log(), false)?;
-        for name in ["dictations.json", "voiceprint.json", "worker-turns-v1.json"] {
-            self.add(p.state_dir.join(name), false)?;
+        self.group("Chat, credentials, dictations and voice profile");
+        for (path, tree) in private_inventory(p)? {
+            self.add(path, tree)?;
         }
-        for db in ["working-memory.sqlite3", "managed-memory.sqlite3"] {
-            for suffix in ["", "-wal", "-shm", "-journal"] {
-                self.add(p.state_dir.join(format!("{db}{suffix}")), false)?;
-            }
-        }
-        for name in ["media", "wake-replay"] {
-            self.add(p.state_dir.join(name), true)?;
-        }
-        for name in ["voices", "datasets", "assistant"] {
-            self.add(p.data_dir.join(name), true)?;
-        }
-        self.group("Speech models and managed OpenCode");
-        for name in ["models", "managed", "runtime/opencode"] {
-            self.add(p.data_dir.join(name), true)?;
-        }
+        self.group("Speech models and OpenCode runtime");
+        self.add(p.data_dir.join("models"), true)?;
+        self.add(p.data_dir.join("runtime/opencode"), true)?;
         self.empty_dirs.push(p.data_dir.join("runtime"));
         // A custom settings location may be a shared, user-created directory.
         if owned_settings {
@@ -721,6 +655,79 @@ mod tests {
         assert!(
             exports.join("Kova-backup.zip").exists() && p.config_dir.join("unrelated").exists()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn wipe_uses_shared_inventory_and_keeps_workspaces() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let (mut plan, p) = fixture(root.path())?;
+        let write = |path: &Path, body: &str| -> Result<()> {
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            fs::write(path, body)?;
+            Ok(())
+        };
+        let removed = [
+            p.state_dir.join("worker-turns-v1.json"),
+            p.state_dir.join("support/1/.kova-support-session"),
+            p.state_dir.join("support/1/wake-replay/1.wav"),
+            p.state_dir.join("wake-replay/1.wav"),
+            p.state_dir.join("attachments.456.tmp"),
+            p.state_dir.join("working-memory.sqlite3-journal"),
+            p.data_dir.join("managed/config/opencode/opencode.json"),
+            p.data_dir.join("managed/data/opencode/opencode.db"),
+            p.data_dir.join("managed/state/opencode/state.json"),
+            p.data_dir.join("runtime/opencode/current"),
+        ];
+        for path in &removed {
+            write(path, "private")?;
+        }
+        let assistant_config = p.data_dir.join("assistant/opencode.json");
+        let managed_config = p.data_dir.join("managed/assistant/opencode.json");
+        write(&assistant_config, "edited assistant config")?;
+        write(&managed_config, "edited managed config")?;
+        let kept = [
+            assistant_config.clone(),
+            p.data_dir
+                .join("assistant/.opencode/skills/kova-projects/SKILL.md"),
+            p.data_dir
+                .join("assistant/.opencode/skills/kova-projects/user-note.txt"),
+            p.data_dir
+                .join("assistant/.opencode/skills/personal/my-skill/SKILL.md"),
+            managed_config.clone(),
+            p.data_dir
+                .join("managed/assistant/.opencode/skills/kova-projects/user-note.txt"),
+            p.data_dir
+                .join("managed/assistant/.opencode/skills/personal/managed-skill/SKILL.md"),
+            p.state_dir.join("backups/Kova-backup.zip"),
+            root.path().join("Projects/external/README.md"),
+            root.path().join("shared-opencode/opencode.json"),
+        ];
+        for path in &kept {
+            if path != &assistant_config && path != &managed_config {
+                write(path, "keep")?;
+            }
+        }
+        plan.wipe = true;
+        plan.profile(&p)?;
+        remove(&plan, &std::sync::mpsc::channel().0)?;
+        prune(&plan)?;
+        for path in &removed {
+            assert!(!path.exists(), "private data remained: {}", path.display());
+        }
+        for path in &kept {
+            assert!(path.exists(), "preserved data was removed: {}", path.display());
+        }
+        assert_eq!(
+            fs::read_to_string(&assistant_config)?,
+            "edited assistant config"
+        );
+        assert_eq!(fs::read_to_string(&managed_config)?, "edited managed config");
+        assert!(p.data_dir.join("assistant").is_dir());
+        assert!(p.data_dir.join("managed/assistant").is_dir());
+        assert!(!p.data_dir.join("runtime/opencode").exists());
         Ok(())
     }
 

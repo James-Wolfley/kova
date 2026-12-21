@@ -549,6 +549,8 @@ impl Arrivals {
 }
 
 pub struct OverlayState {
+    // A fitted window's current size cannot be used as its next expansion limit.
+    available: (f32, f32),
     history_size: Option<(f32, f32)>,
     expanded_questions: HashSet<String>,
     reading: Arc<Mutex<Reading>>,
@@ -575,7 +577,11 @@ impl OverlayState {
     fn replace_chat(&mut self, next: RuntimeSnapshot, reset: bool) {
         let previous = self.snapshot.chat.last();
         let tail = previous.and_then(|last| next.chat.iter().rposition(|e| e.id == last.id));
-        if reset || tail.is_none() || next.config.output_mode == OutputMode::VoiceOnly {
+        let new_question = tail.is_some_and(|i| next.chat[i + 1..].iter().any(|e| e.role == TurnRole::User));
+        if new_question || (next.phase == VoicePhase::Capturing && !next.dictation.active) {
+            self.measured_feed_height = 1.;
+        }
+        if reset || new_question || tail.is_none() || next.config.output_mode == OutputMode::VoiceOnly {
             self.first_unread = None;
             self.expanded_questions.clear();
             self.reading_history = false;
@@ -591,6 +597,7 @@ impl OverlayState {
 impl Default for OverlayState {
     fn default() -> Self {
         Self {
+            available: (760., FALLBACK_CANVAS_HEIGHT),
             expanded_questions: HashSet::new(),
             history_size: None,
             reading: Default::default(),
@@ -628,8 +635,7 @@ impl DisplayInfo {
 }
 
 pub fn corner_placement(corner: OverlayCorner) -> OverlayPlacement {
-    // Span the usable vertical edge on Wayland. Align also positions the fixed
-    // fallback canvas on platforms without layer-shell.
+    // Align positions the fitted Windows window or the canvas on other desktops.
     OverlayPlacement::Edge {
         edge: match corner {
             OverlayCorner::TopRight | OverlayCorner::BottomRight => ScreenEdge::Right,
@@ -712,6 +718,54 @@ fn capture_rune_displays(store: &Arc<Mutex<Vec<DisplayInfo>>>) {
     store_displays(&list, store);
 }
 
+#[derive(Clone, Copy)]
+enum HudSurface {
+    Canvas,
+    Fitted,
+}
+
+impl HudSurface {
+    const CURRENT: Self = if cfg!(windows) {
+        Self::Fitted
+    } else {
+        Self::Canvas
+    };
+
+    fn spec(self, size: (f32, f32), corner: OverlayCorner) -> OverlaySpec<OverlayState> {
+        let spec = match self {
+            Self::Canvas => OverlaySpec::new("kova-hud", size, overlay_view).span_edge(true),
+            // Win32 Regions lifts WS_EX_TRANSPARENT asynchronously after pointer motion.
+            // Give Windows just the painted widget, sized by Rune before show and on
+            // every layout. ULW_ALPHA also passes zero-alpha corner pixels through.
+            Self::Fitted => OverlaySpec::new("kova-hud", (size.0, size.1.min(674.)), fitted_view)
+                .sizing(rune::ContentSizing::Fit)
+                .max_size((760., 674.))
+                // Rune's Windows CPU path releases the layered HWND on park.
+                // Recreate it at the next show's measured size and monitor DPI.
+                .release_gpu_when_hidden()
+                .renderer(rune::RendererKind::Cpu),
+        };
+        spec.options(OverlayOptions {
+            placement: Some(corner_placement(corner)),
+            display: DisplayTarget::Primary,
+            level: OverlayLevel::Status,
+            keys: KeyPolicy::None,
+            input: OverlayInput::None,
+            ..Default::default()
+        })
+    }
+
+    fn input(self, mode: OverlayVisualMode, alpha: f32) -> OverlayInput {
+        match mode {
+            OverlayVisualMode::Chat | OverlayVisualMode::Pill if alpha > 0. => match self {
+                Self::Canvas => OverlayInput::Regions,
+                Self::Fitted => OverlayInput::All,
+            },
+            _ => OverlayInput::None,
+        }
+    }
+}
+
 pub fn run_overlay(paths: KovaPaths) {
     watch_overlay_parent();
     rune::set_app_id("kova");
@@ -752,19 +806,8 @@ pub fn run_overlay(paths: KovaPaths) {
                     store_displays(list, &displays_watch);
                 });
 
-            // Let the compositor subtract panels and both insets once, independently
-            // of the animated card inside the transparent canvas.
             let overlay_spec =
-                OverlaySpec::new("kova-hud", (initial_width, initial_height), overlay_view)
-                    .span_edge(true)
-                    .options(OverlayOptions {
-                        placement: Some(corner_placement(initial_corner)),
-                        display: DisplayTarget::Primary,
-                        level: OverlayLevel::Status,
-                        keys: KeyPolicy::None,
-                        input: OverlayInput::None,
-                        ..Default::default()
-                    });
+                HudSurface::CURRENT.spec((initial_width, initial_height), initial_corner);
 
             let overlay_handle = app.overlay(overlay_spec, OverlayState::default());
             let app_handle = app.handle();
@@ -967,6 +1010,16 @@ impl BridgeState {
                 animating: false,
             };
         }
+        // The recording stop control stays visible even if Chat is dismissed
+        // or disabled. Do not pin the conversation or change user settings.
+        if self.latest_snapshot.support_active {
+            if pres.mode == OverlayVisualMode::Hidden || pres.alpha < 1. {
+                pres.mode = OverlayVisualMode::Pill;
+                pres.alpha = 1.;
+            }
+            pres.expand_width = 1.;
+            pres.expand_height = 1.;
+        }
         if self.latest_snapshot.config.panel.reduced_motion {
             pres.expand_width = 1.;
             pres.expand_height = 1.;
@@ -987,7 +1040,6 @@ impl BridgeState {
 
         // Choose monitor & available monitor height ONLY when spawning from hidden -> visible,
         // OR when the user explicitly changes the monitor dropdown in Settings.
-        let mut canvas_h_changed = false;
         let monitor_cfg_changed = self.applied_monitor_cfg.as_ref() != Some(&cfg.monitor);
         if should_show && (!self.visible || monitor_cfg_changed) {
             let displays = displays_store
@@ -1001,7 +1053,6 @@ impl BridgeState {
             }
             if (self.current_canvas_height - canvas_h).abs() >= 1.0 {
                 self.current_canvas_height = canvas_h;
-                canvas_h_changed = true;
             }
             self.applied_monitor_cfg = Some(cfg.monitor.clone());
         } else if monitor_cfg_changed {
@@ -1018,15 +1069,19 @@ impl BridgeState {
         }));
         drop(displays);
         let height_px = self.current_canvas_height.round().max(1.0) as u32;
-        if self.applied_size != Some((width_px, height_px)) {
-            overlay.resize((width_px as f32, height_px as f32));
+        let available = (width_px as f32, height_px as f32);
+        let size_changed = self.applied_size != Some((width_px, height_px));
+        if size_changed {
+            if matches!(HudSurface::CURRENT, HudSurface::Canvas) {
+                overlay.resize(available);
+            }
             self.applied_size = Some((width_px, height_px));
         }
 
         let visual_changed = snapshot_changed
+            || size_changed
             || changed
             || advanced
-            || canvas_h_changed
             || pres.mode != self.current_mode
             || pres.waiting_for_response != self.current_waiting_for_response
             || (pres.alpha - self.current_alpha).abs() >= 0.004
@@ -1039,15 +1094,7 @@ impl BridgeState {
             && self.current_expand_h < 0.999
             && pres.expand_height >= 0.999;
 
-        // Only the card and pill controls accept input. Never take keyboard focus.
-        let desired_input =
-            if matches!(pres.mode, OverlayVisualMode::Chat | OverlayVisualMode::Pill)
-                && pres.alpha > 0.
-            {
-                OverlayInput::Regions
-            } else {
-                OverlayInput::None
-            };
+        let desired_input = HudSurface::CURRENT.input(pres.mode, pres.alpha);
         if self.applied_input != Some(desired_input) {
             overlay.set_input(desired_input);
             self.applied_input = Some(desired_input);
@@ -1076,6 +1123,7 @@ impl BridgeState {
             let next_waiting = pres.waiting_for_response;
             overlay.update(move |s, tx| {
                 capture_rune_displays(&displays_for_ui);
+                s.available = available;
                 let prev_last = s.snapshot.chat.last().map(|e| e.id.clone());
                 let next_last = snap_clone.chat.last().map(|e| e.id.clone());
                 let draft_changed = snap_clone.live_message().is_some()
@@ -1652,6 +1700,20 @@ async fn run_overlay_bridge(
 }
 
 pub fn overlay_view(state: &OverlayState, cx: &mut Cx<OverlayState>) -> El {
+    let available = cx.window_size();
+    hud_view(state, cx, available, HudSurface::Canvas)
+}
+
+fn fitted_view(state: &OverlayState, cx: &mut Cx<OverlayState>) -> El {
+    hud_view(state, cx, state.available, HudSurface::Fitted)
+}
+
+fn hud_view(
+    state: &OverlayState,
+    cx: &mut Cx<OverlayState>,
+    available: (f32, f32),
+    surface: HudSurface,
+) -> El {
     let dark = cx.system_dark();
     let k = &crate::ui::panel_kit(
         &state.snapshot,
@@ -1680,14 +1742,20 @@ pub fn overlay_view(state: &OverlayState, cx: &mut Cx<OverlayState>) -> El {
         0
     };
     let content = match state.mode {
-        OverlayVisualMode::Hidden => return el().key("overlay-hidden").w(1.0).h(1.0),
+        OverlayVisualMode::Hidden => {
+            // Rune can remeasure on a placement change while hidden. Keep the last
+            // fitted viewport transparent so a 1x1 layout never becomes the next fit.
+            let (w, h) = match surface {
+                HudSurface::Canvas => (1., 1.),
+                HudSurface::Fitted => cx.window_size(),
+            };
+            return el().key("overlay-hidden").w(w).h(h);
+        }
         OverlayVisualMode::Pill => render_pill_view(
             state,
             k,
             frame,
-            cx.window_size()
-                .0
-                .min(state.snapshot.config.overlay.width as f32),
+            available.0.min(state.snapshot.config.overlay.width as f32),
         ),
         OverlayVisualMode::ModelWarning => col()
             .key("overlay-model-warning")
@@ -1707,7 +1775,7 @@ pub fn overlay_view(state: &OverlayState, cx: &mut Cx<OverlayState>) -> El {
                     .font(k.ty.caption())
                     .color(k.c.text_muted),
             ),
-        OverlayVisualMode::Chat => render_chat_view(state, k, frame, cx.window_size(), reduced),
+        OverlayVisualMode::Chat => render_chat_view(state, k, frame, available, reduced),
     };
 
     let faded = if state.fade_alpha < 0.999 {
@@ -1715,6 +1783,10 @@ pub fn overlay_view(state: &OverlayState, cx: &mut Cx<OverlayState>) -> El {
     } else {
         content
     };
+
+    if matches!(surface, HudSurface::Fitted) {
+        return faded.max_w(available.0).max_h(available.1);
+    }
 
     // Anchor horizontally & vertically inside the transparent canvas according to the user's corner.
     let h_row = match corner {
@@ -1809,6 +1881,10 @@ fn overlay_actions(state: &OverlayState, k: &Kit) -> El {
             })
     };
     let mut actions = row().gap(3.).shrink_by(0.);
+    if state.snapshot.support_active {
+        actions = actions.child(button("Stop recording", ControlRequest::SupportRecording { start: false })
+            .fill(k.c.warning.icon.alpha(0.22)));
+    }
     if let Some(index) = state
         .first_unread
         .as_ref()
@@ -1855,6 +1931,9 @@ fn overlay_actions(state: &OverlayState, k: &Kit) -> El {
         VoicePhase::Thinking | VoicePhase::Speaking
     ) {
         actions = actions.child(button("Cancel", ControlRequest::StopSpeaking));
+    }
+    if state.snapshot.support_active && state.mode == OverlayVisualMode::Pill {
+        return actions;
     }
     actions.child(button("Dismiss", ControlRequest::DismissOverlay))
 }
@@ -1917,7 +1996,11 @@ fn overlay_messages(snap: &RuntimeSnapshot) -> &[ChatEntry] {
     if snap.preview_overlay {
         return chat;
     }
-    if snap.phase == VoicePhase::Capturing && !snap.dictation.active {
+    // STT enters Thinking before the new user entry exists. The current tail
+    // still belongs to the previous exchange until the Brain accepts a turn.
+    if !snap.dictation.active && (snap.phase == VoicePhase::Capturing
+        || (snap.phase == VoicePhase::Thinking && !snap.brain_pending
+            && chat.last().is_some_and(|e| e.role == TurnRole::Assistant))) {
         return &[];
     }
     if snap.config.output_mode == OutputMode::VoiceOnly
@@ -1978,7 +2061,9 @@ fn render_chat_view(
     let card_w = PILL_MIN_WIDTH + (full_w - PILL_MIN_WIDTH) * ew;
     let card_radius = 20.0 - 6.0 * ew; // Morphs smoothly from pill (20) -> card (14).
 
-    let status_text = if snap.brain_pending || snap.phase == VoicePhase::Thinking {
+    let status_text = if snap.phase == VoicePhase::Speaking && !snap.dictation.active {
+        "Speaking…".into()
+    } else if snap.brain_pending || snap.phase == VoicePhase::Thinking {
         thinking_text(snap)
     } else if snap.dictation.active {
         "Chat".into()
@@ -1989,7 +2074,7 @@ fn render_chat_view(
     } else if snap.overlay_pinned {
         "Pinned".into()
     } else {
-        snap.phase.label().into()
+        snap.status_label().into()
     };
     let header = row()
         .key("overlay-header")
@@ -2089,16 +2174,12 @@ fn render_chat_view(
     if !snap.dictation.active
         && let Some(draft) = snap.live_message()
     {
-        feed = feed.child(crate::ui::live_message_row(draft, k));
+        feed = feed.child(crate::ui::live_message_row(draft, inner_content_w, k));
     }
     let target_viewport_h = state
         .history_size
         .map(|size| size.1)
-        .unwrap_or_else(|| {
-            state
-                .measured_feed_height
-                .max(if earlier.is_empty() { 1. } else { 160. })
-        })
+        .unwrap_or_else(|| state.measured_feed_height.max(1.))
         .min(max_feed_h);
     let is_bottom_corner = matches!(
         cfg.corner,
@@ -2337,6 +2418,212 @@ mod tests {
         assert!(rt.state.reading.lock().unwrap().touched.is_some());
     }
 
+    fn element_rect(rt: &rune::Runtime<OverlayState>, key: &str) -> [f32; 4] {
+        rt.elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some(key))
+            .unwrap_or_else(|| panic!("missing element {key}"))
+            .rect
+    }
+
+    fn entry_has_visible_label(
+        rt: &rune::Runtime<OverlayState>,
+        entry_key: &str,
+        label: &str,
+    ) -> bool {
+        let entry = element_rect(rt, entry_key);
+        rt.elements().iter().any(|e| {
+            e.text.as_deref() == Some(label)
+                && e.opacity > 0.0
+                && e.rect[2] > 0.0
+                && e.rect[3] > 0.0
+                && e.rect[0] >= entry[0] - 1.0
+                && e.rect[1] >= entry[1] - 1.0
+                && e.rect[0] + e.rect[2] <= entry[0] + entry[2] + 1.0
+                && e.rect[1] + e.rect[3] <= entry[1] + entry[3] + 1.0
+        })
+    }
+
+    fn render_chat_fixture(
+        width: u32,
+        canvas_width: f32,
+        height: f32,
+        chat: Vec<ChatEntry>,
+    ) -> rune::Runtime<OverlayState> {
+        let mut state = OverlayState::default();
+        state.snapshot = snap_with_overlay(true);
+        state.snapshot.config.overlay.width = width;
+        state.snapshot.config.overlay.max_messages = 6;
+        state.snapshot.chat = chat;
+        state.mode = OverlayVisualMode::Chat;
+        let mut rt = rune::Runtime::new(
+            state,
+            overlay_view,
+            (canvas_width, height),
+            rune::Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        rt.frame(0.016);
+        rt
+    }
+
+    fn user_msg(id: &str, body: &str) -> ChatEntry {
+        ChatEntry {
+            role: TurnRole::User,
+            title: None,
+            tools_used: vec![],
+            ..assistant_msg(id, body)
+        }
+    }
+
+    #[test]
+    fn chat_keeps_user_right_and_kova_left_on_small_and_normal_overlays() {
+        for (width, canvas_width) in [(300, 320.0), (440, 638.0)] {
+            let rt = render_chat_fixture(
+                width,
+                canvas_width,
+                720.0,
+                vec![
+                    user_msg("user-short", "Short question"),
+                    assistant_msg("kova-short", "Short answer"),
+                ],
+            );
+            let card = element_rect(&rt, "overlay-chat-card");
+            let user_entry = element_rect(&rt, "overlay-entry-user-short");
+            let kova_entry = element_rect(&rt, "overlay-entry-kova-short");
+            let user_md = element_rect(&rt, "overlay-md-user-short");
+            let kova_md = element_rect(&rt, "overlay-md-kova-short");
+
+            assert!(
+                user_md[0] > kova_md[0] + 24.0,
+                "user markdown should sit to the right of Kova at width {width}: user={user_md:?} kova={kova_md:?}"
+            );
+            assert!(
+                kova_md[0] <= kova_entry[0] + 24.0,
+                "Kova markdown should start at the left of its entry at width {width}: entry={kova_entry:?} md={kova_md:?}"
+            );
+            assert!(
+                user_entry[0] + user_entry[2] - (user_md[0] + user_md[2]) <= 48.0,
+                "user markdown should end near the right edge of its entry at width {width}: entry={user_entry:?} md={user_md:?}"
+            );
+            assert!(
+                user_md[0] + user_md[2] > kova_md[0] + kova_md[2],
+                "user markdown should end to the right of Kova at width {width}: user={user_md:?} kova={kova_md:?}"
+            );
+            assert!(
+                card[0] <= kova_md[0]
+                    && kova_md[0] + kova_md[2] <= card[0] + card[2]
+                    && card[0] <= user_md[0]
+                    && user_md[0] + user_md[2] <= card[0] + card[2],
+                "both messages should remain inside the card at width {width}: card={card:?} user={user_md:?} kova={kova_md:?}"
+            );
+            assert!(
+                entry_has_visible_label(&rt, "overlay-entry-user-short", "You"),
+                "user header label should be visible at width {width}"
+            );
+            assert!(
+                entry_has_visible_label(&rt, "overlay-entry-kova-short", "Kova"),
+                "assistant header label should be visible at width {width}"
+            );
+        }
+    }
+
+    #[test]
+    fn folded_question_keeps_name_right_and_expands_multiline_text_from_left() {
+        let question = "First line of a folded question\nSecond line of the same question";
+        for (width, canvas_width) in [(300, 320.0), (440, 638.0)] {
+            let mut rt = render_chat_fixture(
+                width,
+                canvas_width,
+                720.0,
+                vec![
+                    user_msg("folded-question", question),
+                    assistant_msg("answer", "Short answer"),
+                ],
+            );
+            let kova_entry = element_rect(&rt, "overlay-entry-answer");
+            let kova_md = element_rect(&rt, "overlay-md-answer");
+            let folded_entry = element_rect(&rt, "overlay-entry-folded-question");
+            assert!(
+                rt.elements()
+                    .iter()
+                    .all(|e| e.key.as_deref() != Some("overlay-md-folded-question")),
+                "folded question should not expose its markdown body at width {width}"
+            );
+            assert!(
+                kova_md[0] <= kova_entry[0] + 24.0,
+                "Kova markdown should stay left-aligned at width {width}: entry={kova_entry:?} md={kova_md:?}"
+            );
+            let folded_toggle = element_rect(&rt, "overlay-question-toggle-folded-question");
+            assert!(
+                rt.elements().iter().any(|e| e.text.as_deref() == Some("You")
+                    && (e.rect[0] + e.rect[2] - folded_entry[0] - folded_entry[2]).abs() < 5.),
+                "folded question should keep the name at the right edge"
+            );
+            assert!(
+                folded_entry[0] + folded_entry[2] - (folded_toggle[0] + folded_toggle[2]) <= 48.0,
+                "folded question toggle should end near the right edge at width {width}: entry={folded_entry:?} toggle={folded_toggle:?}"
+            );
+            assert!(
+                entry_has_visible_label(&rt, "overlay-entry-folded-question", "You"),
+                "folded question should keep the You label visible at width {width}"
+            );
+            assert!(
+                entry_has_visible_label(&rt, "overlay-entry-answer", "Kova"),
+                "Kova label should stay visible at width {width}"
+            );
+
+            let (x, y) = rt
+                .find("overlay-question-toggle-folded-question")
+                .unwrap();
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+            for tick in 0..8 {
+                rt.frame(1.0 + tick as f64 / 60.0);
+            }
+            assert!(rt.state.expanded_questions.contains("folded-question"));
+            let expanded_entry = element_rect(&rt, "overlay-entry-folded-question");
+            let expanded_toggle = element_rect(&rt, "overlay-question-toggle-folded-question");
+            let expanded_md = element_rect(&rt, "overlay-md-folded-question");
+
+            assert!(
+                (expanded_md[0] - kova_md[0]).abs() < 2.,
+                "multiline text should start at the left edge: md={expanded_md:?} kova={kova_md:?}"
+            );
+            assert!(
+                rt.elements().iter().any(|e| e.text.as_deref() == Some("You")
+                    && (e.rect[0] + e.rect[2] - expanded_entry[0] - expanded_entry[2]).abs() < 5.),
+                "expanded question should keep the name at the right edge"
+            );
+            assert!(
+                expanded_entry[0] + expanded_entry[2] - (expanded_toggle[0] + expanded_toggle[2]) <= 48.0
+                    && expanded_entry[0] + expanded_entry[2]
+                        - (expanded_md[0] + expanded_md[2])
+                        <= 48.0,
+                "expanded question toggle and markdown should end near the right edge at width {width}: entry={expanded_entry:?} toggle={expanded_toggle:?} md={expanded_md:?}"
+            );
+            assert!(
+                ((folded_toggle[0] + folded_toggle[2])
+                    - (expanded_toggle[0] + expanded_toggle[2]))
+                    .abs()
+                    <= 4.0
+                    && ((expanded_md[0] + expanded_md[2])
+                        - (expanded_toggle[0] + expanded_toggle[2]))
+                        .abs()
+                        <= 4.0,
+                "folded/expanded toggles and expanded markdown should share the right edge at width {width}: folded={folded_toggle:?} expanded={expanded_toggle:?} md={expanded_md:?}"
+            );
+            assert!(
+                entry_has_visible_label(&rt, "overlay-entry-folded-question", "You"),
+                "expanded question should keep the You label visible at width {width}"
+            );
+            assert!(
+                entry_has_visible_label(&rt, "overlay-entry-answer", "Kova"),
+                "Kova label should stay visible after expansion at width {width}"
+            );
+        }
+    }
+
     #[test]
     fn combined_panel_keeps_header_and_draft_fixed_during_unread_arrivals() {
         for (w, h) in [(638., 800.), (320., 410.)] {
@@ -2493,6 +2780,142 @@ mod tests {
         assert_eq!(ctrl.sync(&snap, now).mode, OverlayVisualMode::Hidden);
         snap.overlay_dismissed = false;
         assert_eq!(ctrl.sync(&snap, now).mode, OverlayVisualMode::Hidden);
+    }
+
+    #[test]
+    fn only_the_fitted_surface_accepts_input_across_its_bounds() {
+        use OverlayVisualMode::{Chat, Hidden, ModelWarning, Pill};
+        for (surface, active) in [
+            (HudSurface::Canvas, OverlayInput::Regions),
+            (HudSurface::Fitted, OverlayInput::All),
+        ] {
+            let spec = surface.spec((638., 900.), OverlayCorner::BottomRight);
+            assert_eq!(spec.options.keys, KeyPolicy::None);
+            assert_eq!(spec.options.input, OverlayInput::None);
+            for mode in [Hidden, ModelWarning, Chat, Pill] {
+                assert_eq!(surface.input(mode, 0.), OverlayInput::None);
+                let expected = if matches!(mode, Chat | Pill) {
+                    active
+                } else {
+                    OverlayInput::None
+                };
+                assert_eq!(surface.input(mode, 1.), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn fitted_hud_has_no_canvas_and_routes_the_first_press_to_dismiss() {
+        // Runtime fixes the root to its viewport. Measure the widget as an
+        // unstretched child first, then exercise the actual spec at that size.
+        fn measure(s: &OverlayState, cx: &mut Cx<OverlayState>) -> El {
+            row().items_start().child(fitted_view(s, cx))
+        }
+        for (mode, key) in [
+            (OverlayVisualMode::Pill, "overlay-pill"),
+            (OverlayVisualMode::Chat, "overlay-chat-card"),
+        ] {
+            let make_state = || {
+                let mut state = OverlayState::default();
+                state.mode = mode;
+                state.snapshot = snap_with_overlay(true);
+                state.snapshot.config.overlay.width = 440;
+                state.available = (638., 900.);
+                state
+            };
+            let mut probe = rune::Runtime::new(
+                make_state(),
+                measure,
+                (638., 900.),
+                rune::Env::new(true, 1.5),
+            );
+            probe.frame(0.);
+            let [_, _, w, h] = element_rect(&probe, key);
+            assert!(w > 0. && w < 638. && h > 0. && h < 900., "{key}: {w}x{h}");
+            let mut state = make_state();
+            let (send, mut recv) = tokio::sync::mpsc::channel(2);
+            state.actions = Some(send);
+            let spec =
+                HudSurface::Fitted.spec(state.available, state.snapshot.config.overlay.corner);
+            assert_eq!(spec.size, (638., 674.));
+            let mut rt = rune::Runtime::new(state, spec.view, (w, h), rune::Env::new(true, 1.5));
+            rt.frame(0.);
+            assert!(rt.find("overlay-canvas").is_none());
+            let (x, y) = rt.find("overlay-Dismiss").unwrap();
+            assert!(x > 0. && x < w && y > 0. && y < h);
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+            rt.frame(0.016);
+            assert!(matches!(
+                recv.try_recv(),
+                Ok(ControlRequest::DismissOverlay)
+            ));
+            assert!(recv.try_recv().is_err());
+        }
+    }
+
+    #[test]
+    fn fitted_chat_keeps_its_size_across_hidden_and_live_corner_changes() {
+        // As above, measure the root as a child so Runtime doesn't force it
+        // to fill the viewport and mask a collapsed hidden placeholder.
+        fn measure(s: &OverlayState, cx: &mut Cx<OverlayState>) -> El {
+            row().items_start().child(fitted_view(s, cx))
+        }
+        let mut state = OverlayState::default();
+        state.snapshot = snap_with_overlay(true);
+        state.snapshot.overlay_pinned = true;
+        state.snapshot.config.overlay.width = 440;
+        state.snapshot.config.overlay.corner = OverlayCorner::TopRight;
+        state.available = (638., 928.);
+        state.measured_feed_height = 1.;
+        state.mode = OverlayVisualMode::Chat;
+        let mut rt = rune::Runtime::new(state, measure, (638., 674.), rune::Env::new(true, 1.5));
+        rt.frame(0.);
+        // Let the feed height animation settle before saving the viewport.
+        for frame in 1..=20 {
+            rt.frame(frame as f64 * 0.016);
+        }
+        let [_, _, w, h] = element_rect(&rt, "overlay-chat-card");
+        assert_eq!(w, 440.);
+        assert!(h > 33.);
+        rt.set_viewport((w, h), 1.5);
+        rt.update(|s, _| s.mode = OverlayVisualMode::Hidden);
+        rt.frame(0.4);
+        rt.update(|s, _| s.snapshot.config.overlay.corner = OverlayCorner::TopLeft);
+        rt.frame(0.5);
+        assert_eq!(element_rect(&rt, "overlay-hidden"), [0., 0., w, h]);
+        assert!(rt.find("overlay-Dismiss").is_none());
+
+        for (t, corner) in [(0.6, OverlayCorner::TopLeft), (0.7, OverlayCorner::BottomLeft)] {
+            rt.update(move |s, _| {
+                s.mode = OverlayVisualMode::Chat;
+                s.snapshot.config.overlay.corner = corner;
+            });
+            rt.frame(t);
+            assert_eq!(element_rect(&rt, "overlay-chat-card"), [0., 0., w, h]);
+            let (x, y) = rt.find("overlay-Dismiss").unwrap();
+            assert!(x > 0. && x < w && y > 0. && y < h);
+        }
+    }
+
+    #[test]
+    fn recording_can_be_stopped_from_pill_or_chat() {
+        for mode in [OverlayVisualMode::Pill, OverlayVisualMode::Chat] {
+            let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+            let mut state = OverlayState::default();
+            state.actions = Some(tx);
+            state.snapshot = snap_with_overlay(true);
+            state.snapshot.support_active = true;
+            state.snapshot.config.overlay.width = 300;
+            state.mode = mode;
+            let mut rt = rune::Runtime::new(state, overlay_view, (340., 400.), rune::Env::new(true, 1.));
+            rt.frame(0.);
+            let (x, y) = rt.find("overlay-Stop recording").unwrap();
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+            rt.frame(0.016);
+            assert!(matches!(rx.try_recv(), Ok(ControlRequest::SupportRecording { start: false })));
+        }
     }
 
     #[test]
@@ -2955,6 +3378,10 @@ mod tests {
         snap.phase = VoicePhase::Capturing;
         assert!(ids(&snap).is_empty());
         snap.phase = VoicePhase::Thinking;
+        assert!(ids(&snap).is_empty(), "prior answer reappeared during STT");
+        snap.brain_pending = true;
+        assert_eq!(ids(&snap), ["a3b"]);
+        snap.brain_pending = false;
         snap.chat.push(user_msg("u4", "Next"));
         snap.config.overlay.max_messages = 6;
         assert_eq!(ids(&snap), ["u4"]);
@@ -2986,7 +3413,7 @@ mod tests {
             .find(|e| e.key.as_deref() == Some("overlay-chat-scroll"))
             .unwrap()
             .rect;
-        assert!((viewport[3] - rt.state.measured_feed_height.max(160.)).abs() < 2.);
+        assert!((viewport[3] - rt.state.measured_feed_height).abs() < 2.);
         assert!(!rt.state.reading_history);
         rt.update(|_, tx| tx.scroll_to_instant("overlay-chat-scroll", 0., 0.));
         rt.frame(0.16);
@@ -2997,6 +3424,34 @@ mod tests {
         rt.frame(0.20);
         rt.frame(0.22);
         assert!(!rt.state.reading_history);
+        rt.update(|s, tx| {
+            let mut next = s.snapshot.clone();
+            next.phase = VoicePhase::Thinking;
+            next.brain_pending = true;
+            next.chat.push(user_msg("next", "What about tomorrow?"));
+            s.replace_chat(next, false);
+            tx.scroll_to_bottom_instant("overlay-chat-scroll");
+        });
+        for i in 12..24 {
+            rt.frame(i as f64 * 0.02);
+        }
+        let rect = |id: &str| rt.elements().into_iter().find(|e| e.key.as_deref() == Some(id)).unwrap().rect;
+        let viewport = rect("overlay-chat-scroll");
+        let question = rect("overlay-entry-next");
+        assert!(viewport[3] < 160., "{viewport:?}");
+        assert!((question[1] - viewport[1]).abs() < 2., "{question:?} {viewport:?}");
+        rt.update(|s, tx| {
+            let mut next = s.snapshot.clone();
+            next.config.overlay.max_messages = 6;
+            next.chat.push(assistant_msg("new-answer", "Tomorrow should be sunny."));
+            s.replace_chat(next, false);
+            tx.scroll_to_bottom_instant("overlay-chat-scroll");
+        });
+        for i in 24..32 {
+            rt.frame(i as f64 * 0.02);
+        }
+        let rect = |id: &str| rt.elements().into_iter().find(|e| e.key.as_deref() == Some(id)).unwrap().rect;
+        assert!((rect("overlay-entry-next")[1] - rect("overlay-chat-scroll")[1]).abs() < 2.);
     }
 
     #[test]

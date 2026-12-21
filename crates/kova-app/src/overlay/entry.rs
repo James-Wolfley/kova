@@ -1,12 +1,8 @@
 use super::*;
-use crate::ui::{
-    build_entry_markdown, format_tool_summary, kova_markdown_style, resolve_chat_image,
-};
+use crate::ui::{Message, build_entry_markdown, format_tool_summary};
 use kova_core::{ChatEntry, TurnRole};
-use rune::{El, Image, ImageCache, SurfaceFit, col, el, row, text};
-use rune_kit::{Kit, Markdown};
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use rune::{El, col, row, text};
+use rune_kit::Kit;
 
 const QUESTION_FOLD_CHARS: usize = 110;
 const QUESTION_SUMMARY_MAX_CHARS: usize = 96;
@@ -44,9 +40,9 @@ fn folded_user_question(entry: &ChatEntry) -> Option<String> {
     Some(question_summary(&entry.markdown))
 }
 
-fn question_toggle(entry_id: &str, summary: &str, expanded: bool, k: &Kit) -> El {
+fn question_toggle(entry_id: &str, summary: &str, expanded: bool, label: El, k: &Kit) -> El {
     let toggle_id = entry_id.to_string();
-    let label = if expanded {
+    let description = if expanded {
         format!("Collapse question: {summary}")
     } else {
         format!("Show full question: {summary}")
@@ -56,12 +52,12 @@ fn question_toggle(entry_id: &str, summary: &str, expanded: bool, k: &Kit) -> El
         .w_full()
         .min_w(0.0)
         .center_y()
-        .justify_start()
+        .justify_end()
         .gap(6.0)
         .py(1.0)
         .radius(6.0)
         .hit()
-        .label(label)
+        .label(description)
         .expanded(expanded)
         .hover_fill(k.c.hover)
         .on_press(move |state: &mut OverlayState, tx: &mut rune::Tx| {
@@ -75,69 +71,20 @@ fn question_toggle(entry_id: &str, summary: &str, expanded: bool, k: &Kit) -> El
     if expanded {
         toggle = toggle
             .child(text(CHEVRON_DOWN).font(k.ty.ui).color(k.c.text_muted))
-            .child(text("You").font(k.ty.caption()).color(k.c.text_muted));
+            .child(label);
     } else {
         toggle = toggle
-            .child(
-                text(CHEVRON_RIGHT)
-                    .font(k.ty.ui_medium)
-                    .color(k.c.text_muted),
-            )
             .child(
                 text(summary.to_string())
                     .font(k.ty.ui)
                     .color(k.c.text_base)
                     .truncate()
                     .min_w(0.0),
-            );
+            )
+            .child(text(CHEVRON_RIGHT).font(k.ty.ui_medium).color(k.c.text_muted))
+            .child(label);
     }
     toggle
-}
-
-fn render_entry_markdown(
-    full_md: &str,
-    entry_id: &str,
-    avail_w: f32,
-    surface_alpha: f32,
-    word_reveal: bool,
-    img_cache: &Arc<ImageCache>,
-    img_store: &Arc<Mutex<HashMap<String, Image>>>,
-    k: &Kit,
-) -> El {
-    let md_style = kova_markdown_style(k, avail_w, surface_alpha);
-    let cache_for_md = Arc::clone(img_cache);
-    let store_for_md = Arc::clone(img_store);
-    let mut markdown = Markdown::new(full_md)
-        .images(move |src| resolve_chat_image(&cache_for_md, &store_for_md, src))
-        .image_frame(move |_el, frame| {
-            let (draw_w, draw_h) = if let Some([iw, ih]) = frame.image.size() {
-                let iw = iw.max(1) as f32;
-                let ih = ih.max(1) as f32;
-                let scale = (avail_w / iw).min(1.0);
-                (iw * scale, ih * scale)
-            } else {
-                (avail_w, avail_w * 0.5625)
-            };
-            el().role("image")
-                .label(if frame.alt.is_empty() {
-                    "Image preview"
-                } else {
-                    frame.alt
-                })
-                .w(draw_w)
-                .h(draw_h)
-                .pixels_fit(frame.image.pixels(), SurfaceFit::Fit)
-                .radius(6.0)
-        });
-    if word_reveal {
-        markdown = markdown.reveal(0.18);
-    }
-    markdown
-        .render(&md_style)
-        .key(format!("overlay-md-{entry_id}"))
-        .w_full()
-        .min_w(0.0)
-        .max_w(avail_w)
 }
 
 pub(super) fn entry_view(
@@ -158,54 +105,50 @@ pub(super) fn entry_view(
 
     let folded_summary = folded_user_question(entry);
     let is_user = entry.role == TurnRole::User;
-    let avail_w = width.max(1.0);
+    let message = Message::new(entry.role, width);
+    let frame = |contents| {
+        message
+            .row(format!("overlay-entry-{}", entry.id), contents)
+            .scroll_anchor()
+    };
+    let body = || {
+        message.markdown(
+            full_md,
+            format!("overlay-md-{}", entry.id),
+            &state.image_cache,
+            &state.loaded_images,
+            k,
+            Some(surface_alpha),
+        )
+    };
 
     if is_user {
         let expanded = folded_summary.is_some() && state.expanded_questions.contains(&entry.id);
 
         if let Some(summary) = folded_summary.as_deref().filter(|_| !expanded) {
-            let toggle = question_toggle(&entry.id, summary, false, k);
-            return col()
-                .key(format!("overlay-entry-{}", entry.id))
-                .w_full()
-                .min_w(0.0)
-                .py(2.0)
-                .scroll_anchor()
-                .child(toggle);
+            return frame(question_toggle(
+                &entry.id,
+                summary,
+                false,
+                message.label(k),
+                k,
+            ));
         }
 
         let header = if let Some(summary) = folded_summary.as_deref() {
-            question_toggle(&entry.id, summary, true, k)
+            question_toggle(&entry.id, summary, true, message.label(k), k)
         } else {
-            text("You").font(k.ty.caption()).color(k.c.text_muted)
+            message.label(k)
         };
-        let body = render_entry_markdown(
-            full_md,
-            &entry.id,
-            avail_w,
-            surface_alpha,
-            false,
-            &state.image_cache,
-            &state.loaded_images,
-            k,
+        return frame(
+            col()
+                .min_w(0.)
+                .items_end()
+                .gap(4.)
+                .child(header)
+                .child(body()),
         );
-
-        return col()
-            .key(format!("overlay-entry-{}", entry.id))
-            .w_full()
-            .min_w(0.0)
-            .py(2.0)
-            .gap(4.0)
-            .scroll_anchor()
-            .child(header)
-            .child(body);
     }
-
-    let (role_label, role_color) = match entry.role {
-        TurnRole::Assistant => ("Kova", k.c.text_accent),
-        TurnRole::System => ("System", k.c.text_muted),
-        TurnRole::User => unreachable!(),
-    };
 
     let tool_summary = if show_tools && entry.role == TurnRole::Assistant {
         format_tool_summary(&entry.tools_used)
@@ -213,7 +156,7 @@ pub(super) fn entry_view(
         None
     };
 
-    let role_caption = text(role_label).font(k.ty.caption()).color(role_color);
+    let role_caption = message.label(k);
     let header = if entry.title.is_none() && tool_summary.is_none() {
         role_caption
     } else {
@@ -247,26 +190,7 @@ pub(super) fn entry_view(
         header
     };
 
-    let body = render_entry_markdown(
-        full_md,
-        &entry.id,
-        avail_w,
-        surface_alpha,
-        true,
-        &state.image_cache,
-        &state.loaded_images,
-        k,
-    );
-
-    col()
-        .key(format!("overlay-entry-{}", entry.id))
-        .w_full()
-        .min_w(0.0)
-        .py(2.0)
-        .gap(4.0)
-        .scroll_anchor()
-        .child(header)
-        .child(body)
+    frame(col().min_w(0.).gap(4.).child(header).child(body()))
 }
 
 #[cfg(test)]

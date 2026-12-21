@@ -4,9 +4,9 @@ Use an x86-64 Linux system with glibc. The Cargo wrapper expects the Linux
 x64 static build of Sherpa ONNX. Run these commands from the repository root
 as your regular user.
 
-The compiled binary can require a newer glibc than the speech libraries.
-The current test build requires glibc 2.44. Check `getconf GNU_LIBC_VERSION`
-on the target machine. For an older system, build locally and check the
+[Public Linux builds](../scripts/public-build.md) target glibc 2.35.
+Local builds use the host toolchain and can require a newer glibc.
+Check `getconf GNU_LIBC_VERSION` on the target machine. See the
 [native speech build requirements](linux-speech.md).
 
 ## Prerequisites

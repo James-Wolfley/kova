@@ -62,7 +62,7 @@ class SourcesTest(unittest.TestCase):
         subprocess.run(["sha256sum", "--quiet", "-c", "SHA256SUMS"], cwd=tree, check=True)
         notice = (stage / "MPL-SOURCES.txt").read_bytes()
         self.assertEqual(notice, (tree / "MPL-SOURCES.txt").read_bytes())
-        self.assertIn(f'{mpl["DOWNLOAD"]}/{stage.name}/{archive.name}'.encode(), notice)
+        self.assertIn(f'{mpl["DOWNLOAD"]}/{stage.name}/docs/third-party/{archive.name}'.encode(), notice)
         self.assertTrue(notice.endswith((tree / "option-ext-0.2.0/LICENSE.txt").read_bytes()))
         for name in ("option-ext-0.2.0.crate", "kaldi-eigen.tar.gz"):
             with tarfile.open(source / name) as tar:

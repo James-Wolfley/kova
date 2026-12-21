@@ -10,27 +10,51 @@ pub(super) struct History {
 }
 
 // Only trust the marker in Kova's prompt header, never a quoted marker in user text.
-fn user_prompt(message: &Value) -> Option<(u64, &str)> {
-    let text = message["text"].as_str()?;
-    let mut lines = text.splitn(4, '\n');
-    lines.next()?.strip_prefix("[OutputMode: ")?;
-    lines.next()?.strip_prefix("[Worker focus: ")?;
-    lines.next()?.strip_prefix("[Working memory: ")?;
-    let rest = lines.next()?;
+fn turn_id(marker: &str) -> Option<u64> {
+    marker
+        .strip_prefix("[User turn: ")?
+        .strip_suffix(']')?
+        .parse()
+        .ok()
+}
+
+fn prompt_body(rest: &str) -> Option<(u64, &str)> {
     let rest = if rest.starts_with("[Handoff from previous Kova conversation]\n") {
         rest.split_once("\n[Current user message]\n")?.1
     } else {
         rest
     };
     let (marker, payload) = rest.split_once('\n')?;
-    Some((
-        marker
-            .strip_prefix("[User turn: ")?
-            .strip_suffix(']')?
-            .parse()
-            .ok()?,
-        payload,
-    ))
+    Some((turn_id(marker)?, payload))
+}
+
+fn legacy_prompt_body(text: &str) -> Option<&str> {
+    let mut lines = text.splitn(4, '\n');
+    lines.next()?.strip_prefix("[OutputMode: ")?;
+    lines.next()?.strip_prefix("[Worker focus: ")?;
+    lines.next()?.strip_prefix("[Working memory: ")?;
+    lines.next()
+}
+
+fn user_prompt(message: &Value) -> Option<(u64, &str)> {
+    let text = message["text"].as_str()?;
+    if let Some(rest) = legacy_prompt_body(text) {
+        return prompt_body(rest);
+    }
+    let (first, rest) = text.split_once('\n')?;
+    if let Some(time) = turn_id(first) {
+        return Some((time, rest));
+    }
+    if matches!(
+        first,
+        "[Kova turn: screen]"
+            | "[Kova turn: clipboard]"
+            | "[Kova turn: screen,clipboard]"
+            | "[Kova turn: handoff]"
+    ) {
+        return prompt_body(rest);
+    }
+    None
 }
 
 fn provider_error(message: &Value) -> String {
@@ -202,8 +226,15 @@ impl DaemonCore {
         inner.turns = turns;
     }
 
-    pub(super) async fn turn_action(&self, action: ControlRequest) -> Result<(), String> {
-        let _send = self.brain_send.lock().await;
+    pub(super) async fn turn_action(
+        &self, action: ControlRequest, origin: kova_voice::support::Origin,
+    ) -> Result<(), String> {
+        let epoch = self.inner.read().await.stop_epoch;
+        let _send = self.brain_send.try_lock()
+            .map_err(|_| "Wait for the active turn to finish.")?;
+        if self.inner.read().await.delivery.slot.is_some() {
+            return Err("Wait for the active turn to finish.".into());
+        }
         let (client, sid) = target(&*self.inner.read().await).ok_or("No active conversation.")?;
         {
             tokio::time::timeout(Duration::from_secs(8), client.idle_marker(&sid))
@@ -213,8 +244,9 @@ impl DaemonCore {
         }
         let (turns, state) = self.read_turns(&client, &sid).await?;
         let inner = self.inner.read().await;
-        if !inner.same_brain(&client, &sid)
+        if inner.stop_epoch != epoch || !inner.same_brain(&client, &sid)
             || inner.config.dictation.mode == VoiceMode::Dictation
+            || inner.delivery.slot.is_some()
             || inner.dictation.status.active
             || matches!(
                 inner.phase,
@@ -246,6 +278,8 @@ impl DaemonCore {
                     .markdown
                     .clone();
                 let mode = inner.config.output_mode;
+                let slot = self.brain_slot.clone().try_lock_owned()
+                    .map_err(|_| "Wait for the active turn to finish.")?;
                 drop(inner);
                 self.ambient_ring.lock().await.clear_follow_up_window();
                 return self
@@ -255,9 +289,14 @@ impl DaemonCore {
                         text,
                         vec![],
                         vec![],
-                        CaptureIntent::default(),
+                        super::DispatchGuard {
+                            epoch,
+                            dictation_started: None,
+                            capture: CaptureIntent::default(),
+                        },
                         mode,
-                        None,
+                        slot,
+                        origin,
                     )
                     .await;
             }
@@ -380,5 +419,101 @@ mod tests {
         assert!(history.entries["new"].reverted && history.entries["reply"].reverted);
         let restored = History::from_messages(&chat, &Value::Null, &messages);
         assert!(restored.boundary.is_none() && restored.entries.values().all(|t| !t.reverted));
+    }
+
+    fn prompt(text: &str) -> Value {
+        json!({"type":"user","text":text})
+    }
+
+    #[test]
+    fn recognizes_legacy_and_compact_prompt_formats() {
+        let legacy = prompt(
+            "[OutputMode: chat_only]\n[Worker focus: none]\n[Working memory: on]\n[User turn: 12]\nhello",
+        );
+        assert_eq!(user_prompt(&legacy), Some((12, "hello")));
+
+        let compact = prompt("[User turn: 13]\nhello\nworld");
+        assert_eq!(user_prompt(&compact), Some((13, "hello\nworld")));
+
+        for marker in ["screen", "clipboard", "screen,clipboard", "handoff"] {
+            let message = prompt(&format!("[Kova turn: {marker}]\n[User turn: 14]\npayload"));
+            assert_eq!(user_prompt(&message), Some((14, "payload")));
+        }
+    }
+
+    #[test]
+    fn handoffs_require_a_recognized_header_and_never_unwrap_user_text() {
+        let legacy = prompt(
+            "[OutputMode: chat_only]\n[Worker focus: none]\n[Working memory: on]\n[Handoff from previous Kova conversation]\nold\n\n[Current user message]\n[User turn: 21]\nnew",
+        );
+        assert_eq!(user_prompt(&legacy), Some((21, "new")));
+
+        for marker in ["screen", "clipboard", "screen,clipboard", "handoff"] {
+            let compact = prompt(&format!(
+                "[Kova turn: {marker}]\n[Handoff from previous Kova conversation]\nold\n\n[Current user message]\n[User turn: 22]\nnew"
+            ));
+            assert_eq!(user_prompt(&compact), Some((22, "new")));
+        }
+
+        let fake = prompt(
+            "[User turn: 23]\n[Handoff from previous Kova conversation]\nold\n\n[Current user message]\n[User turn: 99]\nnew",
+        );
+        assert_eq!(
+            user_prompt(&fake),
+            Some((
+                23,
+                "[Handoff from previous Kova conversation]\nold\n\n[Current user message]\n[User turn: 99]\nnew"
+            ))
+        );
+
+        let bare = prompt(
+            "[Handoff from previous Kova conversation]\nold\n\n[Current user message]\n[User turn: 24]\nnew",
+        );
+        assert_eq!(user_prompt(&bare), None);
+
+        let truncated = prompt(
+            "[Kova turn: screen]\n[Handoff from previous Kova conversation]\nold\n[User turn: 25]\nnew",
+        );
+        assert_eq!(user_prompt(&truncated), None);
+    }
+
+    #[test]
+    fn ignores_fake_markers_outside_prompt_headers() {
+        for text in [
+            "[Worker update: done]\n[User turn: 1]\nsame question",
+            "hello\n[User turn: 1]\nsame question",
+            "[Kova turn: camera]\n[User turn: 1]\nsame question",
+            "[Kova turn: screen, clipboard]\n[User turn: 1]\nsame question",
+            "[Kova turn: screen]\nhello\n[User turn: 1]\nsame question",
+            "[User turn: nope]\nhello",
+        ] {
+            assert_eq!(user_prompt(&prompt(text)), None, "{text}");
+        }
+        assert_eq!(
+            user_prompt(&prompt("[User turn: 1]\n[User turn: 2]\nfake")),
+            Some((1, "[User turn: 2]\nfake"))
+        );
+    }
+
+    #[test]
+    fn history_tracks_compact_prompt_turns() {
+        let chat = [
+            entry("first", 1, TurnRole::User),
+            entry("second", 2, TurnRole::User),
+        ];
+        let history = History::from_messages(
+            &chat,
+            &Value::Null,
+            &[
+                json!({"type":"assistant","finish":"error","model":{"providerID":"wolfwire"},
+                    "error":{"type":"provider.invalid-request","status":400,"message":"private data"}}),
+                json!({"type":"user","id":"msg_2","text":"[User turn: 2]\nsame question"}),
+                json!({"type":"user","id":"msg_1","text":"[Kova turn: screen,clipboard]\n[User turn: 1]\nsame question"}),
+            ],
+        );
+        assert!(history.entries["first"].error.is_none());
+        assert!(history.entries["second"].can_retry);
+        assert_eq!(history.messages.get("first").map(String::as_str), Some("msg_1"));
+        assert_eq!(history.messages.get("second").map(String::as_str), Some("msg_2"));
     }
 }

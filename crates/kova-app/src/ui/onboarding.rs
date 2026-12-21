@@ -169,6 +169,41 @@ mod tests {
     }
 
     #[test]
+    fn closed_local_cli_requires_explicit_start_and_connect() {
+        let cli = std::path::PathBuf::from(if cfg!(windows) {
+            r"C:\Users\test\AppData\Local\rune-opencode.stable\cli\2.6.0-test\opencode-cli.exe"
+        } else {
+            "/home/test/.local/share/rune-opencode.stable/cli/2.6.0-test/opencode-cli"
+        });
+        let local = local_opencode::Local {
+            cli: Some(cli),
+            running: None,
+            ..Default::default()
+        };
+        assert!(local_startable(&local));
+        let mut s = UiState::default();
+        s.draft.local = local.clone();
+        s.draft.source = Some("local-start");
+        s.draft.verified = true;
+        assert!(matches!(s.draft.connection(), Connection::Local(_)));
+        assert_eq!(s.draft.connection_error(), "");
+        s.draft.source = Some("local");
+        assert!(!s.draft.connection_error().is_empty());
+        assert!(!local_startable(&local_opencode::Local {
+            running: Some("http://127.0.0.1:4321".into()),
+            ..local.clone()
+        }));
+        assert!(!local_startable(&local_opencode::Local {
+            incompatible: true,
+            ..local.clone()
+        }));
+        assert!(!local_startable(&local_opencode::Local {
+            cli: None,
+            ..local
+        }));
+    }
+
+    #[test]
     fn setup_voice_previews_cover_every_included_voice() {
         let voices = KOKORO_VOICES
             .iter()
@@ -378,7 +413,7 @@ impl Draft {
     }
     fn connection(&self) -> Connection {
         match self.source {
-            Some("local") => Connection::Local(self.local.clone()),
+            Some("local" | "local-start") => Connection::Local(self.local.clone()),
             Some("link") => Connection::Link(self.link.text.trim().into()),
             Some("managed") => Connection::Managed,
             _ => Connection::Saved,
@@ -399,11 +434,14 @@ impl Draft {
             Some("link") if !install::valid_link(&self.link.text) => {
                 "Paste a complete pairing link, including the one-time code."
             }
-            Some("local") if self.local.incompatible => {
+            Some("local" | "local-start") if self.local.incompatible => {
                 "This version needs an update. Choose managed OpenCode or update it first."
             }
-            Some("local") if self.local.cli.is_none() => {
+            Some("local" | "local-start") if self.local.cli.is_none() => {
                 "No local OpenCode found. Choose managed OpenCode or a pairing link."
+            }
+            Some("local") if local_startable(&self.local) => {
+                "OpenCode is installed here. Choose Start OpenCode here and connect."
             }
             None => "Choose how to connect your assistant.",
             _ if !self.verified => "Check the connection before continuing.",
@@ -432,7 +470,7 @@ fn scan(s: &mut UiState) {
         let recommended = local.cli.is_some() && local.running.is_some() && !local.incompatible;
         let choice = source.unwrap_or(if recommended { "local" } else { "managed" });
         let connection = match choice {
-            "local" => Connection::Local(local.clone()),
+            "local" | "local-start" => Connection::Local(local.clone()),
             "managed" => Connection::Managed,
             _ => connection,
         };
@@ -496,11 +534,12 @@ fn test_mic(s: &mut UiState) {
                     break;
                 }
                 if last.elapsed() >= Duration::from_millis(50) {
-                    let level = (peak.sqrt() * 1.8).min(1.);
+                    let level = peak;
                     let token = stop.clone();
                     handle.update(move |s, _| {
                         if !token.load(Ordering::Acquire) {
-                            s.draft.level = level.max(s.draft.level * 0.72);
+                            let scale = s.snapshot.config.voice.microphone_level as f32 / 100.;
+                            s.draft.level = (level * scale).min(1.).max(s.draft.level * 0.72);
                         }
                     });
                     peak = 0.;
@@ -542,6 +581,7 @@ pub(super) fn play(s: &mut UiState) {
         return;
     };
     let output = s.snapshot.config.voice.output_device.clone();
+    let volume = s.snapshot.config.voice.speech_volume.min(150) as f32 / 100.;
     s.draft.playing = true;
     s.draft.audio_error = "";
     std::thread::spawn(move || {
@@ -554,11 +594,12 @@ pub(super) fn play(s: &mut UiState) {
             let _stream = kova_voice::WasapiPlayback::spawn(
                 buffer.clone(), output, Arc::new(AtomicBool::new(false)),
             )?;
-            buffer.push_immediate(&kova_voice::resample_linear(
-                &pcm,
-                rate,
-                PLAYBACK_SAMPLE_RATE,
-            ));
+            // Bundled greetings bypass the daemon's speech queue.
+            let mut samples = kova_voice::resample_linear(&pcm, rate, PLAYBACK_SAMPLE_RATE);
+            for sample in &mut samples {
+                *sample *= volume;
+            }
+            buffer.push_immediate(&samples);
             std::thread::sleep(Duration::from_secs_f32(
                 pcm.len() as f32 / rate as f32 + 0.3,
             ));
@@ -879,7 +920,7 @@ fn welcome(s: &UiState, k: &Kit, o: &mut Vec<El>) -> El {
         d.background.map(|b| if b { "service" } else { "window" }),
         options(&[
             ("window", "Only while Kova is open"),
-            ("service", if cfg!(windows) { "Start at login" } else { "Background service" }),
+            ("service", "Start at login"),
         ]),
         |s, id| s.draft.background = Some(id == "service"),
         k,
@@ -1102,7 +1143,7 @@ fn welcome(s: &UiState, k: &Kit, o: &mut Vec<El>) -> El {
         );
     } else if d.existing {
         rows.push(rune_kit::Checkbox::new(d.wipe).label("Also erase local Kova accounts and conversations")
-            .description("On Install, remove Kova credentials, chat, memory, dictation history and private OpenCode data. Shared OpenCode and external backups stay intact. Leave unchecked to save a settings ZIP and keep accounts.")
+            .description("On Install, remove Kova credentials, chat, memory, dictations, voiceprint, worker turns, diagnostic recordings and wake replays, training data, custom voices, and managed OpenCode state. Assistant workspaces (including personal skills and edits), external projects, settings backups, speech models, updates, the OpenCode runtime and shared OpenCode stay intact. Leave unchecked to save a settings ZIP and keep accounts.")
             .on_toggle(|s:&mut UiState|{
                 s.draft.wipe^=true;
                 let cfg=&mut s.snapshot.config;
@@ -1129,8 +1170,7 @@ fn welcome(s: &UiState, k: &Kit, o: &mut Vec<El>) -> El {
         rows.push(setting_row(
             "When should Kova run?",
             match d.background {
-                Some(true) if cfg!(windows) => "Start at login and keep running when the window closes.",
-                Some(true) => "Start at login and stay in the tray when the window closes.",
+                Some(true) => "Start at login and keep running when the window closes.",
                 Some(false) => "Closing the window stops Kova and releases the microphone.",
                 None => "Choose whether Kova should stay available after you close it.",
             },
@@ -1152,21 +1192,28 @@ fn welcome(s: &UiState, k: &Kit, o: &mut Vec<El>) -> El {
     section_card("", rows, k)
 }
 
+fn local_startable(local: &local_opencode::Local) -> bool {
+    local.cli.is_some() && local.running.is_none() && !local.incompatible
+}
+
 fn connect(s: &UiState, k: &Kit, o: &mut Vec<El>) -> El {
     let d = &s.draft;
     let detected = d.local.running.is_some() && d.local.cli.is_some() && !d.local.incompatible;
-    let mut choices = vec![
-        (
-            "local",
-            if detected {
-                "This computer (recommended)"
-            } else {
-                "Connect automatically here"
-            },
-        ),
+    let mut choices = vec![(
+        "local",
+        if detected {
+            "This computer (recommended)"
+        } else {
+            "Connect automatically here"
+        },
+    )];
+    if local_startable(&d.local) || d.source == Some("local-start") {
+        choices.push(("local-start", "Start OpenCode here and connect"));
+    }
+    choices.extend([
         ("managed", "Managed by Kova"),
         ("link", "Connect with a pairing link"),
-    ];
+    ]);
     if s.snapshot.config.brain.connection_id.is_some() {
         choices.push(("saved", "Keep my assistant"));
     }
@@ -1180,6 +1227,7 @@ fn connect(s: &UiState, k: &Kit, o: &mut Vec<El>) -> El {
             s.draft.source = Some(match id {
                 "managed" => "managed",
                 "local" => "local",
+                "local-start" => "local-start",
                 "link" => "link",
                 _ => "saved",
             });
@@ -1200,7 +1248,16 @@ fn connect(s: &UiState, k: &Kit, o: &mut Vec<El>) -> El {
         Some("local") if d.local.running.is_some() => {
             "OpenCode is running here. Kova will pair with it when you install."
         }
+        Some("local") if local_startable(&d.local) => {
+            "OpenCode is installed here. Choose Start OpenCode here and connect to start its local service on Install."
+        }
         Some("local") => "Open OpenCode on this computer, then scan again.",
+        Some("local-start") if d.local.running.is_some() => {
+            "OpenCode is running here. Kova will pair with it when you install."
+        }
+        Some("local-start") => {
+            "OpenCode is installed here. Kova will start its local service and pair with it when you install."
+        }
         Some("link") => "Use a one-time link from a trusted OpenCode server.",
         _ => "Choose a private copy or connect to OpenCode you already use.",
     };
@@ -1210,11 +1267,11 @@ fn connect(s: &UiState, k: &Kit, o: &mut Vec<El>) -> El {
         .child(setting_row("OpenCode", desc, picker, k));
     if let Some(base) = &d.local.running {
         group = group.child(hint(&format!("Detected on this computer: {base}"), k));
-        if d.source == Some("local")
-            && let Some(cli) = &d.local.cli
-        {
-            group = group.child(hint(&format!("OpenCode program: {}", cli.display()), k));
-        }
+    }
+    if matches!(d.source, Some("local" | "local-start"))
+        && let Some(cli) = &d.local.cli
+    {
+        group = group.child(hint(&format!("OpenCode program: {}", cli.display()), k));
     }
     if d.source == Some("link") {
         group = group.child(
@@ -1231,7 +1288,10 @@ fn connect(s: &UiState, k: &Kit, o: &mut Vec<El>) -> El {
                 .w_full(),
         );
     }
-    let message = if d.detail.is_empty() || d.local.cli.is_none() && d.source == Some("local") {
+    let message = if d.detail.is_empty()
+        || d.source == Some("local") && local_startable(&d.local)
+        || matches!(d.source, Some("local" | "local-start")) && d.local.cli.is_none()
+    {
         d.connection_error()
     } else {
         &d.detail
@@ -1285,7 +1345,7 @@ fn audio(s: &UiState, k: &Kit, o: &mut Vec<El>) -> El {
     let cfg = &s.snapshot.config;
     let d = &s.draft;
     let testing = d.test.is_some();
-    let meter = row().center_y().gap(12.).child(bar(d.level, k)).child(
+    let meter = row().center_y().gap(12.).child(level_meter(d.level, k)).child(
         Button::new(if testing {
             "Stop test"
         } else {
@@ -1316,9 +1376,9 @@ fn audio(s: &UiState, k: &Kit, o: &mut Vec<El>) -> El {
         rows.push(setting_row(
             "Input model",
             &format!("Recommended for this computer: {}.", recommendations::Advice::for_state(s).input().label()),
-            input_model_picker(s, cfg.voice.stt_model, true)
+            input_model_picker(s, cfg.voice.stt_model.effective(), true)
                 .on_choose(|s: &mut UiState, id, _| {
-                    if let Some(model) = SttModel::ALL.into_iter().find(|m| m.id() == id) {
+                    if let Some(model) = SttModel::ALL.into_iter().find(|m| m.id() == id && m.available()) {
                         s.snapshot.config.voice.stt_model = model;
                         s.draft.models_chosen = true;
                         s.draft.accepted = false;
@@ -1334,12 +1394,12 @@ fn audio(s: &UiState, k: &Kit, o: &mut Vec<El>) -> El {
             if !d.audio_error.is_empty() {
                 d.audio_error.into()
             } else if testing {
-                format!("Listening locally · {:.0}%", d.level * 100.)
+                "Listening locally. Aim for green when you speak. Red means very loud.".to_owned()
             } else {
                 "Speak during the test to check your volume.".to_owned()
             }
             .as_str(),
-            meter,
+            col().gap(6.).child(level_controls(s, true, k)).child(meter),
             k,
         ),
     ]);
@@ -1366,6 +1426,7 @@ fn audio(s: &UiState, k: &Kit, o: &mut Vec<El>) -> El {
             ),
             k,
         ));
+        rows.push(setting_row("Assistant volume", "Applies to voice previews and replies.", level_controls(s, false, k), k));
         let follow = cfg.ambient.mode == ListeningMode::WakeWordFollowUp;
         let ambient = cfg.ambient.mode.is_ambient();
         let mut modes = options(&[("wake", "Wake phrase"), ("follow", "Allow follow-ups")]);
@@ -1636,6 +1697,7 @@ fn app_bytes() -> u64 {
 fn review(s: &UiState, k: &Kit) -> El {
     let d = &s.draft;
     let c = &s.snapshot.config;
+    let input_model = c.voice.stt_model.effective();
     let assistant = c.dictation.mode != Mode::Dictation;
     let mut total = 0;
     let mut footprint = app_bytes();
@@ -1666,7 +1728,7 @@ fn review(s: &UiState, k: &Kit) -> El {
             "snac" => "Voice decoder".to_owned(),
             "orpheus" => "Orpheus · Built with Llama".to_owned(),
             "kokoro" => "Kokoro".to_owned(),
-            id if id == c.voice.stt_model.id() => format!("Speech recognition · {}", c.voice.stt_model.label()),
+            id if id == input_model.id() => format!("Speech recognition · {}", input_model.label()),
             _ => spec.label.to_owned(),
         };
         let installed_bytes = spec.installed_bytes(&c.tts.models_dir);
@@ -1724,13 +1786,13 @@ fn review(s: &UiState, k: &Kit) -> El {
     let startup = if d.portable {
         "Portable · Window only"
     } else if d.background == Some(true) {
-        if cfg!(windows) { "Start at login" } else { "Background service at login" }
+        "Start at login"
     } else {
         "Only while open"
     };
     let summary = format!("{startup} · About {} to download", human_bytes(total));
     if d.wipe {
-        rows.push(hint("Install permanently erases local Kova personal data. No automatic backup will be made.",k));
+        rows.push(hint("Install permanently erases local Kova personal data and managed OpenCode state. Assistant workspaces, personal skills, external projects, backups, speech models, updates, the OpenCode runtime and shared OpenCode are kept. No automatic backup will be made.",k));
     }
     if let Some(chat) = &d.history {
         rows.push(hint(
@@ -1931,6 +1993,44 @@ fn account(s: &UiState, k: &Kit, o: &mut Vec<El>) -> El {
         ))
 }
 
+fn first_steps(cfg: &KovaConfig) -> Vec<String> {
+    let mut steps = Vec::new();
+    if cfg.dictation.mode != Mode::Dictation {
+        let phrase = cfg.voice.wake_phrases.split(',').map(str::trim).find(|s| !s.is_empty());
+        let example = match (cfg.ambient.mode, cfg.voice.wake_engine, phrase) {
+            (ListeningMode::AmbientLive, _, _) => "Always-on mode checks speech for requests. Address Kova directly, or switch to Wake word in Listening.".into(),
+            (_, WakeWordEngine::SherpaKws, Some(p)) => format!("Try saying \"{p}, what can you help me with?\" Pause when you're finished."),
+            _ => "Say your wake phrase, ask a question, then pause.".into(),
+        };
+        steps.push(example);
+        if cfg.ambient.mode == ListeningMode::WakeWordFollowUp {
+            steps.push(format!("After Kova replies, you have {} seconds to ask another question without the wake word.", cfg.effective_respond_window_secs()));
+        }
+        steps.push("If Kova misses you, click Listen now in General. Dismiss hides the overlay. Cancel stops the response.".into());
+    }
+    if cfg.dictation.mode != Mode::Assistant {
+        let destination = match cfg.dictation.destination {
+            Destination::Clipboard => "Press Ctrl+V to paste the result.",
+            Destination::Paste => "Keep your cursor where you want the words pasted.",
+            Destination::Scratchpad => "Find the result in your scratchpad.",
+        };
+        steps.push(format!("For dictation, start and stop recording in Dictation. {destination}"));
+    }
+    steps
+}
+
+#[test]
+fn guide_uses_the_selected_wake_phrase_and_mode() {
+    let mut cfg = KovaConfig::default();
+    cfg.voice.wake_engine = WakeWordEngine::SherpaKws;
+    cfg.voice.wake_phrases = "Hello Nova, Hi Nova".into();
+    cfg.ambient.mode = ListeningMode::WakeWordFollowUp;
+    let guide = first_steps(&cfg).join(" ");
+    assert!(guide.contains("Hello Nova, what") && guide.contains("without the wake word"));
+    cfg.dictation.mode = Mode::Dictation;
+    assert!(!first_steps(&cfg).join(" ").contains("Listen now"));
+}
+
 pub(super) fn wizard(s: &UiState, step: usize, k: &Kit, o: &mut Vec<El>, height: f32) -> El {
     let d = &s.draft;
     let cfg = &s.snapshot.config;
@@ -1990,10 +2090,11 @@ pub(super) fn wizard(s: &UiState, step: usize, k: &Kit, o: &mut Vec<El>, height:
             s.connected_to_daemon && model_error(s).is_none() && !s.providers.busy(),
         ),
         6 => {
-            let phrase = if !s.snapshot.muted
+            let phrase = if assistant && !s.snapshot.muted
                 && s.snapshot.listening
                 && cfg.voice.wake_engine == WakeWordEngine::SherpaKws
-                && cfg.voice.wake_phrases.to_lowercase().contains("hey kova")
+                && cfg.voice.wake_phrases.split([',', ';', '\n'])
+                    .any(|phrase| phrase.trim().eq_ignore_ascii_case("hey kova"))
             {
                 "Say “Hey Kova, I'm done!” or use the button below."
             } else if assistant {
@@ -2004,16 +2105,9 @@ pub(super) fn wizard(s: &UiState, step: usize, k: &Kit, o: &mut Vec<El>, height:
             (
                 "You're ready!",
                 "Installation complete.",
-                section_card(
-                    "",
-                    vec![
-                        text(phrase)
-                            .font(k.ty.body_medium)
-                            .color(k.c.text_base)
-                            .wrap(),
-                    ],
-                    k,
-                ),
+                col().gap(12.).w_full()
+                    .child(text(phrase).font(k.ty.body_medium).color(k.c.text_base).wrap())
+                    .child(section_card("After setup", first_steps(cfg).iter().map(|s| hint(s,k)).collect(), k)),
                 s.connected_to_daemon,
             )
         }
@@ -2199,6 +2293,32 @@ mod shots {
         assert!(text.contains("Internet is required during installation."), "{text}");
         assert!(text.contains("Estimated space after install:"), "{text}");
         assert!(text.contains("Managed OpenCode"), "{text}");
+    }
+
+    #[test]
+    fn setup_review_names_the_active_recognition_fallback() {
+        let Some(unavailable) = SttModel::ALL
+            .into_iter()
+            .find(|model| !model.available())
+        else {
+            return;
+        };
+        let mut state = screenshot_state(false, 5);
+        state.snapshot.config.voice.stt_model = unavailable;
+        state.draft.source = Some("managed");
+        let mut rt = rune::Runtime::new(state, view, (1100., 1400.), rune::Env::new(true, 1.));
+        rt.frame(0.);
+        let text = rendered_text(&rt);
+        let active = unavailable.effective();
+        assert!(
+            text.contains(&format!("Speech recognition · {}", active.label())),
+            "{text}"
+        );
+        assert!(
+            !text.contains(&format!("Speech recognition · {}", unavailable.label())),
+            "{text}"
+        );
+        assert_eq!(rt.state.snapshot.config.voice.stt_model, unavailable);
     }
 
     #[test]

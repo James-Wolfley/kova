@@ -43,7 +43,10 @@ if [[ -e $notices || -L $notices ]]; then
     [[ -f $notices && ! -L $notices ]] || { echo "Invalid notices file" >&2; exit 1; }
     install -Dm644 "$notices" "$src/$notices"
 fi
-if [[ $platform == windows ]]; then
+if [[ $platform == linux ]]; then
+    artifacts=(target/release/kova)
+    bash scripts/linux-builder.sh app "$src" >&2
+else
     cross=$(realpath -m "${CROSS_TOOLS:-target/cross-tools}")
     scan+=(--build-root "$cross")
     if [[ -d $cross ]]; then
@@ -52,35 +55,28 @@ if [[ $platform == windows ]]; then
     fi
     artifacts=(target/packages/kova-windows-x64.exe target/packages/kova-windows-x64.zip)
     build=(./scripts/cross-windows.sh)
-else
-    artifacts=(target/release/kova)
-    build=(./scripts/cargo build --release --locked -p kova-app)
+    printf 'builder:x:%s:%s::/build:/bin/bash\n' "$(id -u)" "$(id -g)" > "$work/passwd"
+    printf 'builder:x:%s:\n' "$(id -g)" > "$work/group"
+    box=(bwrap --die-with-parent --unshare-user --unshare-pid --unshare-uts --hostname builder
+        --proc /proc --dev /dev --tmpfs /tmp --dir /build --ro-bind /usr /usr
+        --ro-bind "$work/passwd" /etc/passwd --ro-bind "$work/group" /etc/group
+        --bind "$src" /src --chdir /src --clearenv
+        --setenv HOME /build --setenv USER builder --setenv LOGNAME builder
+        --setenv KOVA_REVIEWED_LIB_DIR /src/.toolchain/reviewed
+        --setenv PATH /usr/local/bin:/usr/bin:/bin --setenv LANG C.UTF-8
+        --setenv RUSTFLAGS --remap-path-prefix=/src=.
+        --setenv CFLAGS -ffile-prefix-map=/src=.
+        --setenv CXXFLAGS -ffile-prefix-map=/src=.
+        --setenv CFLAGS_x86_64_pc_windows_msvc /clang:-ffile-prefix-map=/src=.
+        --setenv CXXFLAGS_x86_64_pc_windows_msvc /clang:-ffile-prefix-map=/src=.)
+    for path in /bin /sbin /lib /lib64 /etc/{ld.so.cache,resolv.conf,nsswitch.conf,ssl,ca-certificates,pki}; do
+        if [[ -e $path ]]; then box+=(--ro-bind "$path" "$path"); fi
+    done
+    if [[ -n ${XWIN_ACCEPT_LICENSE:-} ]]; then
+        box+=(--setenv XWIN_ACCEPT_LICENSE "$XWIN_ACCEPT_LICENSE")
+    fi
+    "${box[@]}" -- "${build[@]}" >&2
 fi
-
-printf 'builder:x:%s:%s::/build:/bin/bash\n' "$(id -u)" "$(id -g)" > "$work/passwd"
-printf 'builder:x:%s:\n' "$(id -g)" > "$work/group"
-box=(bwrap --die-with-parent --unshare-user --unshare-pid --unshare-uts --hostname builder
-    --proc /proc --dev /dev --tmpfs /tmp --dir /build --ro-bind /usr /usr
-    --ro-bind "$work/passwd" /etc/passwd --ro-bind "$work/group" /etc/group
-    --bind "$src" /src --chdir /src --clearenv
-    --setenv HOME /build --setenv USER builder --setenv LOGNAME builder
-    --setenv KOVA_REVIEWED_LIB_DIR /src/.toolchain/reviewed
-    --setenv PATH /usr/local/bin:/usr/bin:/bin --setenv LANG C.UTF-8
-    --setenv RUSTFLAGS --remap-path-prefix=/src=.
-    --setenv CFLAGS -ffile-prefix-map=/src=.
-    --setenv CXXFLAGS -ffile-prefix-map=/src=.
-    --setenv CFLAGS_x86_64_pc_windows_msvc /clang:-ffile-prefix-map=/src=.
-    --setenv CXXFLAGS_x86_64_pc_windows_msvc /clang:-ffile-prefix-map=/src=.)
-for path in /bin /sbin /lib /lib64 /etc/{ld.so.cache,resolv.conf,nsswitch.conf,ssl,ca-certificates,pki}; do
-    if [[ -e $path ]]; then box+=(--ro-bind "$path" "$path"); fi
-done
-if [[ -n ${XWIN_ACCEPT_LICENSE:-} ]]; then
-    box+=(--setenv XWIN_ACCEPT_LICENSE "$XWIN_ACCEPT_LICENSE")
-fi
-if [[ $platform == linux && -f $src/$notices ]]; then
-    box+=(--setenv KOVA_LINUX_NOTICES "/src/$notices")
-fi
-"${box[@]}" -- "${build[@]}" >&2
 
 scan_paths=()
 for artifact in "${artifacts[@]}"; do

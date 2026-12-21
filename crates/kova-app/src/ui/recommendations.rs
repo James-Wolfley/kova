@@ -61,7 +61,7 @@ impl Advice {
                 .as_ref()
                 .and_then(|hw| hw.gpu.as_ref())
                 .map(|(_, size)| *size);
-        Self::new(vram, cfg!(all(target_os = "linux", feature = "native-voice")))
+        Self::new(vram, SttModel::ParakeetUnified.available())
     }
 
     pub(super) fn new(vram: Option<u64>, gpu_input: bool) -> Self {

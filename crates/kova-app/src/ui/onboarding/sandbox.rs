@@ -240,12 +240,18 @@ fn install_workflow() -> Result<()> {
                 .success()
         );
     }
-    assert_eq!(crate::service::unit_file_path().exists(), background);
+    assert!(!crate::service::unit_file_path().exists());
     assert_eq!(paths.state_dir.join("backups").exists(), case == "fresh");
     assert_eq!(paths.chat_log().exists(), existing && case != "erase");
     let snap = runtime.block_on(install::snapshot(&dest))?;
     assert!(snap.config.panel.setup_pending);
     assert_eq!(snap.config.autostart, background);
+    assert!(!snap.lifetime_restart_pending);
+    assert!(!Path::new("/tmp/enabled").exists());
+    assert!(matches!(
+        runtime.block_on(ipc::send_request(&dest, &ControlRequest::SetAutostart { enabled: true }))?,
+        ControlResponse::Error { .. }
+    ));
     assert_eq!(snap.config.voice.cue_enabled, case != "reuse");
     assert_eq!(snap.config.voice.echo_cancel, case != "reuse");
     if case == "assistant" {
@@ -287,6 +293,16 @@ fn install_workflow() -> Result<()> {
             request,
             ControlRequest::ArmSetupCompletion | ControlRequest::FinishSetup
         ) {
+            if background && matches!(request, ControlRequest::FinishSetup) {
+                fs::write("/tmp/fail-login", "")?;
+                assert!(matches!(
+                    runtime.block_on(ipc::send_request(&dest, &request))?,
+                    ControlResponse::Error { .. }
+                ));
+                assert!(KovaConfig::load(&dest)?.panel.setup_pending);
+                assert!(!Path::new("/tmp/enabled").exists());
+                fs::remove_file("/tmp/fail-login")?;
+            }
             ensure!(matches!(
                 runtime.block_on(ipc::send_request(&dest, &request))?,
                 ControlResponse::Ok { .. }
@@ -296,6 +312,26 @@ fn install_workflow() -> Result<()> {
     }
     assert_eq!(delivered, 2);
     assert!(!KovaConfig::load(&dest)?.panel.setup_pending);
+    assert_eq!(crate::service::unit_file_path().exists(), background);
+    if background {
+        assert!(Path::new("/tmp/enabled").exists());
+        for enabled in [false, true] {
+            let request = ControlRequest::SetAutostart { enabled };
+            assert!(matches!(
+                runtime.block_on(ipc::send_request(&dest, &request))?,
+                ControlResponse::Ok { .. }
+            ));
+            assert_eq!(Path::new("/tmp/enabled").exists(), enabled);
+            let saved = KovaConfig::load(&dest)?;
+            assert_eq!(saved.autostart, enabled);
+            assert_eq!(saved.panel.foreground_only, !enabled);
+            assert!(!runtime.block_on(install::snapshot(&dest))?.lifetime_restart_pending);
+        }
+    }
+    assert_eq!(
+        install::installed_panel(&dest)?,
+        (!portable).then(|| locations.bin.join("kova"))
+    );
     assert!(prepare(&dest).0.is_none());
     runtime.block_on(ipc::send_request(&dest, &ControlRequest::Quit))?;
     Ok(())

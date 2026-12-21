@@ -4,7 +4,7 @@ use crate::updates::{self, Action, Channel, Mode, Status};
 #[derive(Default)]
 pub(super) struct State {
     status: Status,
-    busy: bool,
+    pub(super) busy: bool,
     pub confirm: Option<&'static str>,
 }
 

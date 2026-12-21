@@ -1,4 +1,4 @@
-use kova_core::{KovaConfig, apply_vocabulary, dictation_text::*};
+use kova_core::{KovaConfig, VocabEntry, apply_vocabulary, dictation_text::*};
 
 #[derive(Default)]
 pub(super) struct Capture {
@@ -9,6 +9,79 @@ pub(super) struct Capture {
     pub send: bool,
     #[cfg(feature = "onnx")]
     pub previous: Option<(Vec<f32>, String)>,
+}
+
+fn format_body(
+    raw: bool,
+    body: &str,
+    vocabulary: &[VocabEntry],
+    formatting: bool,
+    symbols: bool,
+    fillers: bool,
+) -> String {
+    if raw {
+        body.to_owned()
+    } else {
+        format_text(
+            &apply_vocabulary(body, vocabulary),
+            formatting,
+            symbols,
+            fillers,
+        )
+    }
+}
+
+fn join_body(text: &mut String, body: &str) {
+    if !text.is_empty()
+        && !body.is_empty()
+        && !text.ends_with(char::is_whitespace)
+        && !body.starts_with(char::is_whitespace)
+        && !body.starts_with([',', '.', '!', '?', ':', ';'])
+    {
+        text.push(' ');
+    }
+    text.push_str(body);
+}
+
+/// Formatting snapshot for a partial dictation transcript. Building this avoids
+/// cloning the full config and lets the transcript transform run off the audio
+/// thread while the capture itself continues to own its previous audio.
+pub(super) struct PartialFormatter {
+    raw: bool,
+    vocabulary: Vec<VocabEntry>,
+    formatting: bool,
+    symbols: bool,
+    fillers: bool,
+}
+
+impl PartialFormatter {
+    pub fn new(raw: bool, cfg: &KovaConfig) -> Self {
+        Self {
+            raw,
+            vocabulary: if raw { Vec::new() } else { cfg.vocabulary.clone() },
+            formatting: cfg.dictation.formatting,
+            symbols: cfg.dictation.symbols,
+            fillers: cfg.dictation.fillers,
+        }
+    }
+
+    pub fn raw(&self) -> bool {
+        self.raw
+    }
+
+    pub fn text(&self, transcript: &str) -> Option<String> {
+        // Hold back the unfinished last word until more audio arrives.
+        let trimmed = transcript.trim();
+        let (complete, _) = trimmed.rsplit_once(char::is_whitespace)?;
+        Some(format_body(
+            self.raw,
+            complete.trim_end(),
+            &self.vocabulary,
+            self.formatting,
+            self.symbols,
+            self.fillers,
+        ))
+    }
 }
 
 #[cfg(feature = "onnx")]
@@ -184,25 +257,24 @@ impl Capture {
 
     pub fn append_text(&mut self, body: &str, cfg: &KovaConfig) {
         let d = &cfg.dictation;
-        let body = if self.raw {
-            body.to_owned()
-        } else {
-            format_text(
-                &apply_vocabulary(body, &cfg.vocabulary),
-                d.formatting,
-                d.symbols,
-                d.fillers,
-            )
-        };
-        if !self.text.is_empty()
-            && !body.is_empty()
-            && !self.text.ends_with(char::is_whitespace)
-            && !body.starts_with(char::is_whitespace)
-            && !body.starts_with([',', '.', '!', '?', ':', ';'])
-        {
-            self.text.push(' ');
-        }
-        self.text.push_str(&body);
+        let body = format_body(
+            self.raw,
+            body,
+            &cfg.vocabulary,
+            d.formatting,
+            d.symbols,
+            d.fillers,
+        );
+        join_body(&mut self.text, &body);
+    }
+
+    /// Join an already formatted partial transcript with committed dictation
+    /// using the same separator rules, without applying edits, commands or a
+    /// signature.
+    pub fn preview_text(&self, body: &str) -> String {
+        let mut preview = self.text.clone();
+        join_body(&mut preview, body);
+        preview
     }
 }
 
@@ -366,4 +438,119 @@ fn commands_stay_local_across_pauses() {
     assert_eq!(cap.text, "Stop talking. Open my clipboard.");
     assert_eq!(cap.append("Cancel dictation.", &cfg), Some(Command::Cancel));
     assert!(cap.text.is_empty());
+}
+
+#[test]
+fn partial_preview_uses_shared_transforms_and_holds_last_word() {
+    use kova_core::dictation::Destination;
+    let mut cfg = KovaConfig::default();
+    cfg.vocabulary.push(VocabEntry {
+        term: "Kova".into(),
+        sounds_like: vec!["coba".into()],
+    });
+    cfg.dictation.signature = true;
+    cfg.dictation.signature_text = "Sent by Kova".into();
+    cfg.dictation.formatting = true;
+    cfg.dictation.symbols = true;
+    cfg.dictation.fillers = true;
+    cfg.dictation.start_by_voice = true;
+    cfg.dictation.spoken_send = true;
+    cfg.dictation.destination = Destination::Paste;
+    let mut d = Capture::default();
+    let formatter = PartialFormatter::new(d.raw, &cfg);
+    assert_eq!(formatter.text(""), None);
+    assert_eq!(formatter.text("hello"), None);
+    assert_eq!(
+        formatter.text("hello coba comma um world").as_deref(),
+        Some("hello Kova,")
+    );
+    let body = formatter.text("hello coba comma um world again").unwrap();
+    assert_eq!(body, "hello Kova, world");
+    assert_eq!(d.preview_text(&body), "hello Kova, world");
+
+    d.append("First sentence.", &cfg);
+    let body = formatter.text("second coba comma next").unwrap();
+    assert_eq!(body, "second Kova,");
+    let preview = d.preview_text(&body);
+    assert_eq!(preview, "First sentence. second Kova,");
+    let mut committed = Capture::default();
+    committed.append("First sentence.", &cfg);
+    committed.append("second coba comma next", &cfg);
+    assert_eq!(committed.text, "First sentence. second Kova, next");
+    assert!(committed.text.starts_with(&preview));
+}
+
+#[test]
+fn partial_preview_defers_edits_commands_signatures_and_mutation() {
+    use kova_core::dictation::Destination;
+    let mut cfg = KovaConfig::default();
+    cfg.dictation.signature = true;
+    cfg.dictation.signature_text = "Sent by Kova".into();
+    cfg.dictation.start_by_voice = true;
+    cfg.dictation.spoken_send = true;
+    cfg.dictation.destination = Destination::Paste;
+    cfg.dictation.delete_phrases = "scratch that".into();
+    cfg.dictation.cancel_phrases = "cancel dictation".into();
+    let mut d = Capture::default();
+    let formatter = PartialFormatter::new(d.raw, &cfg);
+    let body = formatter
+        .text("One. Scratch that. Two cancel dictation paste and send done")
+        .unwrap();
+    assert_eq!(
+        body,
+        "One. Scratch that. Two cancel dictation paste and send"
+    );
+    let preview = d.preview_text(&body);
+    assert_eq!(preview, body);
+    assert!(d.text.is_empty() && !d.send);
+
+    d.append("Committed", &cfg);
+    let body = formatter.text("cancel dictation now").unwrap();
+    assert_eq!(body, "cancel dictation");
+    assert_eq!(d.preview_text(&body), "Committed cancel dictation");
+    assert_eq!(d.text, "Committed");
+    assert!(!d.send);
+    assert!(!d.text.contains("Sent by Kova"));
+}
+
+#[test]
+fn raw_partial_preview_preserves_spoken_words_and_uses_shared_join() {
+    let mut cfg = KovaConfig::default();
+    cfg.vocabulary.push(VocabEntry {
+        term: "Kova".into(),
+        sounds_like: vec!["coba".into()],
+    });
+    cfg.dictation.signature = true;
+    let mut raw = Capture {
+        raw: true,
+        ..Default::default()
+    };
+    let formatter = PartialFormatter::new(raw.raw, &cfg);
+    let body = formatter.text("um coba comma new line end").unwrap();
+    assert_eq!(body, "um coba comma new line");
+    assert_eq!(raw.preview_text(&body), "um coba comma new line");
+    raw.append_text("Committed", &cfg);
+    assert_eq!(raw.text, "Committed");
+    assert_eq!(
+        raw.preview_text(&body),
+        "Committed um coba comma new line"
+    );
+}
+
+#[test]
+fn partial_preview_join_matches_append_text_boundaries() {
+    let cfg = KovaConfig::default();
+    for (committed, body) in [
+        ("", "second"),
+        ("First.", "second"),
+        ("First.\n", "second"),
+        ("First", ", second"),
+    ] {
+        let mut appended = Capture::default();
+        appended.text = committed.into();
+        appended.append_text(body, &cfg);
+        let mut previewed = Capture::default();
+        previewed.text = committed.into();
+        assert_eq!(previewed.preview_text(body), appended.text);
+    }
 }

@@ -153,6 +153,7 @@ pub(super) fn navigate(s: &mut UiState, tx: &mut Tx, page: NavPage) {
         s.refresh_managed();
     }
     s.page = page;
+    s.peaks = (0., 0.);
     s.panel.search = TextEdit::new("");
     s.panel.highlight = None;
     s.notice = None;
@@ -262,7 +263,7 @@ pub(super) fn navigation(state: &UiState, k: &Kit) -> El {
                         "Quit Kova",
                         k,
                     )
-                    .on_press(|s: &mut UiState| s.send(ControlRequest::Quit)),
+                    .on_press(|s: &mut UiState| s.send(ControlRequest::UserQuit)),
                 ),
         )
 }
@@ -311,18 +312,30 @@ fn header(state: &UiState, k: &Kit) -> El {
 }
 // Targets use the same names as the visible setting or section. Include common search aliases.
 const SEARCH: &[(NavPage, &str, &str)] = &[
+    (General, "Reply mode", "output mode chat only voice both text spoken"),
+    (General, "Launch at login", "autostart startup background service"),
+    (General, "Status", "listen now mute microphone pause"),
     (Dictation, "Kova mode", "assistant both dictation only local setup dictate test raw"),
     (Dictation, "Destination", "clipboard paste scratchpad keep in kova yolo enter send phrase"),
     (Dictation, "Signature", "attribution sent by same line"),
     (Dictation, "Recording", "continuous pause start dictation by voice stop cancel discard delete last sentence shortcut phrases wake word"),
+    (Dictation, "Keep recording through pauses", "continuous"),
+    (Dictation, "Mute speakers for dictation", "other audio"),
+    (Dictation, "Pause media for dictation", "music video"),
+    (Dictation, "Keep dictations", "history retention"),
+    (Dictation, "Add signature", "signature text same line"),
+    (Dictation, "Format text", "punctuation"),
+    (Dictation, "Spoken symbols", "formatting"),
+    (Dictation, "Remove filler words", "formatting"),
     (Diagnostics, "Preview diagnostics", "dictation revisions live text"),
-    #[cfg(feature = "local-dev")]
-    (Diagnostics, "Wake replay", "audio failed wake recordings"),
+    (Diagnostics, "Wake replay", "audio failed wake recordings microphone diagnostic zip export"),
     (Dictation, "Formatting", "punctuation symbols fillers"),
     (Dictation, "History", "transcripts retention clear delete copy"),
     (Ambient, "Live text", "dictation assistant brain chat preview pill"),
     (System, "Input device", "microphone mic audio devices"),
-    #[cfg(unix)]
+    (System, "Microphone level", "input gain volume mic wake word meter voice.microphone_level"),
+    (System, "Assistant volume", "output level speaker voice audio meter voice.speech_volume"),
+    (Ambient, "Listen in the background", "pause resume listening"),
     (Ambient, "Echo cancellation", "aec noise"),
     (Ambient, "Listening mode", "wake word ambient always-on assistant"),
     #[cfg(all(target_os = "linux", feature = "native-voice"))]
@@ -330,23 +343,30 @@ const SEARCH: &[(NavPage, &str, &str)] = &[
     #[cfg(feature = "windows-voice")]
     (Ambient, "Input model", "speech recognition parakeet sherpa cpu"),
     (Diagnostics, "Record diagnostics", "listening logging recording"),
+    (Diagnostics, "Detailed logging", "technical events timing export zip"),
     (Diagnostics, "Gatekeeper dataset", "training data transcripts"),
-    (Ambient, "Activation", "wake sensitivity cue phrases"),
-    (Ambient, "Conversation", "silence follow up stop pause timing recording maximum command turn duration grace"),
+    (Ambient, "Activation", "wake word sensitivity cue phrases model names onnx"),
+    (Ambient, "Wake word engine", "sherpa kws openwakeword"),
+    (Ambient, "Listening cue", "beep tone sound volume"),
+    (Ambient, "Conversation", "end silence follow up replies stop finish phrases pause timing recording maximum command turn duration wake grace seconds"),
     (
         Ambient,
         "Gatekeeper",
         "ambient response threshold model buffer transcript processing cleaned verbatim",
     ),
-    (Ambient, "Speaker recognition", "voiceprint sample"),
+    (Ambient, "Speaker recognition", "voiceprint samples match my voice threshold"),
     (System, "Speaker", "audio playback output headphones"),
     (Assistant, "OpenCode", "connections paired servers brain model targets project defaults working memory working notes revision limits sessions provider"),
-    (Assistant, "Speech engine", "tts voice model"),
-    (Assistant, "Personality", "persona expressive speech"),
+    (Assistant, "Speech engine", "tts speaking speed voice model kokoro orpheus remote server url response format expressive speech"),
+    (Assistant, "Output mode", "reply chat only voice both text spoken output_mode"),
+    (Assistant, "Mute speakers for assistant", "other audio"),
+    (Assistant, "Pause media for assistant", "music video"),
+    (Assistant, "Personality", "custom persona expressive speech"),
     (Assistant, "Voice preview", "test"),
     (Assistant, "Voice speed test", "performance benchmark silent"),
-    (Vocabulary, "Saved terms", "sounds like corrections csv"),
-    (Skills, "Personal", "import bundled skills"),
+    (Vocabulary, "Saved terms", "add edit sounds like corrections csv"),
+    (Skills, "Personal", "import skills"),
+    (Skills, "Bundled", "included skills"),
     (Overlay, "Visibility", "pin preview"),
     (Overlay, "Placement", "monitor display corner"),
     (Overlay, "Behavior", "fade delay follow up"),
@@ -356,25 +376,45 @@ const SEARCH: &[(NavPage, &str, &str)] = &[
         "Context access",
         "screen clipboard capture system audio",
     ),
-    (Privacy, "Local data", "history recording dataset"),
-    (Connections, "Paired servers", "pair link"),
+    (Privacy, "Local data", "chat history recording training data dataset delete"),
+    (Privacy, "Screen access", "screenshot capture monitor permissions allow_screen_capture"),
+    (Privacy, "Clipboard access", "copied text image permissions allow_clipboard_context"),
+    (Privacy, "Include system audio", "desktop sound speaker context"),
+    (Connections, "Paired servers", "manage disconnect"),
+    (Connections, "Pair OpenCode server", "pair link token connect"),
     (Brain, "OpenCode setup", "managed install download resume assistant folder"),
     (Brain, "Kova Brain", "ai reasoning context model project"),
+    (Brain, "Providers and accounts", "provider sign in login credentials api key"),
+    (Brain, "Allow project tasks", "project routing dispatch"),
+    (Brain, "Brain model", "ai"),
+    (Brain, "Context limit", "tokens window"),
+    (Brain, "Reasoning effort", "thinking"),
+    (Memory, "Enable memory", "automatic housekeeping review schedule before compaction"),
     (Memory, "Current notes", "working memory history revisions restore"),
     (Memory, "Limits", "working memory characters entries retention"),
     (Targets, "Project & session", "default server reuse"),
+    (Targets, "Default project", "folder"),
+    (Targets, "Conversation reuse", "session policy"),
+    (Targets, "Default session", "pin conversation"),
+    (Targets, "OpenCode server", "default target connection"),
     (Targets, "Agent, model & effort", "reasoning"),
-    (Preferences, "Chat & appearance", "width tools"),
-    (Preferences, "Background service", "login startup"),
+    (Targets, "Default model", "target"),
+    (Targets, "Default agent", "target"),
+    (Targets, "Effort level", "reasoning"),
+    (Preferences, "Chat & appearance", "content width show tool summary"),
+    (Preferences, "Background service", "start at login startup control panel window"),
+    (Preferences, "Restore defaults", "reset preferences"),
+    #[cfg(any(target_os = "linux", windows))]
+    (Preferences, "Uninstall", "remove kova from this computer"),
     (
         Updates,
         "Kova updates",
-        "version release rollback automatic daily check install",
+        "version release channel rollback automatic daily checks installs latest previous",
     ),
     (
         Preferences,
         "Backup and restore",
-        "settings import export reset setup conversations clear chat",
+        "settings import export setup conversations clear chat",
     ),
     (About, "Kova", "version author project"),
     (
@@ -383,13 +423,13 @@ const SEARCH: &[(NavPage, &str, &str)] = &[
         "terms speech models attribution",
     ),
     (Appearance, "Theme", "colors dark light accent"),
-    (Appearance, "Accessibility", "motion contrast text size"),
+    (Appearance, "Accessibility", "reduce motion contrast text size scale"),
     #[cfg(feature = "labs")]
     (Appearance, "Labs", "experimental compact tasks attached chats"),
     (
         Models,
         "Models & storage",
-        "download install disk memory gpu",
+        "download install disk memory gpu folder voice commands alternative wake word speaker recognition kokoro orpheus",
     ),
     (
         Shortcuts,
@@ -400,8 +440,81 @@ const SEARCH: &[(NavPage, &str, &str)] = &[
     (Diagnostics, "Logs", "export report"),
     (Diagnostics, "Listening activity", "ambient monitor"),
     (Advanced, "Training data", "dataset parquet"),
-    (Advanced, "Developer options", "mcp endpoint testing"),
+    (Advanced, "Developer options", "mcp endpoint server address testing"),
 ];
+
+fn settings_path(page: NavPage, label: &str) -> Vec<&'static str> {
+    let mut path = Vec::new();
+    if let Some(parent) = page.parent() {
+        path.push(parent.label());
+        match parent {
+            Assistant => path.push("OpenCode"),
+            General => path.push("Application"),
+            _ => {}
+        }
+    }
+    path.push(page.label());
+    let section = match (page, label) {
+        (General, "Launch at login") => "Application",
+        (System, "Input device" | "Microphone level" | "Speaker" | "Assistant volume") => "Audio devices",
+        (Privacy, "Screen access" | "Clipboard access" | "Include system audio") => "Context access",
+        (Assistant, "Personality") => "Replies",
+        (Assistant, "Output mode" | "Mute speakers for assistant" | "Pause media for assistant") => "Output",
+        (Assistant, "Speech engine") => "Voice",
+        (Assistant, "Voice speed test") => "Voice preview",
+        (Ambient, "Live text" | "Listening cue" | "Wake word engine") => "Activation",
+        (Ambient, "Echo cancellation" | "Listen in the background") => "Background listening",
+        (Ambient, "Input model") => "Speech recognition",
+        (Dictation, "Kova mode" | "Destination") => "Mode and destination",
+        (Dictation, "Keep recording through pauses" | "Mute speakers for dictation" | "Pause media for dictation") => "Recording",
+        (Dictation, "Keep dictations") => "History",
+        (Dictation, "Add signature") => "Signature",
+        (Dictation, "Format text" | "Spoken symbols" | "Remove filler words") => "Formatting",
+        (Brain, "Brain model" | "Context limit" | "Reasoning effort") => "Kova Brain",
+        (Targets, "Default project" | "Conversation reuse" | "Default session" | "OpenCode server") => "Project & session",
+        (Targets, "Default model" | "Default agent" | "Effort level") => "Agent, model & effort",
+        _ => return path,
+    };
+    path.push(section);
+    path
+}
+
+fn needs_gatekeeper(label: &str) -> bool {
+    matches!(label, "Gatekeeper" | "Gatekeeper dataset" | "Listening activity" | "Training data")
+}
+
+fn settings_matches(query: &str) -> impl Iterator<Item = (NavPage, &'static str, Vec<&'static str>)> + '_ {
+    let query = query.to_lowercase().replace(['.', '/', '→', '_'], " ");
+    SEARCH.iter().filter_map(move |&(page, label, aliases)| {
+        let path = settings_path(page, label);
+        let haystack = format!("{} {label} {aliases}", path.join(" ")).to_lowercase();
+        query.split_whitespace().all(|q| haystack.contains(q)).then_some((page, label, path))
+    })
+}
+
+/// The Brain sees only UI labels from this build, not the user's settings or devices.
+pub(crate) fn setting_directions(query: &str) -> Vec<serde_json::Value> {
+    let words = query.to_lowercase().replace(['.', '/', '→', '_'], " ");
+    let mut matches = settings_matches(query).map(|(_, label, mut path)| {
+        if path.last().copied() != Some(label) {
+            path.push(label);
+        }
+        let mut result = serde_json::json!({"path": path.join(" → ")});
+        if needs_gatekeeper(label) {
+            result["requires"] = serde_json::json!(format!("{} with dictation-only mode off", ListeningMode::AmbientLive.label()));
+        } else if label == "Voice speed test" {
+            result["requires"] = serde_json::json!("A local speech engine");
+        }
+        let visible = path.join(" ").to_lowercase();
+        let rank = if label.eq_ignore_ascii_case(query) { 0 }
+            else if words.split_whitespace().all(|word| visible.contains(word)) { 1 }
+            else { 2 };
+        (rank, result)
+    }).collect::<Vec<_>>();
+    matches.sort_by_key(|(rank, _)| *rank);
+    matches.into_iter().take(8).map(|(_, result)| result).collect()
+}
+
 pub(super) fn panel_body(state: &UiState, k: &Kit, overlays: &mut Vec<El>, width: f32, _height: f32) -> El {
     let mut body = col().grow(1.).min_w(0.).h_full();
     if let Some(step) = state.panel.wizard {
@@ -423,23 +536,14 @@ pub(super) fn panel_body(state: &UiState, k: &Kit, overlays: &mut Vec<El>, width
             .gap(10.)
             .scroll(ScrollSpec::default());
         let mut count = 0;
-        for &(page, label, aliases) in SEARCH {
-            if matches!(label, "Gatekeeper" | "Gatekeeper dataset" | "Listening activity" | "Training data")
-                && !state.snapshot.config.gatekeeper_active() {
-                continue;
-            }
-            let path = page
-                .parent()
-                .map(|p| format!("{} / {}", p.label(), page.label()))
-                .unwrap_or_else(|| page.label().into());
-            let haystack = format!("{path} {label} {aliases}").to_lowercase();
-            if !query.split_whitespace().all(|q| haystack.contains(q)) {
+        for (page, label, path) in settings_matches(&query) {
+            if needs_gatekeeper(label) && !state.snapshot.config.gatekeeper_active() {
                 continue;
             }
             count += 1;
             results = results.child(setting_row(
                 label,
-                &path,
+                &path.join(" / "),
                 Button::new("Show")
                     .on_press(move |s: &mut UiState, tx: &mut Tx| {
                         navigate(s, tx, page);
@@ -540,6 +644,31 @@ pub(super) fn worker_url(snap: &RuntimeSnapshot, w: &kova_core::ActiveWorker) ->
 }
 
 #[test]
+fn settings_links_match_their_destinations() {
+    for page in [General, System, Dictation, Preferences] {
+        let mut state = preview_state(page);
+        state.snapshot.config.panel.foreground_only = false;
+        let mut rt = rune::Runtime::new(state, view, (1100., 1600.), rune::Env::new(false, 1.));
+        rt.frame(0.);
+        let contains = |label: &str| rt.elements().iter()
+            .any(|e| e.text.as_deref().is_some_and(|text| text.contains(label)));
+        match page {
+            General | System => assert!(contains(&shortcut_count()), "{page:?}"),
+            Preferences => assert!(contains("keeps running in the background")),
+            Dictation if cfg!(any(feature = "windows-voice", feature = "native-voice")) => {
+                let (x, y) = rt.find("open-Ambient").unwrap();
+                rt.pointer_down(x, y);
+                rt.pointer_up(x, y);
+                rt.frame(0.1);
+                assert_eq!(rt.state.page, Ambient);
+                assert!(rt.find("setting-Input model").is_some());
+            }
+            _ => {}
+        }
+    }
+}
+
+#[test]
 fn search_targets_reach_rendered_settings() {
     for &(page, label, _) in SEARCH {
         let mut state = preview_state(page);
@@ -548,6 +677,28 @@ fn search_targets_reach_rendered_settings() {
         let mut rt = rune::Runtime::new(state, view, (960., 660.), rune::Env::new(false, 1.));
         rt.frame(0.);
         assert!(rt.find(&key).is_some(), "Missing {label} on {page:?}");
+        let path = settings_path(page, label);
+        if path.last().copied() != Some(page.label()) {
+            let section = path.last().unwrap();
+            assert!(rt.find(&format!("setting-{section}")).is_some(), "Missing {section} on {page:?}");
+        }
+    }
+}
+
+#[test]
+fn nested_directions_start_at_a_visible_link() {
+    for parent in [General, Assistant, System] {
+        let mut rt = rune::Runtime::new(preview_state(parent), view, (1050., 2400.), rune::Env::new(false, 1.));
+        rt.frame(0.);
+        for &(page, label, _) in SEARCH {
+            if page.parent() != Some(parent) { continue; }
+            let path = settings_path(page, label);
+            assert_eq!(path[0], parent.label());
+            assert!(rt.find(&format!("open-{page:?}")).is_some(), "Missing {page:?} under {parent:?}");
+            if path[1] != page.label() {
+                assert!(rt.find(&format!("setting-{}", path[1])).is_some(), "Missing {}", path[1]);
+            }
+        }
     }
 }
 
@@ -652,7 +803,7 @@ fn voice_name(snap: &RuntimeSnapshot) -> String {
 pub(super) fn home_page(state: &UiState, k: &Kit, overlays: &mut Vec<El>, mut page: El) -> El {
     let snap = &state.snapshot;
     let cfg = &snap.config;
-    let active = matches!(snap.phase, VoicePhase::Speaking | VoicePhase::Thinking);
+    let active = matches!(snap.status_phase(), VoicePhase::Speaking | VoicePhase::Thinking);
     let (title, detail, color) = if !state.connected_to_daemon {
         (
             "Connecting",
@@ -665,7 +816,7 @@ pub(super) fn home_page(state: &UiState, k: &Kit, overlays: &mut Vec<El>, mut pa
         ("Paused", "Background listening is off", k.c.text_muted)
     } else if !snap.health.voice.ok {
         (
-            "Check microphone",
+            "Check voice input",
             snap.health.voice.detail.as_str(),
             k.c.warning.icon,
         )
@@ -679,8 +830,9 @@ pub(super) fn home_page(state: &UiState, k: &Kit, overlays: &mut Vec<El>, mut pa
         )
     } else {
         (
-            snap.phase.label(),
-            match snap.phase {
+            snap.status_label(),
+            match snap.status_phase() {
+                VoicePhase::Listening if !cfg.ambient.mode.is_ambient() => "Say your wake phrase, then ask a question",
                 VoicePhase::Speaking => "Playing a reply",
                 VoicePhase::Thinking => "Working on your request",
                 VoicePhase::Capturing => "Hearing you now",
@@ -690,6 +842,14 @@ pub(super) fn home_page(state: &UiState, k: &Kit, overlays: &mut Vec<El>, mut pa
         )
     };
     let mut actions = row().center_y().gap(8.);
+    if state.connected_to_daemon && snap.listening && !snap.muted && snap.health.voice.ok
+        && snap.status_phase() == VoicePhase::Listening && !snap.dictation.active
+        && cfg.dictation.mode != kova_core::dictation::Mode::Dictation
+    {
+        actions = actions.child(Button::new("Listen now")
+            .on_press(|s: &mut UiState| s.send(ControlRequest::ListenNow))
+            .build(k).key("general-listen"));
+    }
     if active {
         actions = actions.child(
             Button::new("Stop")
@@ -808,13 +968,15 @@ pub(super) fn home_page(state: &UiState, k: &Kit, overlays: &mut Vec<El>, mut pa
                 General,
                 Shortcuts,
                 "Shortcuts",
-                "10 actions",
+                &shortcut_count(),
                 "Mute, listen now, stop responding and more",
                 k,
             ),
             setting_row(
                 "Launch at login",
-                if KovaPaths::resolve().is_portable() {
+                if state.snapshot.lifetime_restart_pending {
+                    "Restart Kova to finish switching to Window only. Select Quit Kova, then open Kova again."
+                } else if KovaPaths::resolve().is_portable() {
                     "Portable mode runs only while this window is open."
                 } else {
                     ""
@@ -894,7 +1056,7 @@ pub(super) fn settings_index(state: &UiState, k: &Kit, overlays: &mut Vec<El>, p
                 &human_bytes(snap.models.iter().filter_map(|m| m.size_bytes).sum()),
                 "Download models and manage memory",
             ),
-            entry(Shortcuts, "9 actions", ""),
+            entry(Shortcuts, &shortcut_count(), ""),
             entry(
                 Diagnostics,
                 if ready { "Ready" } else { "Check status" },

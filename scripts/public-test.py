@@ -67,7 +67,8 @@ class Privacy(unittest.TestCase):
     def test_release_driver(self):
         scripts = self.root / "scripts"
         scripts.mkdir()
-        for name in ("public-scan.py", "public-build.sh", "native_inputs.py"):
+        for name in ("public-scan.py", "public-build.sh", "native_inputs.py",
+                     "linux-builder.sh", "linux_abi.py"):
             shutil.copy(SCRIPTS / name, scripts)
         (scripts / "cargo").write_text("""#!/bin/bash
 set -eu
@@ -81,7 +82,8 @@ else
 fi
 [[ $(cat "$KOVA_REVIEWED_LIB_DIR/libonnxruntime.a") == linux ]]
 [[ ! -e $KOVA_REVIEWED_LIB_DIR/private ]]
-[[ $* == 'build --release --locked -p kova-app' ]]
+[[ $(getconf GNU_LIBC_VERSION) == 'glibc 2.35' ]]
+[[ $* == 'build --release --locked --offline -p kova-app' ]]
 mkdir -p target/release
 clang++ $CXXFLAGS /src/main.cpp -o target/release/kova
 """)

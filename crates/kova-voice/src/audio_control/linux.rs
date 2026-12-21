@@ -363,6 +363,11 @@ fn run_until(
     run_with_deadline(program, args, deadline)
 }
 
+// A child forked during fixture creation can inherit the writable script
+// descriptor and make a parallel exec fail with ETXTBSY until the child execs.
+#[cfg(test)]
+static MOCK_SCRIPTS: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
 fn run_with_deadline(
     program: &Path,
     args: &[&str],
@@ -371,6 +376,8 @@ fn run_with_deadline(
     if Instant::now() >= deadline {
         return Err(CommandError::Timeout);
     }
+    #[cfg(test)]
+    let guard = MOCK_SCRIPTS.read().unwrap();
     let mut child = Command::new(program)
         .args(args)
         .stdin(Stdio::null())
@@ -378,6 +385,8 @@ fn run_with_deadline(
         .stderr(Stdio::null())
         .spawn()
         .map_err(|_| CommandError::Spawn)?;
+    #[cfg(test)]
+    drop(guard);
     let Some(mut stdout) = child.stdout.take() else {
         terminate(&mut child);
         return Err(CommandError::Spawn);
@@ -453,6 +462,7 @@ mod tests {
 
         fn write_script(&self, name: &str, body: &str) {
             let path = self.0.join(name);
+            let _guard = MOCK_SCRIPTS.write().unwrap();
             fs::write(&path, body).unwrap();
             let mut permissions = fs::metadata(&path).unwrap().permissions();
             permissions.set_mode(0o755);

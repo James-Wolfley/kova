@@ -1,7 +1,8 @@
 //! WASAPI shared-mode streams use the endpoint's native format. Keep the
 //! non-Send CPAL stream on its owner thread and join it when muting.
+mod aec;
 use cpal::{
-    Device, SampleFormat, Stream,
+    Device, FromSample, Sample, SampleFormat, SizedSample, Stream,
     traits::{DeviceTrait, HostTrait, StreamTrait},
 };
 use std::{
@@ -15,8 +16,7 @@ use std::{
 };
 use tokio::sync::mpsc::Sender;
 
-pub(crate) use crate::playback::recovery::OutputTicket;
-use crate::playback::recovery::{StreamStatus, supervise};
+use crate::playback::recovery::{OutputTicket, StreamStatus, supervise};
 use crate::{CAPTURE_SAMPLE_RATE, PLAYBACK_SAMPLE_RATE, PlaybackBuffer, VoiceError};
 
 pub fn list_audio_devices() -> (Vec<String>, Vec<String>) {
@@ -28,7 +28,10 @@ pub fn list_audio_devices() -> (Vec<String>, Vec<String>) {
     )
 }
 
-fn endpoint(name: Option<String>, input: bool) -> Result<(Device, cpal::StreamConfig), String> {
+fn endpoint(
+    name: Option<String>,
+    input: bool,
+) -> Result<(Device, cpal::SupportedStreamConfig), String> {
     let host = cpal::default_host();
     let device = match name {
         Some(name) => {
@@ -52,13 +55,72 @@ fn endpoint(name: Option<String>, input: bool) -> Result<(Device, cpal::StreamCo
         device.default_output_config()
     }
     .map_err(|e| e.to_string())?;
-    if format.sample_format() != SampleFormat::F32 {
-        return Err(format!(
-            "unsupported WASAPI mix format: {:?}",
-            format.sample_format()
-        ));
+    if format.channels() == 0 || format.sample_rate().0 == 0 {
+        return Err("invalid WASAPI channel count or sample rate".into());
     }
-    Ok((device, format.config()))
+    Ok((device, format))
+}
+
+// CPAL 0.15 WASAPI exposes these five mix formats. Dispatch once per open,
+// including when a replacement endpoint has a different format.
+macro_rules! native_stream {
+    ($format:expr, $build:ident, $($arg:expr),+) => {
+        match $format {
+            SampleFormat::F32 => $build::<f32>($($arg),+),
+            SampleFormat::U8 => $build::<u8>($($arg),+),
+            SampleFormat::I16 => $build::<i16>($($arg),+),
+            SampleFormat::I32 => $build::<i32>($($arg),+),
+            SampleFormat::I64 => $build::<i64>($($arg),+),
+            other => Err(format!("unsupported WASAPI mix format: {other:?}")),
+        }
+    };
+}
+
+fn downmix<T: Sample>(data: &[T], channels: usize, mono: &mut Vec<f32>)
+where
+    f32: FromSample<T>,
+{
+    mono.clear();
+    mono.extend(data.chunks_exact(channels).map(|frame| {
+        frame.iter().copied().map(f32::from_sample).sum::<f32>() / channels as f32
+    }));
+}
+
+fn capture_stream<T: SizedSample>(
+    device: &Device,
+    config: cpal::StreamConfig,
+    tx: Sender<Vec<f32>>,
+    input: Arc<StreamStatus>,
+) -> Result<Stream, String>
+where
+    f32: FromSample<T>,
+{
+    let error = input.clone();
+    let channels = config.channels as usize;
+    let rate = config.sample_rate.0;
+    let mut resampler = crate::tts::LinearStream::default();
+    let mut mono = Vec::new();
+    device
+        .build_input_stream(
+            &config,
+            move |data: &[T], _| {
+                downmix(data, channels, &mut mono);
+                if mono.is_empty() {
+                    return;
+                }
+                input.captured();
+                let pcm = resampler.convert(&mono, rate, CAPTURE_SAMPLE_RATE, false);
+                if !pcm.is_empty() {
+                    let _ = tx.try_send(pcm);
+                }
+            },
+            move |err| {
+                error.failed.store(true, Ordering::Relaxed);
+                tracing::warn!("WASAPI capture: {err}");
+            },
+            None,
+        )
+        .map_err(|e| e.to_string())
 }
 
 pub struct Session {
@@ -111,9 +173,29 @@ impl Drop for Session {
 
 pub type Capture = Session;
 
+#[derive(Clone)]
+enum Input {
+    Mic,
+    EchoCancelled(Option<String>),
+    Monitor,
+}
+
+enum CaptureStream {
+    Cpal { _stream: Stream },
+    Native { _stream: aec::NativeCapture },
+}
+
 impl Capture {
     pub fn spawn(name: Option<String>, tx: Sender<Vec<f32>>) -> Result<Self, VoiceError> {
-        Self::record(name, tx, true)
+        Self::record(name, tx, Input::Mic)
+    }
+
+    pub fn spawn_with_aec(
+        name: Option<String>,
+        tx: Sender<Vec<f32>>,
+        output: Option<String>,
+    ) -> Result<Self, VoiceError> {
+        Self::record(name, tx, Input::EchoCancelled(output))
     }
 
     pub fn spawn_sink_monitor(
@@ -121,39 +203,39 @@ impl Capture {
         tx: Sender<Vec<f32>>,
     ) -> Result<Self, VoiceError> {
         // CPAL enables AUDCLNT_STREAMFLAGS_LOOPBACK for input on a render device.
-        Self::record(name, tx, false)
+        Self::record(name, tx, Input::Monitor)
     }
 
-    fn record(name: Option<String>, tx: Sender<Vec<f32>>, mic: bool) -> Result<Self, VoiceError> {
+    fn record(
+        name: Option<String>,
+        tx: Sender<Vec<f32>>,
+        input: Input,
+    ) -> Result<Self, VoiceError> {
+        let mic = !matches!(input, Input::Monitor);
         let open = move || -> Result<_, String> {
-            let (device, config) = endpoint(name.clone(), mic)?;
-            let tx = tx.clone();
+            if let Input::EchoCancelled(output) = &input {
+                let status = Arc::new(StreamStatus::default());
+                match aec::start(name.clone(), output.clone(), tx.clone(), status.clone()) {
+                    Ok(stream) => {
+                        return Ok((Some(CaptureStream::Native { _stream: stream }), status));
+                    }
+                    Err(err) => {
+                        tracing::warn!(error = %err, "Windows echo cancellation unavailable, using regular microphone capture")
+                    }
+                }
+            }
+            let (device, format) = endpoint(name.clone(), mic)?;
             let status = Arc::new(StreamStatus::default());
-            let input = status.clone();
-            let error = status.clone();
-            let channels = config.channels as usize;
-            let rate = config.sample_rate.0;
-            let stream = device
-                .build_input_stream(
-                    &config,
-                    move |data: &[f32], _| {
-                        input.active.store(true, Ordering::Relaxed);
-                        let mono: Vec<_> = data
-                            .chunks_exact(channels)
-                            .map(|frame| frame.iter().sum::<f32>() / channels as f32)
-                            .collect();
-                        let _ =
-                            tx.try_send(crate::resample_linear(&mono, rate, CAPTURE_SAMPLE_RATE));
-                    },
-                    move |err| {
-                        error.failed.store(true, Ordering::Relaxed);
-                        tracing::warn!("WASAPI capture: {err}");
-                    },
-                    None,
-                )
-                .map_err(|e| e.to_string())?;
+            let stream = native_stream!(
+                format.sample_format(),
+                capture_stream,
+                &device,
+                format.config(),
+                tx.clone(),
+                status.clone()
+            )?;
             stream.play().map_err(|e| e.to_string())?;
-            Ok((Some(stream), status))
+            Ok((Some(CaptureStream::Cpal { _stream: stream }), status))
         };
         let first_open = open.clone();
         Self::start(
@@ -193,18 +275,63 @@ pub struct Playback {
 }
 
 impl Playback {
+    pub(crate) fn spawn_managed(
+        buffer: PlaybackBuffer,
+        name: Option<String>,
+        cancel: Arc<AtomicBool>,
+    ) -> Result<Self, VoiceError> {
+        Self::start(buffer, name, cancel, true)
+    }
+
     pub fn spawn(
         buffer: PlaybackBuffer,
         name: Option<String>,
         cancel: Arc<AtomicBool>,
     ) -> Result<Self, VoiceError> {
-        let generation = Arc::new(AtomicU64::new(0));
+        Self::start(buffer, name, cancel, false)
+    }
+
+    fn start(
+        buffer: PlaybackBuffer,
+        name: Option<String>,
+        cancel: Arc<AtomicBool>,
+        retry_startup: bool,
+    ) -> Result<Self, VoiceError> {
+        let generation = Arc::new(AtomicU64::new(1));
         let flag = generation.clone();
+        let initial = generation.clone();
+        let shared = buffer.clone();
         let first_buffer = buffer.clone();
         let first_name = name.clone();
         buffer.reset_endpoint();
         let session = Session::start(
-            move || Self::open(first_buffer, first_name),
+            move || {
+                let (stream, status) = match Self::open(first_buffer, first_name) {
+                    Ok(first) => first,
+                    Err(err) if retry_startup => {
+                        tracing::warn!(error = %err, "WASAPI output unavailable, retrying");
+                        let status = Arc::new(StreamStatus::default());
+                        status.failed.store(true, Ordering::Release);
+                        return Ok((None, status));
+                    }
+                    Err(err) => return Err(err),
+                };
+                // The owner waits for a real callback, bounded by the same stall
+                // deadline as recovery and Session::start's outer timeout.
+                loop {
+                    if !status.healthy(Some(&initial), true) {
+                        if retry_startup {
+                            // Leave generation offline and let the owner reopen.
+                            return Ok((None, status));
+                        }
+                        return Err("WASAPI output failed or stalled".into());
+                    }
+                    if initial.load(Ordering::SeqCst).is_multiple_of(2) {
+                        return Ok((Some(stream), status));
+                    }
+                    thread::sleep(Duration::from_millis(5));
+                }
+            },
             move |first, stopped| {
                 supervise(
                     first,
@@ -218,6 +345,7 @@ impl Playback {
                         // Drop cues and any final samples queued during cancellation.
                         buffer.reset_endpoint();
                         Self::open(buffer.clone(), name.clone())
+                            .map(|(stream, status)| (Some(stream), status))
                     },
                     Some(&flag),
                     true,
@@ -225,6 +353,7 @@ impl Playback {
                 )
             },
         )?;
+        shared.bind_output(generation.clone());
         Ok(Self {
             session,
             generation,
@@ -242,41 +371,16 @@ impl Playback {
         buffer: PlaybackBuffer,
         name: Option<String>,
     ) -> Result<(Stream, Arc<StreamStatus>), String> {
+        let (device, format) = endpoint(name, false)?;
         let status = Arc::new(StreamStatus::default());
-        let render = status.clone();
-        let error = status.clone();
-        let (device, config) = endpoint(name, false)?;
-        let channels = config.channels as usize;
-        let rate = config.sample_rate.0 as usize;
-        let mut samples = Vec::new();
-        let mut phase = 0;
-        let mut last = 0.0;
-        let stream = device
-            .build_output_stream(
-                &config,
-                move |out: &mut [f32], _| {
-                    render.active.store(true, Ordering::Relaxed);
-                    let step = PLAYBACK_SAMPLE_RATE as usize;
-                    samples.resize((phase + out.len() / channels * step) / rate, 0.0);
-                    buffer.read_into(&mut samples);
-                    let mut source = samples.iter();
-                    for frame in out.chunks_exact_mut(channels) {
-                        phase += step;
-                        while phase >= rate {
-                            last = *source.next().unwrap();
-                            phase -= rate;
-                        }
-                        let next = source.clone().next().copied().unwrap_or(last);
-                        frame.fill(last + (next - last) * phase as f32 / rate as f32);
-                    }
-                },
-                move |err| {
-                    error.failed.store(true, Ordering::Relaxed);
-                    tracing::warn!("WASAPI output: {err}");
-                },
-                None,
-            )
-            .map_err(|e| e.to_string())?;
+        let stream = native_stream!(
+            format.sample_format(),
+            output_stream,
+            &device,
+            format.config(),
+            buffer,
+            status.clone()
+        )?;
         stream.play().map_err(|e| e.to_string())?;
         Ok((stream, status))
     }
@@ -284,5 +388,112 @@ impl Playback {
     pub fn shutdown(&mut self) {
         self.session.shutdown();
         self.generation.fetch_or(1, Ordering::SeqCst);
+    }
+}
+
+fn output_stream<T: SizedSample + FromSample<f32>>(
+    device: &Device,
+    config: cpal::StreamConfig,
+    buffer: PlaybackBuffer,
+    render: Arc<StreamStatus>,
+) -> Result<Stream, String> {
+    let error = render.clone();
+    let channels = config.channels as usize;
+    let rate = config.sample_rate.0 as usize;
+    let mut converter = OutputConverter::default();
+    device
+        .build_output_stream(
+            &config,
+            move |out: &mut [T], _| {
+                render.render(out, channels, T::EQUILIBRIUM, |out| {
+                    converter.fill(&buffer, out, channels, rate);
+                });
+            },
+            move |err| {
+                error.failed.store(true, Ordering::Relaxed);
+                tracing::warn!("WASAPI output: {err}");
+            },
+            None,
+        )
+        .map_err(|e| e.to_string())
+}
+
+#[derive(Default)]
+struct OutputConverter {
+    samples: Vec<f32>,
+    phase: usize,
+    last: f32,
+}
+
+impl OutputConverter {
+    fn fill<T: Sample + FromSample<f32>>(
+        &mut self,
+        buffer: &PlaybackBuffer,
+        out: &mut [T],
+        channels: usize,
+        rate: usize,
+    ) -> bool {
+        let mut frames = out.chunks_exact_mut(channels);
+        if frames.len() == 0 {
+            out.fill(T::EQUILIBRIUM);
+            return false;
+        }
+        let step = PLAYBACK_SAMPLE_RATE as usize;
+        self.samples
+            .resize((self.phase + frames.len() * step) / rate, 0.0);
+        buffer.read_into(&mut self.samples);
+        let mut source = self.samples.iter().copied().peekable();
+        for frame in &mut frames {
+            self.phase += step;
+            while self.phase >= rate {
+                self.last = source.next().unwrap();
+                self.phase -= rate;
+            }
+            let next = source.peek().copied().unwrap_or(self.last);
+            let sample = self.last + (next - self.last) * self.phase as f32 / rate as f32;
+            frame.fill(T::from_sample(sample));
+        }
+        frames.into_remainder().fill(T::EQUILIBRIUM);
+        true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::AudioSink;
+
+    #[test]
+    fn integer_mic_and_loopback_normalize_before_downmix() {
+        let mut mono = Vec::new();
+        downmix(&[0u8, 128, 192, 192], 2, &mut mono);
+        assert_eq!(mono, [-0.5, 0.5]);
+        downmix(&[i16::MIN, 16384], 1, &mut mono);
+        assert_eq!(mono, [-1.0, 0.5]);
+        downmix(&[i32::MIN, 0], 2, &mut mono);
+        assert_eq!(mono, [-0.5]);
+        downmix(&[i64::MIN, 0], 2, &mut mono);
+        assert_eq!(mono, [-0.5]);
+    }
+
+    #[test]
+    fn integer_output_duplicates_frames_after_gain_and_uses_unsigned_silence() {
+        let buffer = PlaybackBuffer::new();
+        buffer.set_speech_volume(150);
+        buffer.begin_utterance();
+        buffer
+            .push_samples(&[0.5, -1.0], &Arc::new(AtomicBool::new(false)))
+            .unwrap();
+        buffer.finish_utterance();
+        let mut converter = OutputConverter::default();
+        let mut pcm = [0i16; 4];
+        let rate = PLAYBACK_SAMPLE_RATE as usize;
+        assert!(converter.fill(&buffer, &mut pcm, 2, rate));
+        assert_eq!(pcm, [24576, 24576, i16::MIN, i16::MIN]);
+        assert_eq!(buffer.take_output_peak(), 1.0);
+        let mut silent = [0u8; 4];
+        assert!(converter.fill(&buffer, &mut silent, 2, rate));
+        assert_eq!(silent, [128; 4]);
+        assert!(!converter.fill(&buffer, &mut silent[..1], 2, rate));
     }
 }

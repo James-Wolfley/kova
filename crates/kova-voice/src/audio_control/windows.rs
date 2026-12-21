@@ -1,7 +1,7 @@
 //! Only control the default playback device. Keep its handle until restore
 //! so switching outputs during capture cannot unmute a different device.
 use windows::Win32::Media::Audio::{
-    Endpoints::IAudioEndpointVolume, IMMDeviceEnumerator, MMDeviceEnumerator, eMultimedia, eRender,
+    Endpoints::IAudioEndpointVolume, IMMDeviceEnumerator, MMDeviceEnumerator, eConsole, eRender,
 };
 use windows::Win32::System::Com::{
     CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
@@ -32,7 +32,8 @@ pub(super) fn init_thread() -> ComGuard {
 fn speakers() -> Result<IAudioEndpointVolume> {
     unsafe {
         let devices: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
-        let output = devices.GetDefaultAudioEndpoint(eRender, eMultimedia)?;
+        // Match CPAL's default render endpoint and the native AEC reference.
+        let output = devices.GetDefaultAudioEndpoint(eRender, eConsole)?;
         output.Activate(CLSCTX_ALL, None)
     }
 }

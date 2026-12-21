@@ -17,6 +17,15 @@ struct TurnScan {
 }
 
 impl TurnScan {
+    fn outcome(&self, brain: bool) -> ExecutionPhase {
+        self.phase.unwrap_or(if self.newer_user && !brain {
+            ExecutionPhase::Interrupted
+        } else {
+            // A later Desktop message cannot prove that the Brain is idle.
+            ExecutionPhase::Started
+        })
+    }
+
     // Pages are newest first. An idle marker belongs to the user immediately
     // before it. Never borrow text or an outcome from a later Desktop prompt.
     fn visit(&mut self, message: &Value, inbox: &str) -> bool {
@@ -221,6 +230,25 @@ impl OpenCodeClient {
         inbox: &str,
         peers: std::collections::HashSet<String>,
     ) -> Result<Option<(ExecutionPhase, Option<String>)>> {
+        self.scan_turn(id, inbox, peers, false).await
+    }
+
+    /// A missing marker is inconclusive. The daemon checks for stable idle separately.
+    pub async fn brain_turn(
+        &self,
+        id: &str,
+        inbox: &str,
+    ) -> Result<Option<ExecutionPhase>> {
+        Ok(self.scan_turn(id, inbox, Default::default(), true).await?.map(|(phase, _)| phase))
+    }
+
+    async fn scan_turn(
+        &self,
+        id: &str,
+        inbox: &str,
+        peers: std::collections::HashSet<String>,
+        brain: bool,
+    ) -> Result<Option<(ExecutionPhase, Option<String>)>> {
         ensure!(valid_id(id), "Invalid worker session");
         // A queued update has no history yet. Avoid walking the entire chat
         // every recovery tick while another request is running.
@@ -252,12 +280,7 @@ impl OpenCodeClient {
                 .ok_or_else(|| anyhow::anyhow!("Invalid worker history"))?;
             for msg in messages {
                 if scan.visit(msg, inbox) {
-                    let phase = scan.phase.unwrap_or(if scan.newer_user {
-                        ExecutionPhase::Interrupted
-                    } else {
-                        ExecutionPhase::Started
-                    });
-                    return Ok(Some((phase, scan.excerpt)));
+                    return Ok(Some((scan.outcome(brain), scan.excerpt)));
                 }
             }
             let Some(next) = page["cursor"]["next"].as_str() else {
@@ -374,21 +397,30 @@ impl OpenCodeClient {
 
     /// Compare this marker before and after an out-of-band generation.
     pub async fn idle_marker(&self, id: &str) -> Result<String> {
+        self.brain_idle_head(id).await?
+            .flatten()
+            .ok_or_else(|| anyhow::anyhow!("Brain has active work, queued input or no latest message"))
+    }
+
+    /// Outer None means busy. An idle session can have no messages if its
+    /// first prompt was cancelled before it left the queue.
+    pub async fn brain_idle_head(&self, id: &str) -> Result<Option<Option<String>>> {
         let info = self.inspect_session(id, false).await?;
-        ensure!(
-            !info.session.busy && info.pending_forms == 0 && info.pending_permissions == 0,
-            "Brain has active work"
-        );
+        if info.session.busy || info.pending_forms != 0 || info.pending_permissions != 0 {
+            return Ok(None);
+        }
         let inbox: Vec<Value> = self.session_data(&format!("{id}/inbox")).await?;
-        ensure!(inbox.is_empty(), "Brain has queued input");
+        if !inbox.is_empty() {
+            return Ok(None);
+        }
         let messages: Vec<Value> = self
             .session_data(&format!("{id}/message?order=desc&limit=1"))
             .await?;
-        let last = messages
-            .first()
-            .and_then(|m| m["id"].as_str())
-            .ok_or_else(|| anyhow::anyhow!("Missing latest message"))?;
-        Ok(last.to_owned())
+        let last = messages.first().map(|m| {
+            m["id"].as_str().map(str::to_owned)
+                .ok_or_else(|| anyhow::anyhow!("Missing latest message ID"))
+        }).transpose()?;
+        Ok(Some(last))
     }
 
     pub async fn generate_in_session(&self, id: &str, prompt: &str) -> Result<String> {
@@ -457,6 +489,10 @@ fn steering_shares_outcome_but_desktop_input_breaks_ownership() {
         assert!(scan.visit(&json!({"type":"user","id":"original"}), "original"));
         assert_eq!(scan.phase, expected);
         assert_eq!(scan.newer_user, id == "desktop");
+        if id == "desktop" {
+            assert_eq!(scan.outcome(true), ExecutionPhase::Started);
+            assert_eq!(scan.outcome(false), ExecutionPhase::Interrupted);
+        }
         assert_eq!(scan.excerpt, None);
     }
 }

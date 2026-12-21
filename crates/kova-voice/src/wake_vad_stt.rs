@@ -429,16 +429,14 @@ pub fn tokenize_kws_phrases(phrases_csv: &str, tokens_path: &Path) -> Result<Str
     tokenize_kws_phrases_from_tokens(phrases_csv, &tokens)
 }
 
-/// Compensate for low PipeWire echo-cancelled input on the wake copy only.
-#[cfg(all(unix, feature = "pipewire"))]
+/// Compensate for quiet input on keyword copies only, never STT or speaker verification.
 #[derive(Default)]
-pub(crate) struct WakeGain {
+struct WakeGain {
     peak: f32,
 }
 
-#[cfg(all(unix, feature = "pipewire"))]
 impl WakeGain {
-    pub(crate) fn apply(&mut self, chunk: &mut [f32]) {
+    fn apply(&mut self, chunk: &mut [f32]) {
         // Follow loud peaks immediately, then decay over successive 80 ms
         // chunks so the gain stays fairly steady between syllables.
         self.peak = chunk.iter().map(|x| x.abs()).fold(self.peak * 0.9, f32::max);
@@ -454,6 +452,7 @@ impl WakeGain {
 /// Zero-shot streaming keyword spotter powered by `sherpa-onnx` Zipformer KWS.
 /// Supports arbitrary user-defined wake phrases like `"Hey Kova"` or `"Kova"` without training.
 pub struct SherpaKwsDetector {
+    gain: WakeGain,
     // Drop stream before spotter.
     stream: sherpa_onnx::OnlineStream,
     spotter: sherpa_onnx::KeywordSpotter,
@@ -550,6 +549,7 @@ impl SherpaKwsDetector {
         let stream = spotter.create_stream();
 
         Ok(Self {
+            gain: WakeGain::default(),
             stream,
             spotter,
             compiled_keywords,
@@ -574,6 +574,23 @@ impl SherpaKwsDetector {
         self.samples_since_reset = 0;
         self.quiet_samples = 0;
         self.quiet_tail.clear();
+    }
+
+    pub(crate) fn reset_for_consent(&mut self) {
+        // A decoder reset alone can retain buffered feature frames.
+        self.stream = self.spotter.create_stream();
+        self.gain = WakeGain::default();
+        self.cooldown_samples = 0;
+        self.samples_since_reset = 0;
+        self.quiet_samples = 0;
+        self.quiet_tail.clear();
+    }
+
+    /// Shared 80 ms microphone path for wake and named dismissal. Dictation
+    /// edits use smaller VAD hops and their own calibration via process_samples.
+    pub(crate) fn process_keyword_chunk(&mut self, chunk: &mut [f32]) -> Option<String> {
+        self.gain.apply(chunk);
+        self.process_samples(chunk)
     }
 
     /// Feeds 16 kHz mono f32 audio into the streaming keyword spotter.
@@ -821,7 +838,6 @@ mod tests {
         eprintln!("Candidate for independent validation: threshold={threshold} score={score}");
     }
 
-    #[cfg(all(unix, feature = "pipewire"))]
     #[test]
     #[ignore = "local replay: set KOVA_TEST_REPLAY, KOVA_TEST_KWS_DIR, KOVA_TEST_SPEAKER and KOVA_TEST_PROFILE"]
     fn verify_saved_wake_replays() {
@@ -849,14 +865,12 @@ mod tests {
             let end = audio.len();
             // Flush the encoder even when the clip ended mid-window.
             audio.extend([0.0; 8_960]);
-            let mut gain = WakeGain::default();
             let mut since = 0;
             let mut cursor = 0;
             let hit = audio.chunks(WakeWordDetector::CHUNK_SAMPLES).find_map(|chunk| {
                 cursor += chunk.len();
                 let mut processed = chunk.to_vec();
-                gain.apply(&mut processed);
-                let keyword = detector.process_samples(&processed)?;
+                let keyword = detector.process_keyword_chunk(&mut processed)?;
                 let window = &audio[since.max(cursor.saturating_sub(24_000))..cursor];
                 since = cursor;
                 let embedding = verifier.extract(window).ok();
@@ -879,7 +893,6 @@ mod tests {
         assert_eq!(failed, 0);
     }
 
-    #[cfg(all(unix, feature = "pipewire"))]
     #[test]
     fn wake_gain_limits_boost_and_recovers_after_loud_speech() {
         let mut gain = WakeGain::default();
@@ -899,10 +912,9 @@ mod tests {
         assert!((tail[0] - 0.18).abs() < 1e-6);
     }
 
-    #[cfg(all(unix, feature = "pipewire"))]
     #[test]
     #[ignore = "requires KOVA_TEST_KWS_DIR, KOVA_TEST_WAKE_WAV and KOVA_TEST_NEGATIVE_WAV"]
-    fn echo_cancelled_wake_from_quiet_wav() {
+    fn wake_from_quiet_wav() {
         let dir = std::env::var_os("KOVA_TEST_KWS_DIR").unwrap();
         for (key, expected) in [("KOVA_TEST_WAKE_WAV", true), ("KOVA_TEST_NEGATIVE_WAV", false)] {
             let path = std::env::var_os(key).unwrap();
@@ -920,11 +932,8 @@ mod tests {
                 1.5,
                 0.25,
             ).unwrap();
-            let mut gain = WakeGain::default();
-            let hit = audio.chunks_mut(WakeWordDetector::CHUNK_SAMPLES).find_map(|chunk| {
-                gain.apply(chunk);
-                detector.process_samples(chunk)
-            });
+            let hit = audio.chunks_mut(WakeWordDetector::CHUNK_SAMPLES)
+                .find_map(|chunk| detector.process_keyword_chunk(chunk));
             if expected {
                 assert!(matches!(hit.as_deref(), Some("Hey Kova" | "Hey Cova")), "{hit:?}");
             } else {
@@ -943,8 +952,14 @@ mod tests {
         stream.extend(crate::resample_linear(&samples, rate, 16000));
         stream.extend([0.0; 32000]);
         Ok(stream
-            .chunks(chunk)
-            .filter_map(|frame| detector.process_samples(frame))
+            .chunks_mut(chunk)
+            .filter_map(|frame| {
+                if chunk == WakeWordDetector::CHUNK_SAMPLES {
+                    detector.process_keyword_chunk(frame)
+                } else {
+                    detector.process_samples(frame)
+                }
+            })
             .collect())
     }
 
@@ -967,8 +982,8 @@ mod tests {
                 stream.extend(crate::resample_linear(&samples, rate, 16000));
                 stream.extend([0.0; 16000]);
                 let hit = stream
-                    .chunks_exact(WakeWordDetector::CHUNK_SAMPLES)
-                    .find_map(|chunk| detector.process_samples(chunk));
+                    .chunks_exact_mut(WakeWordDetector::CHUNK_SAMPLES)
+                    .find_map(|chunk| detector.process_keyword_chunk(chunk));
                 assert_eq!(hit.is_some(), expected, "{key}, lead={lead}, hit={hit:?}");
             }
         }

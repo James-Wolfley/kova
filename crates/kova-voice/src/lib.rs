@@ -5,6 +5,8 @@ pub use wasapi::{Capture as WasapiCapture, Playback as WasapiPlayback};
 mod audio_control;
 mod media_control;
 pub mod capture;
+#[cfg(all(test, unix, feature = "pipewire"))]
+mod capture_probe;
 pub mod cue;
 pub mod ending;
 pub mod engine;
@@ -12,8 +14,9 @@ pub mod error;
 pub mod http_tts;
 pub mod playback;
 pub mod preprocess;
+pub mod support;
 pub mod tts;
-#[cfg(feature = "local-dev")]
+#[cfg(feature = "onnx")]
 mod wake_replay;
 
 // Read the voice crate's actual features, including features enabled by downstream builds.

@@ -11,7 +11,7 @@ Open the newest [pre-release](https://github.com/James-Wolfley/kova/releases) an
 | Your computer | What to download | How to open it |
 | --- | --- | --- |
 | Windows 64-bit | `kova-windows-x64.exe` | Open the downloaded program. Kova sets up its runtime libraries for you. |
-| Linux 64-bit | `kova-linux-x64` | Follow the [file manager steps](docs/alpha.md#linux-x64). This build requires glibc 2.44 or newer. |
+| Linux 64-bit | `kova-linux-x64` | Check the [glibc requirement and file manager steps](docs/alpha.md#linux-x64) for your version. |
 
 Choose **Installed** for an application menu entry and optional login startup. Use **Change folders** to choose where Kova saves the application, settings, models and local chat. For **Portable**, put the download in a writable folder first. Move it and its `KovaData` folder together. Portable Kova only runs while open.
 
@@ -79,7 +79,15 @@ Choose **Wake word** for a phrase before each request, **Wake word + follow-ups*
 
 Choose **Both** in Dictation to keep assistant listening and dictation shortcuts available together. While dictating, you can say Kova's name or dictate a question without starting an assistant request. Starting dictation closes the follow-up window and discards pending voice decisions. Stop or cancel to resume listening. Work already sent to the Brain continues.
 
-**System → Diagnostics → Record diagnostics** controls preview statistics, listening activity history, the Gatekeeper dataset and local development wake replay. Turning it off preserves each choice and existing recordings. Regular service logs continue. Diagnostics never change listening, replies or dictation.
+### Troubleshooting
+
+Open **System → Diagnostics**. These controls are independent and off by default on new installs. Kova never uploads the exports.
+
+- **Detailed logging** keeps up to 4,096 technical events in memory without audio or transcripts. Turn it off to freeze the log, then choose **Export diagnostics ZIP**. Turning it back on clears the previous log.
+- **Start 15-minute recording** captures microphone audio even between wake words, transcripts, typed requests, device names, settings and reply delivery events. Get everyone's permission first. Mute or pause to skip audio. Choose **Stop recording**, wait for saving to finish, then choose **Export private ZIP** before starting another recording or quitting. Review `Kova export.zip` before sharing it. It's unencrypted.
+- **Record diagnostics** controls the individual options for preview statistics, listening activity, the Gatekeeper dataset and wake replay. Turning it off preserves those choices and existing recordings. It doesn't stop either of the other two controls.
+
+Exporting doesn't delete the original recording. Use **Delete recording** to remove it. Kova keeps up to five recordings and checks for recordings older than 72 hours at startup and hourly while running.
 
 ## Stay in control
 

@@ -67,6 +67,14 @@ same release. The Linux updater only downloads and verifies the executable.
 
 ## Keeping release history
 
+When adding, renaming or moving controls, update `SEARCH` and `settings_path`
+in `crates/kova-app/src/ui/panel.rs`. The Control Panel and the Brain's
+`get_settings(navigate=...)` lookup share that index. Before release, run the
+app tests on both platforms, including `search_targets_reach_rendered_settings`,
+`nested_directions_start_at_a_visible_link` and
+`navigation_returns_only_build_specific_directions`. Check new paths in each
+applicable mode and keep private-build controls out of public results.
+
 1. With each user-visible change, add a short entry to [Unreleased](../CHANGELOG.md#unreleased). Link the related GitHub issue if one exists.
 2. Before a release, check the entries against changes since the previous tag. Move them under the new version, date and channel. Leave Unreleased ready for the next change.
 3. Copy [the release template](releases/template.md) to `docs/releases/vVERSION.md`. Fill it from the changelog, include upgrade steps and known issues, and remove empty sections. GitHub supplies the title.
@@ -94,7 +102,7 @@ at compile time and host a separate feed.
 Key rotation requires a
 transition release signed with the old key or a trusted manual reinstall.
 
-Use Linux x86-64 with Python 3.11+, OpenSSL 3+ and `llvm-readobj`.
+Use Linux x86-64 with Python 3.11+, OpenSSL 3+, GNU `readelf` and `llvm-readobj`.
 Follow the [isolated build instructions](../scripts/public-build.md) for
 Linux and Windows Vulkan. Use the initial builds to
 prepare and review the [third-party index and notices](third-party.md) for
@@ -137,13 +145,15 @@ python3 scripts/release.py --verified-commit "$VERIFIED_SHA" \
 
 The script checks the Linux executable and Windows ZIP for the public feed URL
 and signing key, scans the Windows setup EXE, checks Windows imports and runs
-the trusted Linux binary with `--version`. It verifies that the Windows setup
+the trusted Linux binary with `--version` after checking its imported symbol
+versions against Ubuntu 22.04. It verifies that the Windows setup
 EXE embeds the tested ZIP with a valid setup footer. It checks `kova licenses`
 against the reviewed Linux texts before signing. Both platforms include the
 notices in the signed download; the Windows setup EXE embeds that signed ZIP.
 The standalone `release-manifest.py` helper rejects the production key.
 Create a draft GitHub release tagged `v$VERSION` on the corresponding public
-source snapshot. Upload the six staged files with these display labels.
+source snapshot. Verify the source archive in the public tag before publishing.
+Upload the five staged files with these display labels.
 Installed clients look up both JSON files by their exact legacy filenames.
 
 ```sh
@@ -151,8 +161,7 @@ cd "target/releases/v$VERSION"
 gh release upload "v$VERSION" kova-linux-x64 \
   kova-windows-x64.exe kova-windows-x64.zip \
   'kova-linux-x86_64.json#Update metadata (Linux)' \
-  'kova-windows-x86_64-vulkan.json#Update metadata (Windows)' \
-  "kova-mpl-sources-v$VERSION.tar.gz#Third-party source code"
+  'kova-windows-x86_64-vulkan.json#Update metadata (Windows)'
 ```
 
 Check the names and hashes

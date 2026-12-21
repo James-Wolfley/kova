@@ -22,7 +22,7 @@ use tracing::{debug, warn};
 #[async_trait::async_trait]
 pub trait ControlHandler: Send + Sync + 'static {
     async fn handle(&self, req: ControlRequest) -> ControlResponse;
-    fn subscribe(&self) -> watch::Receiver<RuntimeSnapshot>;
+    fn subscribe(&self) -> (watch::Receiver<RuntimeSnapshot>, watch::Receiver<bool>);
 }
 
 #[cfg(unix)]
@@ -101,21 +101,21 @@ async fn handle_connection(
         line.clear();
 
         if matches!(req, ControlRequest::Subscribe) {
-            let mut rx = handler.subscribe();
-            let initial = ControlResponse::Snapshot {
-                snapshot: Box::new(rx.borrow().clone()),
-            };
-            write_json_line(&mut write_half, &initial).await?;
-            while rx.changed().await.is_ok() {
-                let snap = rx.borrow().clone();
-                let msg = ControlResponse::Snapshot {
-                    snapshot: Box::new(snap),
+            let (mut rx, mut quit) = handler.subscribe();
+            loop {
+                if *quit.borrow_and_update() {
+                    return write_json_line(&mut write_half, &ControlResponse::UserQuit).await;
+                }
+                let snapshot = Box::new(rx.borrow_and_update().clone());
+                write_json_line(&mut write_half, &ControlResponse::Snapshot { snapshot }).await?;
+                let next = tokio::select! {
+                    result = quit.changed() => result,
+                    result = rx.changed() => result,
                 };
-                if write_json_line(&mut write_half, &msg).await.is_err() {
-                    break;
+                if next.is_err() {
+                    return Ok(());
                 }
             }
-            return Ok(());
         }
 
         let resp = handler.handle(req).await;
@@ -137,6 +137,14 @@ async fn write_json_line(
 
 /// Sends a single control request to the running Kova daemon.
 pub async fn send_request(paths: &KovaPaths, req: &ControlRequest) -> Result<ControlResponse> {
+    begin_request(paths, req).await?.await
+}
+
+/// Write in command order, but let callers await a long-running reply separately.
+pub async fn begin_request(
+    paths: &KovaPaths,
+    req: &ControlRequest,
+) -> Result<impl std::future::Future<Output = Result<ControlResponse>> + Send + 'static + use<>> {
     let sock = paths.control_socket();
     let mut stream = connect(&sock)
         .await
@@ -146,14 +154,14 @@ pub async fn send_request(paths: &KovaPaths, req: &ControlRequest) -> Result<Con
     stream.write_all(&bytes).await?;
     stream.flush().await?;
 
-    let mut reader = BufReader::new(stream);
-    let mut line = String::new();
-    let n = reader.read_line(&mut line).await?;
-    if n == 0 {
-        anyhow::bail!("daemon closed connection without replying");
-    }
-    let resp: ControlResponse = serde_json::from_str(line.trim())?;
-    Ok(resp)
+    Ok(async move {
+        let mut reader = BufReader::new(stream);
+        let mut line = String::new();
+        if reader.read_line(&mut line).await? == 0 {
+            anyhow::bail!("daemon closed connection without replying");
+        }
+        Ok(serde_json::from_str(line.trim())?)
+    })
 }
 
 pub async fn is_daemon_running(paths: &KovaPaths) -> bool {
@@ -165,4 +173,96 @@ pub async fn is_daemon_running(paths: &KovaPaths) -> bool {
         send_request(paths, &ControlRequest::GetSnapshot).await,
         Ok(ControlResponse::Ok { .. })
     )
+}
+
+#[cfg(test)]
+mod subscription_tests {
+    use super::*;
+    use std::sync::Arc;
+
+    struct Handler {
+        snapshots: watch::Receiver<RuntimeSnapshot>,
+        quit: watch::Sender<bool>,
+    }
+
+    #[async_trait::async_trait]
+    impl ControlHandler for Handler {
+        async fn handle(&self, _: ControlRequest) -> ControlResponse {
+            unreachable!()
+        }
+
+        fn subscribe(&self) -> (watch::Receiver<RuntimeSnapshot>, watch::Receiver<bool>) {
+            (self.snapshots.clone(), self.quit.subscribe())
+        }
+    }
+
+    async fn subscribe(handler: &Arc<Handler>) -> tokio::io::Lines<BufReader<tokio::io::DuplexStream>> {
+        let (mut client, server) = tokio::io::duplex(1024);
+        tokio::spawn(handle_connection(server, handler.clone()));
+        client.write_all(b"{\"op\":\"subscribe\"}\n").await.unwrap();
+        BufReader::new(client).lines()
+    }
+
+    #[tokio::test]
+    async fn explicit_quit_reaches_both_windows_but_disconnect_does_not() {
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            for explicit in [false, true] {
+                let (tx, snapshots) = watch::channel(RuntimeSnapshot::default());
+                let handler = Arc::new(Handler { snapshots, quit: watch::channel(false).0 });
+                let mut windows = [subscribe(&handler).await, subscribe(&handler).await];
+                for window in &mut windows {
+                    let line = window.next_line().await.unwrap().unwrap();
+                    assert!(matches!(serde_json::from_str(&line), Ok(ControlResponse::Snapshot { .. })));
+                }
+                if explicit {
+                    handler.quit.send_replace(true);
+                    handler.quit.closed().await;
+                    for window in &mut windows {
+                        let line = window.next_line().await.unwrap().unwrap();
+                        assert!(matches!(serde_json::from_str(&line), Ok(ControlResponse::UserQuit)));
+                    }
+                    let line = subscribe(&handler).await.next_line().await.unwrap().unwrap();
+                    assert!(matches!(serde_json::from_str(&line), Ok(ControlResponse::UserQuit)));
+                }
+                drop(tx);
+                for window in &mut windows {
+                    assert!(window.next_line().await.unwrap().is_none());
+                }
+            }
+        }).await.unwrap();
+    }
+}
+
+#[cfg(all(test, unix))]
+#[tokio::test]
+async fn stop_can_finish_before_a_preview_replies() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = KovaPaths {
+        runtime_dir: dir.path().into(),
+        config_dir: dir.path().into(),
+        data_dir: dir.path().into(),
+        state_dir: dir.path().into(),
+    };
+    let listener = UnixListener::bind(paths.control_socket()).unwrap();
+    let server = async {
+        let mut preview = BufReader::new(listener.accept().await.unwrap().0);
+        let mut line = String::new();
+        preview.read_line(&mut line).await.unwrap();
+        assert!(matches!(serde_json::from_str(&line), Ok(ControlRequest::SpeakTest { .. })));
+        let mut stop = BufReader::new(listener.accept().await.unwrap().0);
+        line.clear();
+        stop.read_line(&mut line).await.unwrap();
+        assert!(matches!(serde_json::from_str(&line), Ok(ControlRequest::StopSpeaking)));
+        let ok = ControlResponse::Ok { message: None, snapshot: None };
+        write_json_line(stop.get_mut(), &ok).await.unwrap();
+        write_json_line(preview.get_mut(), &ok).await.unwrap();
+    };
+    let client = async {
+        let preview = begin_request(&paths, &ControlRequest::SpeakTest { text: "test".into() }).await.unwrap();
+        send_request(&paths, &ControlRequest::StopSpeaking).await.unwrap();
+        preview.await.unwrap();
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        tokio::join!(server, client);
+    }).await.unwrap();
 }

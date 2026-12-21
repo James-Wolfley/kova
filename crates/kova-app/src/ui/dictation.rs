@@ -87,7 +87,7 @@ fn missing_models(snap: &RuntimeSnapshot) -> bool {
     };
     snap.models
         .iter()
-        .any(|m| !m.installed && ["silero_vad", snap.config.voice.stt_model.id(), wake].contains(&m.id.as_str()))
+        .any(|m| !m.installed && ["silero_vad", snap.config.voice.stt_model.effective().id(), wake].contains(&m.id.as_str()))
 }
 
 pub(super) fn test(state: &UiState, k: &Kit) -> El {
@@ -611,9 +611,9 @@ fn history(state: &UiState, k: &Kit, overlays: &mut Vec<El>) -> El {
 pub(super) fn page(state: &UiState, k: &Kit, overlays: &mut Vec<El>, page: El) -> El {
     let cfg = &state.snapshot.config.dictation;
     let mut page = page.child(output(state, k, overlays, true));
-    if cfg!(all(target_os = "linux", feature = "native-voice")) {
+    if cfg!(any(feature = "windows-voice", feature = "native-voice")) {
         page = page.child(panel::link(NavPage::Dictation, NavPage::Ambient,
-            "Speech recognition", "Listening", "Choose the model and processor shared with voice commands.", k));
+            "Speech recognition", "Listening", "Review the input model shared with voice commands.", k));
     }
     if cfg.mode != Mode::Assistant || cfg.start_by_voice || state.snapshot.dictation.active {
         page = page.child(test(state, k));
@@ -927,8 +927,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg(target_os="linux")]
-    fn local_setup_skips_brain_and_spoken_replies() {
+    fn compact_local_setup_keeps_navigation_in_view() {
         let mut state = UiState::default();
         state.snapshot.config.dictation.mode = Mode::Dictation;
         state.panel.wizard = Some(0);
@@ -950,7 +949,6 @@ mod tests {
         assert_eq!(rt.state.panel.wizard,Some(5));
     }
 
-    #[cfg(not(target_os = "linux"))]
     fn click(rt: &mut rune::Runtime<UiState>, key: &str) {
         let (x, y) = rt.find(key).unwrap_or_else(|| panic!("missing {key}"));
         rt.pointer_down(x, y);
@@ -958,7 +956,6 @@ mod tests {
         rt.frame(0.1);
     }
 
-    #[cfg(not(target_os = "linux"))]
     fn choose(rt: &mut rune::Runtime<UiState>, index: usize, option: &str) {
         click(rt, &format!("first-{index}-trigger"));
         rt.frame(0.2);
@@ -966,7 +963,6 @@ mod tests {
         rt.frame(0.2);
     }
 
-    #[cfg(not(target_os = "linux"))]
     fn is_disabled(rt: &rune::Runtime<UiState>, key: &str) -> bool {
         rt.elements()
             .iter()
@@ -975,7 +971,6 @@ mod tests {
             .disabled
     }
 
-    #[cfg(not(target_os = "linux"))]
     fn rendered_text(rt: &rune::Runtime<UiState>) -> String {
         rt.elements()
             .iter()
@@ -985,8 +980,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg(windows)]
-    fn windows_setup_uses_shared_onboarding_consent_and_completion() {
+    fn setup_uses_shared_onboarding_consent_and_completion() {
         for (mode, option) in [(Mode::Assistant, "assistant"), (Mode::Both, "both")] {
             let mut state = preview_state(NavPage::General);
             state.snapshot.config.dictation.mode = Mode::Assistant;
@@ -1044,6 +1038,7 @@ mod tests {
             click(&mut rt, "setup-Next");
             assert_eq!(rt.state.panel.wizard, Some(6));
             assert!(rendered_text(&rt).contains("6 of 6"));
+            assert!(rendered_text(&rt).contains("I'm done!"));
             assert!(rt.find("setup-Finish").is_none());
             assert!(rt.find("setup-Skip setup").is_none());
             assert!(!is_disabled(&rt, "setup-Continue to Kova"));
@@ -1107,9 +1102,7 @@ mod tests {
         assert!(rx.try_recv().is_err());
         click(&mut rt, "accept-licenses");
         assert!(!is_disabled(&rt, "setup-Install"));
-        click(&mut rt, "setup-Install");
-        assert_eq!(rt.state.panel.wizard, Some(5));
-        assert!(!rt.state.draft.busy);
+        // Do not invoke the installer in a headless navigation test.
         assert!(rt.state.snapshot.config.panel.setup_pending);
         assert!(rx.try_recv().is_err());
         rt.update(|s, _| s.panel.wizard = Some(6));
@@ -1131,7 +1124,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg(not(target_os="linux"))]
     fn local_setup_skips_brain_and_spoken_replies() {
         let mut state = preview_state(NavPage::General);
         state.snapshot.config.dictation.mode = Mode::Dictation;

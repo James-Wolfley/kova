@@ -18,6 +18,12 @@ pub(super) struct MemoryPanel {
 }
 
 impl MemoryPanel {
+    pub(super) fn keep_on_quit(&self) -> bool {
+        !self.key.text.is_empty() || !self.value.text.is_empty() || !self.reason.text.is_empty()
+            || self.loaded && (self.schedule().ok() != Some(self.view.policy)
+                || self.parsed().ok() != Some(self.view.limits))
+    }
+
     pub fn receive(&mut self, view: MemoryView) {
         let old = self.view.policy;
         let policy = view.policy;

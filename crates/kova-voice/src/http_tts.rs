@@ -15,8 +15,6 @@ use crate::cue::PLAYBACK_SAMPLE_RATE;
 use crate::error::VoiceError;
 use crate::playback::AudioSink;
 use crate::preprocess::prepare_for_speech;
-#[cfg(test)]
-use crate::tts::StreamingOutputNormalizer;
 use crate::tts::{SpeakRequest, StreamingAudioDecoder, TtsEngine};
 
 #[cfg(test)]
@@ -58,19 +56,14 @@ fn run_cancellable(
         .block_on(run)
 }
 
-#[cfg(test)]
 async fn stream_http_audio(
     mut resp: reqwest::Response,
     default_rate: u32,
-    normalize_output: bool,
     sink: &dyn AudioSink,
     cancel: &Arc<AtomicBool>,
 ) -> Result<(), VoiceError> {
     let mut decoder = StreamingAudioDecoder::new(header_sample_rate(&resp).unwrap_or(default_rate));
-    if normalize_output {
-        decoder.align_blocks();
-    }
-    let mut agc = StreamingOutputNormalizer::default();
+    let mut received_audio = false;
     sink.measure_http_cadence();
     loop {
         let chunk = resp
@@ -80,20 +73,19 @@ async fn stream_http_audio(
         if cancel.load(Ordering::SeqCst) {
             return Err(VoiceError::Cancelled);
         }
-        let mut samples = match &chunk {
+        let samples = match &chunk {
             Some(bytes) => decoder.push(bytes),
             None => decoder.finish(),
         }
         .map_err(|e| VoiceError::Tts(format!("TTS audio decode failed: {e}")))?;
         if !samples.is_empty() {
-            if normalize_output {
-                for block in samples.chunks_mut(PLAYBACK_SAMPLE_RATE as usize / 25) {
-                    agc.process(block);
-                }
-            }
             sink.push_samples(&samples, cancel)?;
+            received_audio = true;
         }
         if chunk.is_none() {
+            if !received_audio {
+                return Err(VoiceError::Tts("Remote TTS returned no audio".into()));
+            }
             return Ok(());
         }
     }
@@ -147,7 +139,7 @@ mod helper_tests {
         let sink = Output::default();
         let result = run_cancellable(&cancel, async {
             let response = local_client(3)?.get(url).send().await.unwrap();
-            stream_http_audio(response, PLAYBACK_SAMPLE_RATE, false, &sink, &cancel).await
+            stream_http_audio(response, PLAYBACK_SAMPLE_RATE, &sink, &cancel).await
         });
         assert!(matches!(result, Err(VoiceError::Cancelled)));
         assert_eq!(*sink.pcm.lock().unwrap(), [0.5, -0.5]);
@@ -361,28 +353,7 @@ impl RemoteOpenAiTts {
         }
 
         let ttfb_ms = started.elapsed().as_millis();
-        let default_rate = header_sample_rate(&resp).unwrap_or_else(|| self.default_pcm_rate());
-        let mut decoder = StreamingAudioDecoder::new(default_rate);
-        let mut received_audio = false;
-        while let Some(chunk) = resp
-            .chunk()
-            .await
-            .map_err(|e| VoiceError::Tts(format!("Remote TTS audio stream read failed: {e}")))?
-        {
-            if cancel.load(Ordering::SeqCst) {
-                return Err(VoiceError::Cancelled);
-            }
-            let samples = decoder
-                .push(&chunk)
-                .map_err(|e| VoiceError::Tts(format!("Remote TTS audio decode failed: {e}")))?;
-            if !samples.is_empty() {
-                sink.push_samples(&samples, cancel)?;
-                received_audio = true;
-            }
-        }
-        if !received_audio {
-            return Err(VoiceError::Tts("Remote TTS returned no audio".into()));
-        }
+        stream_http_audio(resp, self.default_pcm_rate(), sink, cancel).await?;
         // A bad voice can also cause a 400/422. Cache only a successful fallback.
         if retry {
             self.supports_stream_format.store(false, Ordering::Relaxed);

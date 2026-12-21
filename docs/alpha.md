@@ -16,7 +16,7 @@ Windows may warn about the unsigned publisher. Keep security protections enabled
 
 ## Linux x64
 
-This build needs glibc 2.44 or newer and the Vulkan loader. Check your distribution's package manager for glibc or libc6 and for vulkan-loader or libvulkan1.
+New Linux builds target glibc 2.35 or newer and need the Vulkan loader. Releases v0.2.0 through v0.4.0 require glibc 2.44 or newer. Check the release notes for your version and your distribution's package manager for glibc or libc6 and for vulkan-loader or libvulkan1.
 
 1. Choose **Linux x64** under **Download** on the [release page](https://github.com/James-Wolfley/kova/releases). The file is `kova-linux-x64`.
 2. Use a checksum app such as **GtkHash** to open the downloaded program. Choose **Hash** and compare its SHA-256 value with GitHub's. Stop if it differs or is missing.

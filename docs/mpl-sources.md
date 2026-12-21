@@ -31,7 +31,9 @@ to overwrite a stage. Use `--output DIR` for a separate parent directory.
    before packaging and signing. Include the notice with Linux and every
    Windows variant. Keep the existing native and Rust attributions.
 3. Provide all three inputs to staging for the matching `vX.Y.Z` tag.
-   Publish only the source archive alongside the builds and manifests.
+   Commit the reviewed archive under `docs/third-party/` before building.
+   Each tag keeps its own copy, so remove the previous archive from the new
+   tree. Do not upload it as a release asset.
    `scripts/release.py` checks the embedded notice, both platform copies
    and the SHA-256 of every archived source file against a pinned inventory.
    When dependencies change, review the complete source diff before updating

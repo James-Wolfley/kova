@@ -33,6 +33,11 @@ pub(super) struct Panel {
 }
 
 impl Panel {
+    pub(super) fn keep_on_quit(&self) -> bool {
+        self.busy() || self.editing.is_some() || !self.secret.is_empty()
+            || self.fields.values().any(|field| !field.is_empty())
+    }
+
     pub(super) fn busy(&self) -> bool {
         self.pending || self.attempt.is_some()
     }
@@ -73,6 +78,15 @@ impl Panel {
             .integrations
             .iter()
             .find(|i| i.id == *id)
+    }
+
+    fn browser_link_finished(&mut self, opened: bool) {
+        const FAILURE: &str = "Could not open your browser.";
+        if !opened {
+            self.message = FAILURE.into();
+        } else if self.message == FAILURE {
+            self.message.clear();
+        }
     }
 
     fn method(&self) -> Option<&Method> {
@@ -465,6 +479,18 @@ fn account_row(p: &Panel, account: &Account, k: &Kit) -> El {
         .child(controls)
 }
 
+#[test]
+fn retry_clears_only_the_browser_launch_error() {
+    let mut panel = Panel::default();
+    panel.browser_link_finished(false);
+    assert_eq!(panel.message, "Could not open your browser.");
+    panel.browser_link_finished(true);
+    assert!(panel.message.is_empty());
+    panel.message = "Waiting for confirmation".into();
+    panel.browser_link_finished(true);
+    assert_eq!(panel.message, "Waiting for confirmation");
+}
+
 fn link(url: &str, k: &Kit) -> El {
     let Ok(url) = reqwest::Url::parse(url) else {
         return hint("Invalid sign-in link.", k);
@@ -480,27 +506,8 @@ fn link(url: &str, k: &Kit) -> El {
         &format!("Open {}", url.host_str().unwrap_or_default()),
         false,
         move |s| {
-            #[cfg(windows)]
-            {
-                let _ = s;
-                open_external_url(url.as_str());
-            }
-            #[cfg(not(windows))]
-            use std::process::{Command, Stdio};
-            #[cfg(not(windows))]
-            match Command::new("xdg-open")
-                .arg(url.as_str())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
-            {
-                Ok(mut child) => {
-                    std::thread::spawn(move || {
-                        let _ = child.wait();
-                    });
-                }
-                Err(_) => s.providers.message = "Could not open your browser.".into(),
-            }
+            let opened = open_http_url(url.as_str()).is_some();
+            s.providers.browser_link_finished(opened);
         },
     )
 }

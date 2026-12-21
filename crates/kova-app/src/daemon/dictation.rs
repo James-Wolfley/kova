@@ -9,6 +9,7 @@ pub(super) struct State {
     pub entries: Vec<Entry>,
     target: Option<String>,
     test: bool,
+    origin: kova_voice::support::Origin,
 }
 
 impl State {
@@ -109,7 +110,10 @@ impl DaemonCore {
 
     pub(super) async fn dictation_event(&self, ev: VoiceEvent) {
         match ev {
-            VoiceEvent::Dictating { test } => {
+            VoiceEvent::Dictating {
+                test,
+                origin,
+            } => {
                 let paste = {
                     let mut ring = self.ambient_ring.lock().await;
                     let mut inner = self.inner.write().await;
@@ -117,6 +121,7 @@ impl DaemonCore {
                     inner.follow_up_until_ms = None;
                     inner.assistant_preview.clear();
                     inner.dictation.test = test;
+                    { inner.dictation.origin = origin; }
                     inner.dictation.status.active = true;
                     inner.dictation.status.stats = Default::default();
                     inner.dictation.status.status = "Dictating…".into();
@@ -136,6 +141,7 @@ impl DaemonCore {
                 let mut inner = self.inner.write().await;
                 if inner.dictation.status.active && inner.config.dictation.live_text {
                     let stats = inner.config.ambient.diagnostics_enabled && inner.config.dictation.preview_stats;
+                    let stats = stats && inner.dictation.origin.current();
                     let status = &mut inner.dictation.status;
                     if stats && status.preview != text {
                         status.stats.record(&status.preview, &text);
@@ -163,6 +169,7 @@ impl DaemonCore {
                     }
                     Ok(done) => {
                         let text = done.text;
+                        crate::support_report::text(inner.dictation.origin, "dictation", &text);
                         inner.dictation.status.status = "Dictation ready.".into();
                         inner.dictation.remember(&self.paths, cfg.history_days, text.clone());
                         drop(inner);

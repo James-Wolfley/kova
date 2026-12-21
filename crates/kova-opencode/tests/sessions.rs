@@ -50,6 +50,7 @@ async fn steering_and_retry_use_native_delivery_and_stable_notice_ids() {
             ("ses_worker", "queue", None),
             ("ses_brain", "queue", Some("msg_kova_msg_task")),
             ("ses_brain", "queue", Some("msg_kova_msg_task")),
+            ("ses_brain", "queue", Some("msg_kova_user")),
         ] {
             let (mut socket, _) = listener.accept().await.unwrap();
             let mut reader = BufReader::new(&mut socket);
@@ -72,6 +73,9 @@ async fn steering_and_retry_use_native_delivery_and_stable_notice_ids() {
             let payload: Value = serde_json::from_slice(&bytes).unwrap();
             assert_eq!(payload["delivery"], delivery);
             assert_eq!(payload["id"].as_str(), id);
+            if id == Some("msg_kova_user") {
+                assert_eq!(payload["files"][0]["uri"], "data:text/plain;base64,QQ==");
+            }
             let body = json!({"data":{"id":id.unwrap_or("msg_task")}}).to_string();
             socket
                 .write_all(
@@ -97,7 +101,55 @@ async fn steering_and_retry_use_native_delivery_and_stable_notice_ids() {
             .await
             .unwrap();
     }
+    let file = kova_opencode::PromptFileAttachment {
+        uri: "data:text/plain;base64,QQ==".into(),
+        name: None,
+        description: None,
+    };
+    assert_eq!(
+        client.brain_prompt("ses_brain", "msg_kova_user", "question", &[file]).await.unwrap(),
+        "msg_kova_user"
+    );
     server.await.unwrap();
+}
+
+#[tokio::test]
+async fn recovery_requires_idle_empty_queue_and_no_approvals() {
+    for state in ["empty", "orphan", "queued", "approval", "active", "busy"] {
+        let mut info = session("ses_a");
+        if state == "busy" {
+            info["time"]["busy"] = json!(8);
+            info["time"]["idle"] = json!(7);
+        }
+        let mut routes = vec![
+            ("/ses_a", json!({"data":info})),
+            ("/ses_a/permission", if state == "approval" {
+                json!({"data":[{"sessionID":"ses_a"}]})
+            } else { json!({"data":[]}) }),
+            ("/ses_a/form", json!({"data":[]})),
+            ("/active", if state == "active" {
+                json!({"data":{"ses_a":{"type":"running"}}})
+            } else { json!({"data":{}}) }),
+        ];
+        if matches!(state, "empty" | "orphan" | "queued") {
+            routes.push(("/ses_a/inbox", if state == "queued" {
+                json!({"data":[{"id":"msg_a"}]})
+            } else { json!({"data":[]}) }));
+        }
+        if matches!(state, "empty" | "orphan") {
+            routes.push(("/ses_a/message?order=desc&limit=1", if state == "empty" {
+                json!({"data":[]})
+            } else { json!({"data":[{"id":"msg_a","type":"user"}]}) }));
+        }
+        let (client, server) = fixture(routes).await;
+        let expected = match state {
+            "empty" => Some(None),
+            "orphan" => Some(Some("msg_a".to_owned())),
+            _ => None,
+        };
+        assert_eq!(client.brain_idle_head("ses_a").await.unwrap(), expected, "{state}");
+        server.await.unwrap();
+    }
 }
 
 #[tokio::test]

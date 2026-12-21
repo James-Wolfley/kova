@@ -211,8 +211,20 @@ fn execute(paths: &KovaPaths, action: Option<Action>) -> Result<String> {
             serde_json::to_string_pretty(&status(paths)?)?
         ));
     }
+    // The scheduler survives setup and doesn't inherit installer environment
+    // flags. Consult the saved state on each attempt, before touching updates.
     #[cfg(windows)]
-    let root = if matches!(action, Some(Action::Recover)) {
+    let repairing = matches!(action, Some(Action::Recover));
+    #[cfg(unix)]
+    let repairing = false;
+    if !repairing {
+        ensure!(
+            !kova_core::KovaConfig::load(paths)?.panel.setup_pending,
+            "Finish Kova setup before managing updates."
+        );
+    }
+    #[cfg(windows)]
+    let root = if repairing {
         std::env::current_dir()?
     } else {
         portable::running_root()?
@@ -360,6 +372,21 @@ pub fn start_scheduler(paths: KovaPaths) {
 mod tests {
     use super::*;
     #[test]
+    fn unfinished_setup_blocks_scheduled_and_manual_updates() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let mut paths = KovaPaths::resolve();
+        paths.config_dir = tmp.path().into();
+        paths.state_dir = tmp.path().join("state");
+        fs::write(paths.config_file(), "[panel]\nsetup_pending = true")?;
+        for action in [None, Some(Action::Apply), Some(Action::Check)] {
+            assert!(execute(&paths, action).unwrap_err().to_string().contains("Finish Kova setup"));
+        }
+        assert!(!paths.state_dir.exists());
+        fs::write(paths.config_file(), "[panel]\nsetup_pending = false")?;
+        run(&paths, Action::Schedule { mode: Mode::Off })?;
+        Ok(())
+    }
+    #[test]
     fn changing_channels_preserves_policy_and_clears_old_results() -> Result<()> {
         let old: Status =
             serde_json::from_str(r#"{"mode":"check","last_attempt":42,"message":"old"}"#)?;
@@ -370,6 +397,8 @@ mod tests {
         let tmp = tempfile::tempdir()?;
         let mut paths = KovaPaths::resolve();
         paths.state_dir = tmp.path().into();
+        paths.config_dir = tmp.path().into();
+        fs::write(paths.config_file(), "[panel]\nsetup_pending = false")?;
         let dir = state_dir(&paths)?;
         fs::create_dir_all(&dir)?;
         old.save(&dir)?;
@@ -387,6 +416,8 @@ mod tests {
         let tmp = tempfile::tempdir()?;
         let mut paths = KovaPaths::resolve();
         paths.state_dir = tmp.path().into();
+        paths.config_dir = tmp.path().into();
+        fs::write(paths.config_file(), "[panel]\nsetup_pending = false")?;
         assert!(!status(&paths)?.due(u64::MAX));
         let dir = state_dir(&paths)?;
         fs::create_dir_all(&dir)?;

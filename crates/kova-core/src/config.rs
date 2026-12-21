@@ -426,6 +426,35 @@ impl SttModel {
             Self::Sherpa => "Parakeet · Sherpa CPU",
         }
     }
+
+    pub const fn available(self) -> bool {
+        match self {
+            Self::ParakeetUnified
+            | Self::Nemotron35
+            | Self::ParakeetV2
+            | Self::ParakeetV3 => cfg!(all(unix, feature = "transcribe")),
+            Self::Sherpa => true,
+        }
+    }
+
+    /// Recognition model to run in this build. Keep an explicit model when it
+    /// is available; a preference saved by another build falls back to Sherpa
+    /// without rewriting the persisted choice or its custom model folder.
+    pub const fn effective(self) -> Self {
+        if self.available() {
+            self
+        } else {
+            Self::Sherpa
+        }
+    }
+
+    pub const fn fresh_default() -> Self {
+        if Self::ParakeetUnified.available() {
+            Self::ParakeetUnified
+        } else {
+            Self::Sherpa
+        }
+    }
 }
 
 #[test]
@@ -464,10 +493,29 @@ fn stt_model_ids_serde_labels_and_fresh_default() {
     }
     assert_eq!(SttModel::default(), SttModel::Sherpa);
     let fresh = KovaConfig::default().voice.stt_model;
-    #[cfg(all(unix, feature = "transcribe"))]
-    assert_eq!(fresh, SttModel::ParakeetUnified);
-    #[cfg(not(all(unix, feature = "transcribe")))]
-    assert_eq!(fresh, SttModel::Sherpa);
+    let transcribe = cfg!(all(unix, feature = "transcribe"));
+    assert_eq!(fresh, if transcribe { SttModel::ParakeetUnified } else { SttModel::Sherpa });
+    for model in SttModel::ALL {
+        assert_eq!(model.available(), transcribe || model == SttModel::Sherpa);
+        assert_eq!(
+            model.effective(),
+            if model.available() { model } else { SttModel::Sherpa }
+        );
+    }
+}
+
+#[test]
+fn stt_model_roundtrip_keeps_saved_choice_and_custom_folder() {
+    for model in SttModel::ALL {
+        let mut cfg = KovaConfig::default();
+        cfg.voice.stt_model = model;
+        cfg.voice.stt_model_dir = PathBuf::from("/custom/asr");
+        let raw = toml::to_string_pretty(&cfg).unwrap();
+        let parsed = KovaConfig::parse_file(&raw).unwrap();
+        assert_eq!(parsed.voice.stt_model, model);
+        assert_eq!(parsed.voice.stt_model_dir, PathBuf::from("/custom/asr"));
+        assert_eq!(parsed.voice.stt_model.effective(), model.effective());
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -507,6 +555,8 @@ pub struct VoiceConfig {
     pub max_command_ms: u64,
     pub cue_enabled: bool,
     pub cue_volume: u8,
+    pub microphone_level: u16,
+    pub speech_volume: u8,
 }
 
 impl Default for VoiceConfig {
@@ -529,17 +579,15 @@ impl Default for VoiceConfig {
             wake_threshold: 0.5,
             vad_model: models.join("silero_vad.onnx"),
             stt_model_dir: models.join("parakeet"),
-            stt_model: if cfg!(all(unix, feature = "transcribe")) {
-                SttModel::ParakeetUnified
-            } else {
-                SttModel::Sherpa
-            },
+            stt_model: SttModel::fresh_default(),
             stt_device: SttDevice::Auto,
             wake_grace_ms: 5_000,
             end_silence_ms: 1_500,
             max_command_ms: 60_000,
             cue_enabled: true,
             cue_volume: 60,
+            microphone_level: 100,
+            speech_volume: 100,
         }
     }
 }
@@ -553,6 +601,8 @@ impl VoiceConfig {
         self.end_silence_ms = self.end_silence_ms.clamp(300, 5_000);
         self.max_command_ms = self.max_command_ms.clamp(10_000, 180_000);
         self.cue_volume = self.cue_volume.min(100);
+        self.microphone_level = self.microphone_level.clamp(25, 400);
+        self.speech_volume = self.speech_volume.min(150);
     }
 }
 
@@ -1043,11 +1093,70 @@ impl TranscriptMode {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ContextAccess {
+    Never,
+    OnlyWhenAsked,
+    AnyTime,
+}
+
+impl ContextAccess {
+    // Older configs stored a boolean. Enabling capture never implied standing consent.
+    fn read<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Setting {
+            Legacy(bool),
+            Policy(ContextAccess),
+        }
+        Ok(match Setting::deserialize(d)? {
+            Setting::Legacy(false) => Self::Never,
+            Setting::Legacy(true) => Self::OnlyWhenAsked,
+            Setting::Policy(policy) => policy,
+        })
+    }
+
+    pub fn allows(self, requested: bool) -> bool {
+        self == Self::AnyTime || (requested && self == Self::OnlyWhenAsked)
+    }
+
+    pub fn header(self) -> &'static str {
+        match self {
+            Self::Never => "off",
+            Self::AnyTime => "on_demand",
+            Self::OnlyWhenAsked => "only_when_asked",
+        }
+    }
+}
+
+#[test]
+fn context_access_migration_and_permissions() {
+    use ContextAccess::*;
+    let old: AmbientConfig = toml::from_str(
+        "allow_screen_capture = false\nallow_clipboard_context = true",
+    ).unwrap();
+    assert_eq!(old.allow_screen_capture, Never);
+    assert_eq!(old.allow_clipboard_context, OnlyWhenAsked);
+    for (policy, plain, asked) in [(Never, false, false), (OnlyWhenAsked, false, true), (AnyTime, true, true)] {
+        assert_eq!(policy.allows(false), plain);
+        assert_eq!(policy.allows(true), asked);
+        let cfg = AmbientConfig { allow_screen_capture: policy, ..Default::default() };
+        let saved = toml::to_string(&cfg).unwrap();
+        let loaded: AmbientConfig = toml::from_str(&saved).unwrap();
+        assert_eq!(loaded.allow_screen_capture, policy);
+        assert_eq!(loaded.allow_clipboard_context, OnlyWhenAsked);
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AmbientConfig {
     pub mode: ListeningMode,
     pub diagnostics_enabled: bool,
+    // The older activity switch defaulted to true. It cannot imply consent
+    // for a new technical trace on upgrade.
+    pub detailed_logging: bool,
     pub record_activity: bool,
     pub wake_replay: bool,
     pub address_phrases: String,
@@ -1065,8 +1174,10 @@ pub struct AmbientConfig {
     pub opencode_model: Option<ModelRef>,
     pub confidence_threshold: f32,
     pub capture_speaker_context: bool,
-    pub allow_screen_capture: bool,
-    pub allow_clipboard_context: bool,
+    #[serde(deserialize_with = "ContextAccess::read")]
+    pub allow_screen_capture: ContextAccess,
+    #[serde(deserialize_with = "ContextAccess::read")]
+    pub allow_clipboard_context: ContextAccess,
     pub max_screenshot_width: u32,
     pub speaker_verify_enabled: bool,
     pub verify_wake_voice: bool,
@@ -1081,9 +1192,10 @@ impl Default for AmbientConfig {
         let paths = KovaPaths::resolve();
         let models = paths.models_dir();
         Self {
-            diagnostics_enabled: true,
-            record_activity: true,
-            wake_replay: true,
+            diagnostics_enabled: false,
+            detailed_logging: false,
+            record_activity: false,
+            wake_replay: false,
             mode: ListeningMode::WakeWord,
             address_phrases: "Kova, Hey Kova, Hey Assistant, Assistant".to_string(),
             allow_follow_ups: true,
@@ -1100,16 +1212,28 @@ impl Default for AmbientConfig {
             opencode_model: None,
             confidence_threshold: 0.65,
             capture_speaker_context: false,
-            allow_screen_capture: true,
-            allow_clipboard_context: true,
+            allow_screen_capture: ContextAccess::OnlyWhenAsked,
+            allow_clipboard_context: ContextAccess::OnlyWhenAsked,
             max_screenshot_width: 1920,
             speaker_verify_enabled: false,
             verify_wake_voice: false,
             speaker_model: models.join("wespeaker_en_voxceleb_resnet34_LM.onnx"),
             speaker_threshold: 0.25,
-            dataset_logging_enabled: true,
+            dataset_logging_enabled: false,
             dataset_dir: paths.default_dataset_dir(),
         }
+    }
+}
+
+#[test]
+fn new_profiles_do_not_record_diagnostic_data() {
+    let old: AmbientConfig = toml::from_str("diagnostics_enabled = true").unwrap();
+    assert!(!old.detailed_logging);
+    for cfg in [AmbientConfig::default(), toml::from_str("").unwrap()] {
+        assert!(!cfg.diagnostics_enabled);
+        assert!(!cfg.record_activity);
+        assert!(!cfg.dataset_logging_enabled);
+        assert!(!cfg.wake_replay);
     }
 }
 
@@ -1120,6 +1244,8 @@ fn diagnostics_preserve_mode_and_recording_choices() {
     assert_eq!(cfg.mode, ListeningMode::AmbientLive);
     assert!(cfg.verify_wake_voice);
     assert!(!toml::to_string(&cfg).unwrap().contains("quiet_testing"));
+    cfg.dataset_logging_enabled = true;
+    cfg.wake_replay = true;
     for mode in [ListeningMode::WakeWord, ListeningMode::WakeWordFollowUp, ListeningMode::AmbientLive] {
         cfg.mode = mode;
         cfg.record_activity = false;

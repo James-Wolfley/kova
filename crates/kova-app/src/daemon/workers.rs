@@ -158,20 +158,30 @@ impl DaemonCore {
     }
 
     // One sender keeps delivery ordered. Never hold the daemon lock across
-    // network calls, and only remove a completion after OpenCode accepts it.
+    // network calls. A Stop or conversation change cancels the queued notice.
     pub(super) async fn worker_delivery(self: Arc<Self>) {
         loop {
-            let next = self.inner.read().await.tracker.next_notice();
+            let (next, epoch) = {
+                let inner = self.inner.read().await;
+                (inner.tracker.next_notice(), inner.stop_epoch)
+            };
             let Some(done) = next else {
                 sleep(Duration::from_millis(500)).await;
                 continue;
             };
-            let notice = self.completion_notice(&done).await;
-            self.record_turn(TurnRole::System, notice.clone()).await;
+            let notice = delivery::Notice {
+                text: self.completion_notice(&done).await,
+                epoch,
+                approval: None,
+            };
+            self.record_turn(TurnRole::System, notice.text.clone()).await;
             retry_notice(
                 || async {
                     let brain = {
                         let inner = self.inner.read().await;
+                        if inner.stop_epoch != epoch {
+                            return true;
+                        }
                         let cfg = &inner.config.brain;
                         cfg.connection_id
                             .as_ref()
@@ -188,20 +198,16 @@ impl DaemonCore {
                     {
                         return true;
                     }
-                    matches!(
-                        timeout(
-                            Duration::from_secs(30),
-                            self.send_brain_notice(&notice, Some(&done.inbox))
-                        )
-                        .await,
-                        Ok(Ok(()))
-                    )
+                    // Bound queue wait and POST separately. If the response is
+                    // lost, recovery retains the registered inbox and slot.
+                    self.send_brain_notice(&notice, Some(&done.inbox)).await.is_ok()
+                        || self.inner.read().await.stop_epoch != epoch
                 },
                 Duration::from_secs(1),
             )
             .await;
             self.inner.write().await.tracker.acknowledge(&done.inbox);
-            info!("Worker completion accepted by Brain");
+            info!("Worker completion notice settled");
             self.publish_snapshot().await;
         }
     }

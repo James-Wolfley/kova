@@ -31,7 +31,8 @@ fn session(
 
 impl Recognizer {
     pub fn load(cfg: &KovaConfig) -> Result<Self, VoiceError> {
-        if cfg.voice.stt_model == SttModel::Sherpa {
+        let model = cfg.voice.stt_model.effective();
+        if model == SttModel::Sherpa {
             return ParakeetStt::load(&cfg.voice.stt_model_dir).map(Self::Legacy);
         }
         #[cfg(all(unix, feature = "transcribe"))]
@@ -40,7 +41,7 @@ impl Recognizer {
             use transcribe_cpp::{Backend, RunOptions};
             static LOG: std::sync::Once = std::sync::Once::new();
             LOG.call_once(transcribe_cpp::init_logging);
-            let id = cfg.voice.stt_model.id();
+            let id = model.id();
             let path = kova_core::find_model_spec(id)
                 .unwrap()
                 .target_path(&cfg.tts.models_dir);
@@ -62,7 +63,7 @@ impl Recognizer {
             .map_err(|e| VoiceError::Stt(e.to_string()))?;
             tracing::info!(model = id, backend = %session.model().backend(), "Speech recognizer ready");
             let mut options = RunOptions::default();
-            if cfg.voice.stt_model == SttModel::Nemotron35 {
+            if model == SttModel::Nemotron35 {
                 options.language = Some("en".into());
             }
             for entry in cfg.vocabulary.iter().take(128) {
@@ -115,6 +116,37 @@ impl Recognizer {
             }
         }
     }
+}
+
+#[test]
+fn unavailable_input_model_loads_sherpa_fallback() {
+    let Some(unavailable) = SttModel::ALL
+        .into_iter()
+        .find(|model| !model.available())
+    else {
+        return;
+    };
+    let missing = std::env::temp_dir().join(format!(
+        "kova-missing-asr-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let mut cfg = KovaConfig::default();
+    cfg.voice.stt_model = unavailable;
+    cfg.voice.stt_model_dir = missing.clone();
+    let error = match Recognizer::load(&cfg) {
+        Ok(_) => panic!("missing model folder should fail"),
+        Err(error) => error.to_string(),
+    };
+    assert!(
+        error.contains(&missing.join("encoder.int8.onnx").display().to_string()),
+        "{error}"
+    );
+    assert!(!error.contains("requires Sherpa"), "{error}");
+    assert_eq!(cfg.voice.stt_model, unavailable);
 }
 
 #[cfg(all(test, unix, feature = "transcribe"))]

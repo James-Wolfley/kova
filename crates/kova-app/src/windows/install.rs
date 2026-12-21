@@ -100,6 +100,8 @@ fn isolated_setup_payload() -> Result<()> {
             assert_eq!(dest.chat_log(), locations.chat.join("chat.jsonl"));
         }
         assert!(application(&dest)?.is_file());
+        #[cfg(feature = "ui")]
+        assert!(installed_panel(&dest).is_err());
         ipc::send_request(&dest, &ControlRequest::ArmSetupCompletion).await?;
         let response = ipc::send_request(&dest, &ControlRequest::FinishSetup).await?;
         ensure!(
@@ -107,6 +109,8 @@ fn isolated_setup_payload() -> Result<()> {
             "{response:?}"
         );
         assert!(!KovaConfig::load(&dest)?.panel.setup_pending);
+        #[cfg(feature = "ui")]
+        assert_eq!(installed_panel(&dest)?, Some(application(&dest)?));
         ipc::send_request(&dest, &ControlRequest::Quit).await?;
         Ok(())
     })

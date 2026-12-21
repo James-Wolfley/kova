@@ -9,8 +9,11 @@ use std::sync::{
     Arc,
     atomic::{AtomicU64, Ordering},
 };
-use std::{fs, time::Duration};
-use std::path::Path;
+use std::{
+    fs,
+    path::{Component, Path, PathBuf},
+    time::Duration,
+};
 #[cfg(windows)]
 #[path = "windows/install.rs"]
 pub(crate) mod windows;
@@ -85,7 +88,7 @@ pub struct Plan {
 }
 
 pub fn models(cfg: &KovaConfig) -> Vec<&'static ModelSpec> {
-    let mut ids = vec!["silero_vad", cfg.voice.stt_model.id()];
+    let mut ids = vec!["silero_vad", cfg.voice.stt_model.effective().id()];
     ids.push(if cfg.voice.wake_engine == WakeWordEngine::OpenWakeWord {
         "openwakeword"
     } else {
@@ -159,9 +162,14 @@ pub async fn probe(
                     "No local OpenCode program found. Choose managed OpenCode or a pairing link.",
                 );
             }
-            let base = local.running.clone().ok_or(
-                "Open OpenCode on this computer, then scan again. Or choose managed OpenCode.",
-            )?;
+            let Some(base) = local.running.clone() else {
+                // A closed local service is only offered through the explicit
+                // Start and connect choice. Probing never starts it; Install does.
+                return Ok(
+                    "OpenCode is installed here. Kova will start it and connect when you install."
+                        .into(),
+                );
+            };
             (base, local.version.as_deref())
         }
         Connection::Link(link) => {
@@ -219,6 +227,199 @@ pub fn installer_entry(paths: &KovaPaths) -> bool {
         std::env::var_os("KOVA_SETUP_SOURCE").is_some()
             && (!paths.is_portable() || !paths.data_dir.parent().unwrap().join("app/kova.exe").is_file())
     }
+}
+
+// Keep the write end separate from the waiter so setup can release its own
+// daemon without stopping a systemd unit or sending Quit to another process.
+#[cfg_attr(not(feature = "ui"), allow(dead_code))]
+struct WindowDaemon {
+    pipe: std::process::ChildStdin,
+    exited: std::sync::mpsc::Receiver<std::io::Result<std::process::ExitStatus>>,
+}
+
+impl WindowDaemon {
+    fn new(mut child: std::process::Child) -> Result<Self> {
+        let pipe = child.stdin.take().context("Missing window lifetime pipe")?;
+        let (tx, exited) = std::sync::mpsc::channel();
+        std::thread::Builder::new().spawn(move || {
+            let _ = tx.send(child.wait());
+        })?;
+        Ok(Self { pipe, exited })
+    }
+
+    #[cfg(feature = "ui")]
+    fn release(self) -> Result<()> {
+        drop(self.pipe);
+        self.exited.recv_timeout(Duration::from_secs(20))??;
+        Ok(())
+    }
+}
+
+static WINDOW_DAEMON: std::sync::Mutex<Option<WindowDaemon>> = std::sync::Mutex::new(None);
+
+pub(crate) fn own_window_daemon(child: std::process::Child) -> Result<()> {
+    *WINDOW_DAEMON.lock().unwrap() = Some(WindowDaemon::new(child)?);
+    Ok(())
+}
+
+// Windows setup runs from a temporary extraction. The bootstrap waits for
+// that UI to exit, even after a portable install has created KovaData/app.
+#[cfg(feature = "ui")]
+pub(crate) fn installed_panel(paths: &KovaPaths) -> Result<Option<std::path::PathBuf>> {
+    #[cfg(windows)]
+    let target = {
+        if std::env::var_os("KOVA_SETUP_SOURCE").is_none() {
+            return Ok(None);
+        }
+        windows::application(paths)?
+    };
+    #[cfg(target_os = "linux")]
+    let target = {
+        // Linux portable mode uses the download itself as its launcher.
+        if paths.is_portable() {
+            return Ok(None);
+        }
+        let installed = kova_core::paths::Locations::installed().bin.join("kova");
+        if std::env::current_exe()? == installed.canonicalize()? {
+            return Ok(None);
+        }
+        installed
+    };
+    ensure!(
+        target.is_absolute() && target.is_file(),
+        "Missing installed application"
+    );
+    let portable = KovaPaths::for_executable(&target).filter(KovaPaths::is_portable);
+    ensure!(
+        portable.as_ref().map(|p| &p.data_dir) == paths.is_portable().then_some(&paths.data_dir),
+        "Installed application uses a different profile"
+    );
+    ensure!(
+        !KovaConfig::load(paths)?.panel.setup_pending,
+        "Setup is incomplete"
+    );
+    Ok(Some(target))
+}
+
+#[cfg(feature = "ui")]
+fn panel_command(target: &Path) -> Result<std::process::Command> {
+    let mut command = std::process::Command::new(target);
+    command
+        .current_dir(target.parent().context("Missing application folder")?)
+        .env_remove("KOVA_SETUP_SOURCE")
+        .env_remove("KOVA_WINDOW_PIPE")
+        .stdin(std::process::Stdio::null());
+    Ok(command)
+}
+
+#[cfg(feature = "ui")]
+const PANEL_HANDOFF: &str = "KOVA_PANEL_HANDOFF";
+
+#[cfg(feature = "ui")]
+pub fn panel_ready(paths: &KovaPaths) {
+    let Ok(name) = std::env::var(PANEL_HANDOFF) else {
+        return;
+    };
+    if name.starts_with("panel-") && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+        // Only acknowledge inside the setup process's existing temporary
+        // directory. Descendant processes can't acknowledge for this PID.
+        let _ = fs::create_dir(
+            paths.runtime_dir.join(name).join(std::process::id().to_string()),
+        );
+    }
+}
+
+#[cfg(feature = "ui")]
+pub fn launch_installed_panel(foreground: bool) -> Result<bool> {
+    let paths = KovaPaths::resolve();
+    let Some(target) = installed_panel(&paths)? else {
+        return Ok(false);
+    };
+    let ready = tempfile::Builder::new()
+        .prefix("panel-")
+        .tempdir_in(&paths.runtime_dir)?;
+    let mut command = panel_command(&target)?;
+    command.env(PANEL_HANDOFF, ready.path().file_name().unwrap());
+    if foreground {
+        let daemon = WINDOW_DAEMON
+            .lock()
+            .unwrap()
+            .take()
+            .context("Missing setup daemon")?;
+        daemon.release()?;
+    }
+    // The saved config is complete and the setup environment is gone. The
+    // ordinary entry point skips setup.lock and attaches to a background
+    // daemon or creates its own lifetime pipe for window-only mode.
+    let mut child = command.spawn()?;
+    let marker = ready.path().join(child.id().to_string());
+    wait_for_panel(&mut child, &marker, Duration::from_secs(30))?;
+    Ok(true)
+}
+
+#[cfg(feature = "ui")]
+fn wait_for_panel(child: &mut std::process::Child, marker: &Path, timeout: Duration) -> Result<()> {
+    let deadline = std::time::Instant::now() + timeout;
+    while !marker.is_dir() {
+        ensure!(
+            child.try_wait()?.is_none(),
+            "Installed application stopped during startup"
+        );
+        ensure!(
+            std::time::Instant::now() < deadline,
+            "The installed app hasn't confirmed startup. Check for a Kova window or an error dialog."
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    Ok(())
+}
+
+#[cfg(feature = "ui")]
+#[test]
+fn installed_panel_handoff() -> Result<()> {
+    use std::io::Read;
+    use std::process::Stdio;
+
+    // Re-enter just this test as a disposable child. No UI or service runs.
+    if let Some(root) = std::env::var_os("KOVA_HANDOFF_TEST_ROOT") {
+        let paths = KovaPaths::beside(Path::new(&root));
+        assert!(std::env::var_os("KOVA_SETUP_SOURCE").is_none());
+        assert!(std::env::var_os("KOVA_WINDOW_PIPE").is_none());
+        panel_ready(&paths);
+        assert_eq!(std::io::stdin().read(&mut [0])?, 0);
+        fs::write(paths.runtime_dir.join("closed"), b"")?;
+        return Ok(());
+    }
+    let root = tempfile::tempdir()?;
+    let paths = KovaPaths::beside(root.path());
+    fs::create_dir_all(&paths.runtime_dir)?;
+    let ready = tempfile::Builder::new()
+        .prefix("panel-")
+        .tempdir_in(&paths.runtime_dir)?;
+    let app = std::env::current_exe()?;
+    let mut command = panel_command(&app)?;
+    assert_eq!(command.get_program(), app.as_os_str());
+    assert_eq!(command.get_current_dir(), app.parent());
+    assert_eq!(command.get_args().count(), 0);
+    for key in ["KOVA_SETUP_SOURCE", "KOVA_WINDOW_PIPE"] {
+        assert!(command.get_envs().any(|(k, v)| k == key && v.is_none()));
+    }
+    let mut child = command
+        .env("KOVA_HANDOFF_TEST_ROOT", root.path())
+        .env(PANEL_HANDOFF, ready.path().file_name().unwrap())
+        .args(["--exact", "install::installed_panel_handoff"])
+        .stdin(Stdio::piped())
+        .spawn()?;
+    let marker = ready.path().join(child.id().to_string());
+    // The child waits for EOF, so a missing marker must fail even while alive.
+    assert!(wait_for_panel(&mut child, &ready.path().join("missing"), Duration::ZERO)
+        .unwrap_err().to_string().contains("hasn't confirmed"));
+    wait_for_panel(&mut child, &marker, Duration::from_secs(10))?;
+    let daemon = WindowDaemon::new(child)?;
+    daemon.release()?;
+    assert!(marker.is_dir());
+    assert!(paths.runtime_dir.join("closed").is_file());
+    Ok(())
 }
 
 pub(crate) fn backup_settings(paths: &KovaPaths) -> Result<()> {
@@ -370,8 +571,13 @@ impl Plan {
                     "OpenCode changed. Return to Connection and scan again."
                 );
                 let cli = found.cli.context("Missing OpenCode")?;
-                let base = found.running.context("Open OpenCode and scan again.")?;
-                local_opencode::verify_running(&cli, &base).await?;
+                let base = match found.running {
+                    Some(base) => {
+                        local_opencode::verify_running(&cli, &base).await?;
+                        base
+                    }
+                    None => local_opencode::start(&cli).await?,
+                };
                 local_opencode::pair(&cli, &base).await?
             }
             Connection::Link(link) => kova_opencode::redeem_and_verify(link).await?,
@@ -465,6 +671,75 @@ fn private_failure_details_are_never_shown() {
     };
     let text = explain(&err.into(), "Connecting OpenCode.");
     assert!(text.contains("401") && !text.contains("private"));
+}
+
+#[tokio::test]
+async fn closed_local_start_is_explicit_and_does_not_run_the_cli() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let marker = tmp.path().join("ran");
+    let cli = tmp.path().join(if cfg!(windows) {
+        "opencode-cli.exe"
+    } else {
+        "opencode-cli"
+    });
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::write(
+            &cli,
+            format!("#!/bin/sh\ntouch '{}'\n", marker.display()),
+        )?;
+        std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755))?;
+    }
+    #[cfg(not(unix))]
+    std::fs::write(&cli, b"not run")?;
+    let local = local_opencode::Local {
+        cli: Some(cli.clone()),
+        configured: true,
+        running: None,
+        incompatible: false,
+        version: Some("2.6.0".into()),
+    };
+    let paths = KovaPaths {
+        config_dir: tmp.path().join("config"),
+        state_dir: tmp.path().join("state"),
+        data_dir: tmp.path().join("data"),
+        runtime_dir: tmp.path().join("runtime"),
+    };
+    let mut cfg = KovaConfig::default();
+    cfg.dictation.mode = Mode::Assistant;
+    cfg.output_mode = kova_core::OutputMode::ChatOnly;
+    let detail = probe(&Connection::Local(local.clone()), &cfg, &paths)
+        .await
+        .map_err(anyhow::Error::msg)?;
+    assert!(detail.contains("start it"));
+    assert!(!marker.exists());
+    let running = local_opencode::Local {
+        running: Some("http://127.0.0.1:1".into()),
+        ..local.clone()
+    };
+    assert!(probe(&Connection::Local(running), &cfg, &paths).await.is_err());
+    assert!(!marker.exists());
+    let mut plan = Plan {
+        cancelled: Default::default(),
+        fresh: false,
+        original: cfg.clone(),
+        config: cfg,
+        connection: Connection::Local(local.clone()),
+        accepted: true,
+    };
+    assert!(plan.validate().is_ok());
+    plan.connection = Connection::Local(local_opencode::Local {
+        incompatible: true,
+        ..local.clone()
+    });
+    assert!(plan.validate().is_err());
+    plan.connection = Connection::Local(local_opencode::Local {
+        cli: None,
+        ..local
+    });
+    assert!(plan.validate().is_err());
+    Ok(())
 }
 
 #[cfg(target_os = "linux")]
@@ -598,7 +873,7 @@ fn setup_consent_and_dictation_downloads() {
             .iter()
             .map(|x| x.id)
             .collect::<Vec<_>>(),
-        ["silero_vad", plan.config.voice.stt_model.id(), "kws"]
+        ["silero_vad", plan.config.voice.stt_model.effective().id(), "kws"]
     );
     plan.config.dictation.mode = Mode::Assistant;
     assert!(plan.validate().is_err());
@@ -617,7 +892,17 @@ fn install_downloads_new_transcription_models_and_explains_failures() {
             .into_iter()
             .map(|spec| spec.id)
             .collect::<Vec<_>>();
-        assert_eq!(ids, ["silero_vad", model.id(), "kws"]);
+        assert_eq!(ids, ["silero_vad", model.effective().id(), "kws"]);
+        assert_eq!(config.voice.stt_model, model);
+    }
+    if let Some(unavailable) = SttModel::ALL.into_iter().find(|model| !model.available()) {
+        config.voice.stt_model = unavailable;
+        let ids = models(&config)
+            .into_iter()
+            .map(|spec| spec.id)
+            .collect::<Vec<_>>();
+        assert_eq!(ids, ["silero_vad", SttModel::Sherpa.id(), "kws"]);
+        assert_eq!(config.voice.stt_model, unavailable);
     }
     for label in ["Parakeet Unified English", "Nemotron 3.5 ASR"] {
         let err = anyhow::anyhow!("{label} failed: private network details");
@@ -642,40 +927,126 @@ pub async fn snapshot(paths: &KovaPaths) -> Result<RuntimeSnapshot> {
     }
 }
 
-fn wipe_personal(paths: &KovaPaths) -> Result<()> {
-    for path in [
-        paths.tokens_dir(),
-        paths.media_cache_dir(),
-        paths.data_dir.join("managed"),
-        paths.data_dir.join("voices"),
-        paths.default_dataset_dir(),
-    ] {
-        if path.try_exists()? {
-            ensure!(
-                path.symlink_metadata()?.is_dir(),
-                "Check local data folders for links."
-            );
-            fs::remove_dir_all(path)?;
+pub(crate) fn linked(meta: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        meta.file_attributes() & 0x400 != 0
+    }
+    #[cfg(unix)]
+    meta.is_symlink()
+}
+
+// Never interpret a redirected path as permission to erase what it points at.
+pub(crate) fn inspect(path: &Path) -> Result<Option<fs::Metadata>> {
+    ensure!(
+        path.is_absolute()
+            && !path
+                .components()
+                .any(|c| c == Component::ParentDir),
+        "Invalid local data path: {}",
+        path.display()
+    );
+    for ancestor in path.ancestors() {
+        match ancestor.symlink_metadata() {
+            Ok(meta) => ensure!(!linked(&meta), "Check the linked path: {}", ancestor.display()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => {
+                return Err(error).with_context(|| format!("Cannot inspect {}", ancestor.display()));
+            }
         }
     }
-    for path in [
-        "dictations.json",
-        "working-memory.sqlite3",
-        "managed-memory.sqlite3",
-        "working-memory.sqlite3-shm",
-        "working-memory.sqlite3-wal",
-        "managed-memory.sqlite3-shm",
-        "managed-memory.sqlite3-wal",
-        "voiceprint.json",
-        "attachments.toml",
-        "pending_handoff.json",
-    ]
-    .map(|file| paths.state_dir.join(file))
-    .into_iter()
-    .chain([paths.chat_log()])
-    {
-        if path.try_exists()? {
-            fs::remove_file(path)?;
+    Ok(Some(path.symlink_metadata()?))
+}
+
+const PRIVATE_STATE_FILES: &[&str] = &[
+    "dictations.json",
+    "voiceprint.json",
+    "worker-turns-v1.json",
+    "attachments.toml",
+    "pending_handoff.json",
+    "pending_handoff.tmp",
+];
+const PRIVATE_MEMORY_DBS: &[&str] = &["working-memory.sqlite3", "managed-memory.sqlite3"];
+const PRIVATE_MEMORY_SUFFIXES: &[&str] = &["", "-wal", "-shm", "-journal"];
+const PRIVATE_STATE_TREES: &[&str] = &["tokens", "media", "wake-replay", "support"];
+const PRIVATE_DATA_TREES: &[&str] = &["voices", "datasets"];
+const MANAGED_STATE_DIRS: &[&str] = &["home", "tmp", "config", "data", "cache", "state", "runtime"];
+
+/// Kova-owned personal data. Assistant workspaces and the installed runtime are
+/// intentionally absent so user files, skills and settings survive.
+pub(crate) fn private_inventory(paths: &KovaPaths) -> Result<Vec<(PathBuf, bool)>> {
+    let mut targets = Vec::new();
+    let mut file = |path: PathBuf| targets.push((path, false));
+    file(paths.chat_log());
+    for name in PRIVATE_STATE_FILES {
+        file(paths.state_dir.join(name));
+    }
+    for db in PRIVATE_MEMORY_DBS {
+        for suffix in PRIVATE_MEMORY_SUFFIXES {
+            file(paths.state_dir.join(format!("{db}{suffix}")));
+        }
+    }
+    if inspect(&paths.state_dir)?.is_some_and(|meta| meta.is_dir()) {
+        let mut pending = Vec::new();
+        for entry in fs::read_dir(&paths.state_dir)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if name
+                .strip_prefix("attachments.")
+                .and_then(|name| name.strip_suffix(".tmp"))
+                .is_some_and(|pid| !pid.is_empty() && pid.bytes().all(|b| b.is_ascii_digit()))
+            {
+                pending.push(entry.path());
+            }
+        }
+        pending.sort();
+        for path in pending {
+            file(path);
+        }
+    }
+    for name in PRIVATE_STATE_TREES {
+        targets.push((paths.state_dir.join(name), true));
+    }
+    for name in PRIVATE_DATA_TREES {
+        targets.push((paths.data_dir.join(name), true));
+    }
+    // Managed OpenCode state is private, but its assistant workspace is not.
+    let managed = paths.data_dir.join("managed");
+    for name in MANAGED_STATE_DIRS {
+        targets.push((managed.join(name), true));
+    }
+    #[cfg(windows)]
+    for name in ["roaming", "local"] {
+        targets.push((managed.join(name), true));
+    }
+    Ok(targets)
+}
+
+fn check_erase_target(path: &Path, tree: bool) -> Result<bool> {
+    let Some(meta) = inspect(path)? else {
+        return Ok(false);
+    };
+    ensure!(
+        if tree { meta.is_dir() } else { meta.is_file() },
+        "Unexpected file type: {}",
+        path.display()
+    );
+    Ok(true)
+}
+
+fn wipe_personal(paths: &KovaPaths) -> Result<()> {
+    let targets = private_inventory(paths)?;
+    // Refuse redirected targets before removing anything, then recheck each
+    // target immediately before deletion.
+    for (path, tree) in &targets {
+        check_erase_target(path, *tree)?;
+    }
+    for (path, tree) in targets {
+        if check_erase_target(&path, tree)? {
+            if tree { fs::remove_dir_all(&path) } else { fs::remove_file(&path) }
+                .with_context(|| format!("Could not erase {}", path.display()))?;
         }
     }
     Ok(())
@@ -711,6 +1082,181 @@ fn portable_setup_relocates_and_wipes_only_local_data() -> Result<()> {
     wipe_personal(&paths)?;
     assert!(!paths.chat_log().exists() && !paths.tokens_dir().exists());
     assert!(paths.config_file().exists() && tmp.path().join("external").exists());
+    Ok(())
+}
+
+#[test]
+fn setup_erase_uses_shared_inventory_and_preserves_workspaces() -> Result<()> {
+    fn write(path: &Path, body: &str) -> Result<()> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::write(path, body)?;
+        Ok(())
+    }
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    let paths = KovaPaths {
+        config_dir: root.join("config"),
+        data_dir: root.join("data"),
+        state_dir: root.join("state"),
+        runtime_dir: root.join("run"),
+    };
+    let mut removed = vec![paths.chat_log()];
+    for name in [
+        "dictations.json",
+        "voiceprint.json",
+        "worker-turns-v1.json",
+        "attachments.toml",
+        "pending_handoff.json",
+        "pending_handoff.tmp",
+        "attachments.123.tmp",
+    ] {
+        removed.push(paths.state_dir.join(name));
+    }
+    for db in ["working-memory.sqlite3", "managed-memory.sqlite3"] {
+        for suffix in ["", "-wal", "-shm", "-journal"] {
+            removed.push(paths.state_dir.join(format!("{db}{suffix}")));
+        }
+    }
+    for name in [
+        "tokens/opencode-1.token",
+        "media/image.png",
+        "wake-replay/1.wav",
+        "support/1/.kova-support-session",
+        "support/1/wake-replay/1.wav",
+    ] {
+        removed.push(paths.state_dir.join(name));
+    }
+    for name in [
+        "voices/voice.bin",
+        "datasets/day.parquet",
+        "managed/config/opencode/opencode.json",
+        "managed/data/opencode/opencode.db",
+        "managed/state/opencode/state.json",
+    ] {
+        removed.push(paths.data_dir.join(name));
+    }
+    for path in &removed {
+        write(path, "private")?;
+    }
+    let assistant_config = paths.data_dir.join("assistant/opencode.json");
+    let managed_config = paths.data_dir.join("managed/assistant/opencode.json");
+    write(&assistant_config, "edited assistant config")?;
+    write(&managed_config, "edited managed config")?;
+    let kept = [
+        paths.config_file(),
+        paths.state_dir.join("attachments.notes.tmp"),
+        paths.state_dir.join("backups/settings-a1b2c3.zip"),
+        paths.state_dir.join("backups/Kova-backup.zip"),
+        paths.data_dir.join("models/model.bin"),
+        paths
+            .data_dir
+            .join("runtime/opencode/versions/2.6.0/opencode"),
+        assistant_config.clone(),
+        paths
+            .data_dir
+            .join("assistant/.opencode/skills/kova-projects/SKILL.md"),
+        paths
+            .data_dir
+            .join("assistant/.opencode/skills/kova-projects/user-note.txt"),
+        paths
+            .data_dir
+            .join("assistant/.opencode/skills/personal/my-skill/SKILL.md"),
+        managed_config.clone(),
+        paths
+            .data_dir
+            .join("managed/assistant/.opencode/skills/kova-projects/user-note.txt"),
+        paths
+            .data_dir
+            .join("managed/assistant/.opencode/skills/personal/managed-skill/SKILL.md"),
+        root.join("Projects/external/README.md"),
+        root.join("shared-opencode/opencode.json"),
+    ];
+    for path in &kept {
+        if path != &assistant_config && path != &managed_config {
+            write(path, "keep")?;
+        }
+    }
+    let inventory = private_inventory(&paths)?;
+    for required in [
+        "worker-turns-v1.json",
+        "wake-replay",
+        "support",
+        "managed/config",
+        "managed/data",
+    ] {
+        assert!(
+            inventory
+                .iter()
+                .any(|(path, _)| path.ends_with(Path::new(required))),
+            "missing shared inventory entry: {required}"
+        );
+    }
+    for preserved in ["assistant", "managed/assistant", "runtime/opencode"] {
+        assert!(
+            !inventory
+                .iter()
+                .any(|(path, _)| path.ends_with(Path::new(preserved))),
+            "preserved path should not be in the erase inventory: {preserved}"
+        );
+    }
+    wipe_personal(&paths)?;
+    for path in &removed {
+        assert!(!path.exists(), "private data remained: {}", path.display());
+    }
+    for path in &kept {
+        assert!(path.exists(), "preserved data was removed: {}", path.display());
+    }
+    assert_eq!(
+        fs::read_to_string(&assistant_config)?,
+        "edited assistant config"
+    );
+    assert_eq!(fs::read_to_string(&managed_config)?, "edited managed config");
+    assert!(paths.data_dir.join("assistant").is_dir());
+    assert!(paths.data_dir.join("managed/assistant").is_dir());
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn setup_erase_rejects_redirected_targets_and_unlinks_descendants() -> Result<()> {
+    fn write(path: &Path, body: &str) -> Result<()> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::write(path, body)?;
+        Ok(())
+    }
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    let paths = KovaPaths {
+        config_dir: root.join("config"),
+        data_dir: root.join("data"),
+        state_dir: root.join("state"),
+        runtime_dir: root.join("run"),
+    };
+    let outside = root.join("outside");
+    write(&outside.join("keep.txt"), "outside")?;
+    fs::create_dir_all(paths.state_dir.join("tokens"))?;
+    std::os::unix::fs::symlink(outside.join("keep.txt"), paths.state_dir.join("tokens/link"))?;
+    wipe_personal(&paths)?;
+    assert!(outside.join("keep.txt").is_file());
+    assert!(
+        paths
+            .state_dir
+            .join("tokens/link")
+            .symlink_metadata()
+            .is_err()
+    );
+
+    fs::create_dir_all(&paths.state_dir)?;
+    std::os::unix::fs::symlink(&outside, paths.state_dir.join("support"))?;
+    write(&paths.chat_log(), "not erased on failed preflight")?;
+    assert!(wipe_personal(&paths).is_err());
+    assert!(paths.chat_log().exists());
+    assert!(outside.join("keep.txt").is_file());
+    assert!(paths.state_dir.join("support").symlink_metadata().is_ok());
     Ok(())
 }
 
@@ -921,28 +1467,8 @@ pub async fn install(
             crate::daemon::replace_chat_log(&destination.chat_log(), &entries)?;
         }
         report("Starting Kova. If startup fails, try running only while open.");
-        #[cfg(target_os = "linux")]
-        {
-            let foreground = plan.config.panel.foreground_only;
-            let p = destination;
-            tokio::task::spawn_blocking(move || {
-                if foreground {
-                    if !p.is_portable() && service::is_enabled() {
-                        service::set_enabled(false)?;
-                    }
-                    service::start_foreground(&p)
-                } else {
-                    service::set_enabled(true)?;
-                    service::start_service(&p)
-                }
-            })
-            .await??;
-        }
-        #[cfg(windows)]
-        {
-            let p = destination;
-            tokio::task::spawn_blocking(move || service::start_foreground(&p)).await??;
-        }
+        let p = destination;
+        tokio::task::spawn_blocking(move || service::start_foreground(&p)).await??;
     }
     report("Checking the microphone, speech models and selected connections.");
     let deadline = tokio::time::Instant::now() + Duration::from_secs(60);

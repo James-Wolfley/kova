@@ -5,6 +5,7 @@ import base64
 import hashlib
 import io
 import json
+import re
 import runpy
 import subprocess
 import tarfile
@@ -15,6 +16,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import release as r
+import linux_abi
 
 
 class ReleaseTests(unittest.TestCase):
@@ -66,9 +68,14 @@ class ReleaseTests(unittest.TestCase):
         self.mpl = r.mpl_files("v1.2.3")
         archive, notice, sums = [self.root / f for f in self.mpl]
         archive.parent.mkdir(parents=True)
-        self.access = f"{r.DOWNLOAD}/v1.2.3/{archive.name}\n"
+        self.access = f"{r.SOURCE}/v1.2.3/docs/third-party/{archive.name}\n"
         notice.write_text(self.access)
         self.enterContext(patch.object(r, "MPL_TREE", self.sources()))
+        r.git("add", "docs/third-party")
+        r.git("-c", "user.email=test@example.org", "-c", "user.name=Test",
+              "-c", "commit.gpgsign=false", "commit", "-qm", "source archive")
+        r.git("branch", "-f", "main", "HEAD")
+        self.args.verified_commit = r.git("rev-parse", "HEAD")
         self.notices.write_text("Linux license texts\n" + self.access)
         subprocess.run(["cc", "-x", "c", "-", "-o", self.binary], text=True, check=True,
                        input=f'#include <stdio.h>\nconst char pin[]="{self.pin}";\n'
@@ -92,6 +99,10 @@ class ReleaseTests(unittest.TestCase):
                 info = tarfile.TarInfo(f"kova-mpl-sources-v1.2.3/{name}")
                 info.size = len(data)
                 tar.addfile(info, io.BytesIO(data))
+        tracked = self.root / "docs/third-party" / archive.name
+        tracked.parent.mkdir(parents=True, exist_ok=True)
+        if not tracked.exists():
+            tracked.write_bytes(archive.read_bytes())
         sums.write_text("".join(f"{r.digest(p)}  {p.name}\n" for p in (archive, notice)))
         return hashlib.sha256(line).hexdigest()
 
@@ -168,6 +179,15 @@ class ReleaseTests(unittest.TestCase):
             runpy.run_path(str(Path(__file__).with_name("release-manifest.py")), run_name="__main__")
         sign.assert_not_called()
 
+    def test_reject_incompatible_linux_before_execution(self):
+        with patch.object(r, "check_linux_version_requirements", side_effect=ValueError("GLIBC_2.36")), \
+                patch.object(r, "linux_version") as run, patch.object(r, "sign") as sign:
+            with self.assertRaisesRegex(ValueError, "GLIBC_2.36"):
+                r.stage(self.args)
+            run.assert_not_called()
+            sign.assert_not_called()
+            self.assertFalse(self.out.exists())
+
     def test_stage(self):
         def imports(file):
             if file.name != "kova.exe":
@@ -179,7 +199,7 @@ class ReleaseTests(unittest.TestCase):
         self.assertEqual({p.name for p in self.out.iterdir()}, {
             "kova-linux-x64", "kova-linux-x86_64.json",
             "kova-windows-x64.exe", "kova-windows-x64.zip",
-            "kova-windows-x86_64-vulkan.json", self.mpl[0].name,
+            "kova-windows-x86_64-vulkan.json",
         })
         self.assertEqual((self.out / "kova-windows-x64.exe").read_bytes(),
                          (self.root / r.WINDOWS_EXE).read_bytes())
@@ -360,6 +380,67 @@ class ReleaseTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, error):
                 r.stage(self.args)
             self.assertFalse(self.out.exists())
+
+
+class VersionNeedsTests(unittest.TestCase):
+    def fixture(self, *names):
+        entries = "".join(
+            f"  0x{16 * (i + 1):04x}:   Name: {name}  Flags: none  Version: {i + 2}\n"
+            for i, name in enumerate(names)
+        )
+        return (
+            "Version needs section '.gnu.version_r' contains 1 entry:\n"
+            " Addr: 0x0  Offset: 0x0  Link: 1 (.dynstr)\n"
+            f"  000000: Version: 1  File: libc.so.6  Cnt: {len(names)}\n" + entries
+        )
+
+    def test_elf_version_limits(self):
+        for name in (
+            "GLIBC_2.2.5", "GLIBC_2.9", "GLIBC_2.35", "GLIBC_2.35.0",
+            "GLIBCXX_3.4.9", "GLIBCXX_3.4.30", "GLIBCXX_3.4.30.0",
+            "CXXABI_1.3.9", "CXXABI_1.3.13", "GCC_3.0",
+        ):
+            linux_abi.check_elf_version_requirements(self.fixture("GLIBC_2.2.5", name))
+        for name in (
+            "GLIBC_2.36", "GLIBC_2.100", "GLIBC_2.35.1",
+            "GLIBCXX_3.4.31", "GLIBCXX_3.4.100", "GLIBCXX_3.5",
+            "CXXABI_1.3.14", "CXXABI_1.4",
+        ):
+            with self.assertRaisesRegex(ValueError, re.escape(name)):
+                linux_abi.check_elf_version_requirements(self.fixture("GLIBC_2.2.5", name))
+
+    def test_elf_version_requirements_required(self):
+        for output in (
+            "",
+            "There are no version sections in this file.\n",
+            "Version needs section '.gnu.version_r' contains 0 entries:\n",
+            self.fixture("GCC_3.0"),
+        ):
+            with self.assertRaisesRegex(ValueError, "Missing ELF version requirements"):
+                linux_abi.check_elf_version_requirements(output)
+        malformed = self.fixture("GLIBC_2.2.5").replace("Flags: none", "Flags none")
+        for output in (
+            malformed,
+            self.fixture("GLIBC_2.35", "GLIBC_2.36").rsplit("\n", 2)[0],
+            self.fixture("GLIBC_PRIVATE"),
+            self.fixture("GLIBC_ABI_DT_RELR"),
+            self.fixture("GLIBC_2.x"),
+        ):
+            with self.assertRaisesRegex(ValueError, "Unreadable ELF version requirements"):
+                linux_abi.check_elf_version_requirements(output)
+
+    def test_linux_version_requirements_command(self):
+        with patch.object(linux_abi.subprocess, "check_output", side_effect=OSError("missing")) as run:
+            with self.assertRaisesRegex(ValueError, "Unreadable ELF version requirements: binary"):
+                linux_abi.check_linux_version_requirements(Path("binary"))
+            self.assertEqual(run.call_args.args[0][0], "readelf")
+        with patch.object(linux_abi.subprocess, "check_output", return_value=self.fixture("GLIBC_2.35")) as run:
+            linux_abi.check_linux_version_requirements(Path("binary"))
+            self.assertEqual(run.call_args.args[0][:3], ["readelf", "--version-info", "--wide"])
+        with patch.object(linux_abi.subprocess, "check_output",
+                          side_effect=subprocess.CalledProcessError(1, "readelf")):
+            with self.assertRaisesRegex(ValueError, "Unreadable ELF version requirements"):
+                linux_abi.check_linux_version_requirements(Path("binary"))
 
 
 if __name__ == "__main__":

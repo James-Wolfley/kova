@@ -340,6 +340,12 @@ pub struct ChatTurn {
 /// Complete immutable snapshot shared between the daemon, UI, tray, and `kova ctl`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct RuntimeSnapshot {
+    #[serde(default)]
+    pub support_session: u64,
+    #[serde(default)]
+    pub support_active: bool,
+    #[serde(default)]
+    pub support_saving: bool,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub assistant_preview: String,
     #[serde(default)]
@@ -349,6 +355,8 @@ pub struct RuntimeSnapshot {
     #[serde(default)]
     pub timings: Timings,
     pub config: KovaConfig,
+    #[serde(default)]
+    pub lifetime_restart_pending: bool,
     pub phase: VoicePhase,
     pub listening: bool,
     pub muted: bool,
@@ -441,20 +449,59 @@ fn monkey_persona_reaches_chat_and_spoken_turns() {
 }
 
 #[test]
-fn brain_role_stays_in_the_first_header_line() {
+fn session_settings_do_not_grant_another_turn_access() {
     let mut s = RuntimeSnapshot::default();
     for mode in [OutputMode::ChatOnly, OutputMode::VoiceOnly, OutputMode::Both] {
         s.config.output_mode = mode;
         let header = s.context_header();
-        assert_eq!(header.lines().count(), 1);
+        s.turn_allow_screen = !s.turn_allow_screen;
+        s.turn_allow_clipboard = !s.turn_allow_clipboard;
+        assert_eq!(header, s.context_header());
         assert!(header.contains("start_project"));
         assert!(header.contains("dispatch_task"));
         assert!(!header.contains("Delegate"));
         assert!(header.contains("short standalone tasks"));
+        assert!(header.contains("[Delivery:"));
+        assert_eq!(header.contains("audio-only summary"), mode == OutputMode::Both);
+    }
+}
+
+#[test]
+fn wake_standby_is_distinct_from_an_active_response() {
+    let mut s = RuntimeSnapshot::default();
+    s.phase = VoicePhase::Listening;
+    for mode in [ListeningMode::WakeWord, ListeningMode::WakeWordFollowUp] {
+        s.config.ambient.mode = mode;
+        assert_eq!(s.status_label(), "Waiting for wake word");
+    }
+    s.config.ambient.mode = ListeningMode::AmbientLive;
+    assert_eq!(s.status_label(), "Listening");
+    s.brain_pending = true;
+    assert_eq!(s.status_label(), "Thinking");
+    for phase in [VoicePhase::Speaking, VoicePhase::Capturing, VoicePhase::Muted, VoicePhase::Paused] {
+        s.phase = phase;
+        assert_eq!(s.status_label(), phase.label());
     }
 }
 
 impl RuntimeSnapshot {
+    // Playback may drain before the Brain finishes. Keep the raw microphone
+    // phase for control logic, but don't present that gap as ready for input.
+    pub fn status_phase(&self) -> VoicePhase {
+        if self.phase == VoicePhase::Listening && self.brain_pending {
+            VoicePhase::Thinking
+        } else {
+            self.phase
+        }
+    }
+
+    pub fn status_label(&self) -> &'static str {
+        match self.status_phase() {
+            VoicePhase::Listening if !self.config.ambient.mode.is_ambient() => "Waiting for wake word",
+            phase => phase.label(),
+        }
+    }
+
     pub fn live_message(&self) -> Option<&str> {
         (self.config.dictation.live_text
             && self.config.dictation.mode != crate::dictation::Mode::Dictation
@@ -464,7 +511,7 @@ impl RuntimeSnapshot {
             .then_some(&self.assistant_preview)
     }
 
-    /// Compact 1-line context header injected before every voice transcript sent to OpenCode.
+    /// Persistent Brain guidance. Do not include permissions granted for one turn.
     pub fn context_header(&self) -> String {
         let t = &self.config.target;
         let conn = t
@@ -496,27 +543,20 @@ impl RuntimeSnapshot {
             .persona
             .header_summary(&self.config.tts.custom_persona);
         let output_mode = self.config.output_mode.as_str();
-        let screen_ok = if !self.config.ambient.allow_screen_capture {
-            "off"
-        } else if self.turn_allow_screen {
-            "allowed"
-        } else {
-            "denied_this_turn"
-        };
-        let clip_ok = if !self.config.ambient.allow_clipboard_context {
-            "off"
-        } else if self.turn_allow_clipboard {
-            "allowed"
-        } else {
-            "denied_this_turn"
-        };
+        let screen_ok = self.config.ambient.allow_screen_capture.header();
+        let clip_ok = self.config.ambient.allow_clipboard_context.header();
         let session = t.session_id.as_deref().unwrap_or("none");
         let mut header = format!(
             "[OutputMode: {output_mode}] [Target: {conn} | {project} | {agent} | {model}] [SessionPolicy: {policy}] [DefaultSession: {session}] [ScreenCapture: {screen_ok}] [Clipboard: {clip_ok}]"
         );
         // Existing conversations and adopted agents may still have older instructions.
-        // Keep the header on one line for chat turn correlation.
+        header.push_str(" For only_when_asked, use a source only when listed in this message's [Kova turn: ...] marker. Never reuse earlier grants.");
         header.push_str(" [Brain role: Do simple short standalone tasks yourself. For projects use ONLY Kova tools. Load kova-projects when available. New project: start_project with the requested lead model. Omit prompt unless the user gave a task. Existing project: dispatch_task or send_to_session. Relay only the user's request. Leave Git, setup and implementation to the project. Never run shell, edit files or launch subagents for projects. Report the tool result or blocker promptly and stop.]");
+        header.push_str(match self.config.output_mode {
+            OutputMode::Both => " [Delivery: reply once to Chat, then speak a short audio-only summary once. No progress speech. Text-only request: reply only. Retry only missing channels. To clarify, use ask_question alone.]",
+            OutputMode::VoiceOnly => " [Delivery: speak once, audio only. No progress speech. For text-only requests use reply instead. To clarify, use ask_question alone.]",
+            OutputMode::ChatOnly => " [Delivery: reply once to Chat. Never speak. To clarify, use ask_question alone.]",
+        });
         header.push_str(&format!(" [Persona: {persona}]"));
         if self.config.output_mode != OutputMode::ChatOnly {
             header.push_str(&format!(
@@ -531,6 +571,12 @@ impl RuntimeSnapshot {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum ControlRequest {
+    DiagnosticReport,
+    PanelLogs,
+    SupportRecording { start: bool },
+    DeleteRecording { session: u64 },
+    SupportReport { session: u64 },
+    AudioLevels,
     ArmSetupCompletion,
     FinishSetup,
     ManagedBrain { action: String, source: Option<String> },
@@ -641,12 +687,18 @@ pub enum ControlRequest {
     SetRemoteTtsApiKey {
         api_key: String,
     },
+    /// Stop the daemon for maintenance without closing connected windows.
     Quit,
+    /// Deliberate Quit from the tray, panel or CLI.
+    UserQuit,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ControlResponse {
+    /// Final subscription event, never inferred from a lost connection.
+    UserQuit,
+    AudioLevels { input: f32, output: f32 },
     Dictations { entries: Vec<crate::dictation::Entry> },
     Provider {
         reply: crate::providers::Reply,

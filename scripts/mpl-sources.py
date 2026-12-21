@@ -16,7 +16,7 @@ ROOT = Path(__file__).resolve().parents[1]
 ORT = "33ca9628233dc8f002435e868d4c2e9f82766ca1"
 EIGEN = "1d8b82b0740839c0de7f1242a3585e3390ff5f33"
 RAW = f"https://raw.githubusercontent.com/microsoft/onnxruntime/{ORT}"
-DOWNLOAD = "https://github.com/James-Wolfley/kova/releases/download"
+DOWNLOAD = "https://raw.githubusercontent.com/James-Wolfley/kova/refs/tags"
 PATCHES = ("s390x-build.patch", "s390x-build-werror.patch")
 INPUTS = {
     "option-ext-0.2.0.crate": (
@@ -101,7 +101,7 @@ def notice(tag, archive):
     return f"""Kova {tag} | Mozilla Public License 2.0 source access
 
 Download the covered source, including changes, free of charge:
-{DOWNLOAD}/{tag}/{archive}
+{DOWNLOAD}/{tag}/docs/third-party/{archive}
 
 The MPL-covered files are available under the Mozilla Public License 2.0.
 The license follows below and is also at https://www.mozilla.org/MPL/2.0/

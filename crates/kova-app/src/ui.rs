@@ -30,6 +30,7 @@ mod icons;
 mod library;
 mod memory;
 mod panel;
+pub(crate) use panel::setting_directions;
 mod recommendations;
 #[cfg(windows)]
 pub(crate) fn initial_windows_voice() -> TtsBackendKind {
@@ -40,11 +41,14 @@ mod speed_test;
 mod system;
 mod tasks;
 mod turns;
+mod message;
+pub(crate) use message::Message;
 mod uninstall;
 use crate::voice_preview;
 #[cfg(any(target_os = "linux", windows))]
 mod update_page;
 mod providers;
+mod quit;
 mod onboarding;
 mod greetings;
 use library::*;
@@ -62,7 +66,10 @@ pub struct UiState {
     pub connected_to_daemon: bool,
     pub notice: Option<(String, bool)>,
     cmd_tx: Option<std_mpsc::Sender<UiCommand>>,
+    meter_enabled: Option<tokio::sync::watch::Sender<bool>>,
+    peaks: (f32, f32),
     ui_handle: Option<rune::AppHandle<UiState>>,
+    opening_installed_panel: bool,
 
     // Text inputs
     panel: Panel,
@@ -126,6 +133,8 @@ pub struct UiState {
     pub general_chat_width_dd: SelectState,
     pub overlay_monitor_dd: SelectState,
     pub overlay_corner_dd: SelectState,
+    pub screen_access_dd: SelectState,
+    pub clipboard_access_dd: SelectState,
 
     pub target_server_dd: SelectState,
     pub target_project_dd: ComboboxState,
@@ -201,7 +210,10 @@ impl Default for UiState {
             connected_to_daemon: false,
             notice: None,
             cmd_tx: None,
+            meter_enabled: None,
+            peaks: (0., 0.),
             ui_handle: None,
+            opening_installed_panel: false,
             panel: Panel::default(),
             setup: Default::default(),
             dictations: Vec::new(),
@@ -259,6 +271,8 @@ impl Default for UiState {
             general_chat_width_dd: SelectState::default(),
             overlay_monitor_dd: SelectState::default(),
             overlay_corner_dd: SelectState::default(),
+            screen_access_dd: SelectState::default(),
+            clipboard_access_dd: SelectState::default(),
 
             target_server_dd: SelectState::default(),
             target_project_dd: ComboboxState::default(),
@@ -469,6 +483,26 @@ impl UiState {
         self.panel.sync(&snap, !self.connected_to_daemon && self.panel.wizard.is_none());
         if self.panel.wizard == Some(6) && !snap.config.panel.setup_pending {
             self.panel.wizard = None;
+            // Both the Finish button and spoken completion arrive here.
+            if let Some(handle) = self.ui_handle.clone() {
+                self.opening_installed_panel = true;
+                let foreground = snap.config.panel.foreground_only;
+                std::thread::spawn(move || {
+                    let result = crate::install::launch_installed_panel(foreground);
+                    if matches!(result, Ok(true)) {
+                        std::process::exit(0);
+                    }
+                    handle.update(move |s, _| {
+                        s.opening_installed_panel = false;
+                        if let Err(error) = result {
+                            s.notice = Some((
+                                format!("Setup saved your settings. {error} If Kova didn't open, close setup and start the installed app."),
+                                true,
+                            ));
+                        }
+                    });
+                });
+            }
             self.page = if snap.config.dictation.mode == kova_core::dictation::Mode::Dictation {
                 NavPage::Dictation
             } else { NavPage::General };
@@ -667,6 +701,7 @@ fn run_window(paths: KovaPaths, compact_chat: bool) {
 
     let cmd_tx_init = cmd_tx.clone();
     let mut cmd_rx_slot = Some(cmd_rx);
+    let (meter_tx, meter_rx) = tokio::sync::watch::channel(false);
     let (draft, gate) = onboarding::prepare(&paths);
     app.init(move || {
     let mut state = UiState {
@@ -681,6 +716,7 @@ fn run_window(paths: KovaPaths, compact_chat: bool) {
             ..Default::default()
         },
         cmd_tx: Some(cmd_tx_init),
+        meter_enabled: Some(meter_tx),
         ui_handle: Some(img_handle.clone()),
         image_cache: Arc::new(ImageCache::new(Arc::new(move || {
             img_handle.update(|_, _| {});
@@ -696,8 +732,12 @@ fn run_window(paths: KovaPaths, compact_chat: bool) {
         let Some(cmd_rx) = cmd_rx_slot.take() else {
             return;
         };
+        if gate.is_none() && !compact_chat {
+            crate::install::panel_ready(&paths);
+        }
         let handle = handle.clone();
         let paths = paths.clone();
+        let meters = meter_rx.clone();
         let gate = gate.clone();
         std::thread::Builder::new()
             .name("kova-ui-bridge".into())
@@ -712,11 +752,52 @@ fn run_window(paths: KovaPaths, compact_chat: bool) {
                     .build()
                     .expect("tokio runtime for UI bridge");
                 let paths = KovaPaths::resolve();
+                rt.spawn(audio_meters(paths.clone(), handle.clone(), meters));
                 rt.block_on(run_ui_bridge(paths, handle, cmd_rx));
             })
             .ok();
     })
     .run();
+}
+
+// Only request scalar peaks while Audio devices is visible. Keep the high-rate
+// stream separate from snapshots (which also contain chat and settings).
+async fn audio_meters(
+    paths: KovaPaths,
+    handle: rune::AppHandle<UiState>,
+    mut enabled: tokio::sync::watch::Receiver<bool>,
+) {
+    let Ok(mut request) = serde_json::to_vec(&ControlRequest::AudioLevels) else { return };
+    request.push(b'\n');
+    while enabled.wait_for(|on| *on).await.is_ok() {
+        if let Ok(stream) = crate::ipc::connect(&paths.control_socket()).await {
+            let mut reader = BufReader::new(stream);
+            let mut line = String::new();
+            let mut first = true;
+            while *enabled.borrow() {
+                line.clear();
+                let read = async {
+                    reader.get_mut().write_all(&request).await.ok()?;
+                    reader.read_line(&mut line).await.ok()?;
+                    serde_json::from_str::<ControlResponse>(&line).ok()
+                };
+                let Ok(Some(ControlResponse::AudioLevels { input, output })) =
+                    tokio::time::timeout(Duration::from_secs(1), read).await else { break };
+                // Discard the initial interval, which predates opening this page.
+                if !first {
+                    handle.update(move |s, _| {
+                        if s.page == NavPage::System {
+                            s.peaks = (input.max(s.peaks.0 * 0.65), output.max(s.peaks.1 * 0.65));
+                        }
+                    });
+                }
+                first = false;
+                tokio::time::sleep(Duration::from_millis(80)).await;
+            }
+        }
+        handle.update(|s, _| s.peaks = (0., 0.));
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
 }
 
 async fn run_ui_bridge(
@@ -734,7 +815,30 @@ async fn run_ui_bridge(
                 .enable_all()
                 .build()
                 .expect("tokio runtime for UI cmds");
+            let mut preview: Option<tokio::task::JoinHandle<()>> = None;
             while let Ok((req, installed)) = cmd_rx.recv() {
+                if matches!(req, ControlRequest::SpeakTest { .. }) {
+                    if preview.as_ref().is_some_and(|task| !task.is_finished()) {
+                        continue;
+                    }
+                    // The daemon replies only once playback drains. Keep Stop, mute
+                    // and volume responsive and never restore an old snapshot here.
+                    let pending = runtime.block_on(crate::ipc::begin_request(&paths_cmd, &req));
+                    let ui = handle_cmd.clone();
+                    preview = Some(runtime.spawn(async move {
+                        let result = match pending {
+                            Ok(reply) => reply.await,
+                            Err(err) => Err(err),
+                        };
+                        let message = match result {
+                            Ok(ControlResponse::Ok { .. }) => return,
+                            Ok(ControlResponse::Error { message }) => message,
+                            _ => "Couldn't confirm voice playback. Check the Kova connection.".into(),
+                        };
+                        ui.update(move |s, _| s.notice = Some((message, true)));
+                    }));
+                    continue;
+                }
                 if matches!(req, ControlRequest::ManagedBrain { .. }) {
                     runtime.spawn(setup::dispatch(paths_cmd.clone(), handle_cmd.clone(), req));
                     continue;
@@ -747,7 +851,6 @@ async fn run_ui_bridge(
                     runtime.spawn(tasks::dispatch(paths_cmd.clone(), handle_cmd.clone(), req));
                     continue;
                 }
-                let is_quit = matches!(req, ControlRequest::Quit);
                 let saving_note = matches!(&req,ControlRequest::Memory { action:kova_core::memory::MemoryAction::Set {..} });
                 let resp = rt.block_on(crate::ipc::send_request(&paths_cmd, &req));
                 if let ControlRequest::SendTextTurn {
@@ -779,6 +882,7 @@ async fn run_ui_bridge(
                     });
                 }
                 match resp {
+                    Ok(ControlResponse::AudioLevels { .. } | ControlResponse::UserQuit) => {}
                     Ok(ControlResponse::Dictations { entries }) => {
                         handle_cmd.update(move |s, _| s.dictations = entries);
                     }
@@ -800,9 +904,6 @@ async fn run_ui_bridge(
                                 s.notice = Some((msg, false));
                             }
                         });
-                        if is_quit {
-                            std::process::exit(0);
-                        }
                     }
                     Ok(ControlResponse::Error { message }) => {
                         handle_cmd.update(move |s, _| {
@@ -838,12 +939,21 @@ async fn run_ui_bridge(
                         if n == 0 {
                             break;
                         }
-                        if let Ok(ControlResponse::Snapshot { snapshot }) =
-                            serde_json::from_str::<ControlResponse>(line.trim())
-                        {
-                            handle.update(move |s, tx| {
+                        match serde_json::from_str::<ControlResponse>(line.trim()) {
+                            Ok(ControlResponse::Snapshot { snapshot }) => handle.update(move |s, tx| {
                                 s.apply_snapshot_with_tx(*snapshot, tx);
-                            });
+                            }),
+                            Ok(ControlResponse::UserQuit) => {
+                                handle.update(|s, tx| {
+                                    if s.keep_on_quit() {
+                                        s.notice = Some(("Kova stopped. This window stayed open to protect your work.".into(), true));
+                                    } else {
+                                        tx.quit();
+                                    }
+                                });
+                                break;
+                            }
+                            _ => {}
                         }
                         line.clear();
                     }
@@ -860,6 +970,16 @@ async fn run_ui_bridge(
 const SIDEBAR_WIDTH: f32 = 221.;
 
 pub fn view(state: &UiState, cx: &mut Cx<UiState>) -> El {
+    if let Some(meters) = &state.meter_enabled {
+        let visible = state.page == NavPage::System && !state.compact_chat
+            && state.panel.wizard.is_none() && !state.draft.offline
+            && state.panel.search.text.trim().is_empty();
+        meters.send_if_modified(|old| {
+            let changed = *old != visible;
+            *old = visible;
+            changed
+        });
+    }
     let width = cx.window_size().0;
     cx.reduced_motion(state.snapshot.config.panel.reduced_motion || cx.system_reduced_motion());
     let k = &panel_kit(
@@ -870,6 +990,15 @@ pub fn view(state: &UiState, cx: &mut Cx<UiState>) -> El {
     );
     let mut overlays: Vec<El> = Vec::new();
 
+    if state.opening_installed_panel {
+        return row()
+            .w_full()
+            .h_full()
+            .justify_center()
+            .center_y()
+            .fill(k.c.bg_base)
+            .child(text("Opening Kova…").font(k.ty.ui).color(k.c.text_base));
+    }
     let window = if state.compact_chat {
         col()
             .key("root")
@@ -902,6 +1031,16 @@ pub fn view(state: &UiState, cx: &mut Cx<UiState>) -> El {
                 .border(1., k.c.border_muted),
         )
     };
+
+    let window = if state.snapshot.support_active {
+        col().w_full().h_full().child(
+            row().w_full().px(10.).center_y().gap(8.).fill(k.c.bg_base)
+                .child(text("Recording microphone diagnostics").font(k.ty.ui_medium).color(k.c.warning.icon))
+                .child(Button::new("Stop recording").on_press(|s: &mut UiState| {
+                    s.send(ControlRequest::SupportRecording { start: false })
+                }).build(k))
+        ).child(window.grow(1.).min_h(0.))
+    } else { window };
 
     // Keep feedback out of the page layout and below any open picker or dialog.
     if let Some((msg, error)) = &state.notice {
@@ -952,7 +1091,7 @@ fn detail_pane(state: &UiState, k: &Kit, overlays: &mut Vec<El>, width: f32) -> 
     let previous = HIGHLIGHT.replace(state.panel.highlight.as_ref().map(|(key, _)| key.clone()));
     inner = match state.page {
         NavPage::General => home_page(state, k, overlays, inner),
-        NavPage::Tasks => tasks_page(state, k, overlays, inner),
+        NavPage::Tasks => tasks_page(state, k, overlays, inner, width.min(1040.) - 64.),
         NavPage::System => settings_index(state, k, overlays, inner),
         NavPage::Chat => unreachable!(),
         NavPage::Overlay => overlay_page(state, k, overlays, inner),
@@ -967,7 +1106,7 @@ fn detail_pane(state: &UiState, k: &Kit, overlays: &mut Vec<El>, width: f32) -> 
         NavPage::Preferences => preferences_page(state, k, overlays, inner),
         NavPage::Brain => brain_page(state, k, overlays, inner),
         NavPage::Memory => memory::page(state, k, inner),
-        NavPage::Privacy => privacy_page(state, k, inner),
+        NavPage::Privacy => privacy_page(state, k, overlays, inner),
         NavPage::About => {
             let mut rows = Vec::new();
             for (name,desc,url) in [
@@ -1018,7 +1157,7 @@ fn detail_pane(state: &UiState, k: &Kit, overlays: &mut Vec<El>, width: f32) -> 
 // 1. Overview
 // ---------------------------------------------------------------------------
 
-fn tasks_page(state: &UiState, k: &Kit, overlays: &mut Vec<El>, mut page: El) -> El {
+fn tasks_page(state: &UiState, k: &Kit, overlays: &mut Vec<El>, mut page: El, width: f32) -> El {
     let snap = &state.snapshot;
     // Pending approvals banner
     if !snap.approvals.is_empty() {
@@ -1247,25 +1386,13 @@ fn tasks_page(state: &UiState, k: &Kit, overlays: &mut Vec<El>, mut page: El) ->
                 .color(k.c.text_muted),
         );
     } else {
-        for turn in snap.recent_turns.iter().rev().take(8) {
-            let (who, badge_v) = match turn.role {
-                TurnRole::User => ("You", BadgeVariant::Neutral),
-                TurnRole::Assistant => ("Kova", BadgeVariant::Accent),
-                TurnRole::System => ("System", BadgeVariant::Subtle),
-            };
-            turn_rows.push(
-                row()
-                    .w_full()
-                    .gap(10.0)
-                    .child(Badge::new(who).variant(badge_v).build(k))
-                    .child(
-                        text(&turn.text)
-                            .font(k.ty.ui_compact)
-                            .color(k.c.text_base)
-                            .wrap()
-                            .grow(1.0),
-                    ),
-            );
+        for turn in snap.recent_turns.iter().rev().take(8).rev() {
+            let message = Message::new(turn.role, width);
+            let body = text(&turn.text).font(k.ty.ui_compact).color(k.c.text_base).wrap().wrap_anywhere();
+            let content = col().min_w(0.).gap(4.);
+            let content = if turn.role == TurnRole::User { content.items_end() } else { content };
+            let content = content.child(message.label(k)).child(message.body(&turn.text, body));
+            turn_rows.push(message.row(format!("recent-{}", turn.timestamp_ms), content));
         }
     }
     page = page.child(section_card("Recent activity", turn_rows, k));
@@ -1314,26 +1441,58 @@ fn submit_chat_composer(s: &mut UiState, tx: &mut Tx) {
 const MODEL_LICENSES: &str =
     "https://github.com/James-Wolfley/kova/blob/main/docs/model-licenses.md";
 
+fn http_url(url: &str) -> Option<reqwest::Url> {
+    let url = reqwest::Url::parse(url.trim()).ok()?;
+    matches!(url.scheme(), "http" | "https").then_some(url)
+}
+
+fn open_http_url(url: &str) -> Option<()> {
+    let url = http_url(url)?;
+    open_http_url_with_os(url.as_str())
+}
+
 fn open_external_url(url: &str) {
-    let trimmed = url.trim();
-    if trimmed.is_empty() {
-        return;
-    }
+    let _ = open_http_url(url);
+}
+
+#[cfg(any(windows, test))]
+fn shell_execute_opened(result: isize) -> bool {
+    result > 32
+}
+
+#[cfg(windows)]
+fn open_http_url_with_os(url: &str) -> Option<()> {
+    use windows_sys::Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL};
+    let wide: Vec<u16> = url.encode_utf16().chain([0]).collect();
+    // SAFETY: wide is NUL terminated and remains live throughout the call.
+    let result = unsafe {
+        ShellExecuteW(std::ptr::null_mut(), windows_sys::w!("open"), wide.as_ptr(),
+            std::ptr::null(), std::ptr::null(), SW_SHOWNORMAL)
+    };
+    shell_execute_opened(result as isize).then_some(())
+}
+
+#[cfg(not(windows))]
+fn open_http_url_with_os(url: &str) -> Option<()> {
+    use std::process::{Command, Stdio};
     #[cfg(target_os = "linux")]
-    let _ = std::process::Command::new("xdg-open").arg(trimmed).spawn();
+    let mut command = Command::new("xdg-open");
     #[cfg(target_os = "macos")]
-    let _ = std::process::Command::new("open").arg(trimmed).spawn();
-    #[cfg(target_os = "windows")]
-    if let Ok(url) = reqwest::Url::parse(trimmed) {
-        if matches!(url.scheme(), "https" | "http") {
-            use windows_sys::Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL};
-            let wide: Vec<u16> = url.as_str().encode_utf16().chain([0]).collect();
-            // SAFETY: wide is NUL terminated and remains live throughout the call.
-            unsafe {
-                ShellExecuteW(std::ptr::null_mut(), windows_sys::w!("open"), wide.as_ptr(),
-                    std::ptr::null(), std::ptr::null(), SW_SHOWNORMAL);
-            }
-        }
+    let mut command = Command::new("open");
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    return None;
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        let mut child = command
+            .arg(url)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .ok()?;
+        std::thread::spawn(move || {
+            let _ = child.wait();
+        });
+        Some(())
     }
 }
 
@@ -1499,46 +1658,17 @@ fn render_chat_entry(
     let is_user = entry.role == TurnRole::User;
     let reverted = turn.is_some_and(|turn| turn.reverted);
     let full_md = build_entry_markdown(entry);
+    let message = Message::new(entry.role, max_content_w);
+    let key = format!("chat-entry-{}", entry.id);
+    let body = message.markdown(&full_md, format!("chat-md-{}", entry.id), img_cache, img_store, k, None);
 
     if is_user {
-        let user_max_w = (max_content_w * 0.78).max(200.0);
-        let md_style = kova_markdown_style(k, user_max_w, 1.0);
-        let cache_for_md = Arc::clone(img_cache);
-        let store_for_md = Arc::clone(img_store);
-        let body = Markdown::new(&full_md)
-            .images(move |src| resolve_chat_image(&cache_for_md, &store_for_md, src))
-            .image_frame(move |_el, frame| {
-                let (draw_w, draw_h) = if let Some([iw, ih]) = frame.image.size() {
-                    let iw = iw.max(1) as f32;
-                    let ih = ih.max(1) as f32;
-                    let scale = (user_max_w / iw).min(1.0);
-                    (iw * scale, ih * scale)
-                } else {
-                    (user_max_w, user_max_w * 0.5625)
-                };
-                el().role("image")
-                    .label(if frame.alt.is_empty() {
-                        "Image preview"
-                    } else {
-                        frame.alt
-                    })
-                    .w(draw_w)
-                    .h(draw_h)
-                    .pixels_fit(frame.image.pixels(), SurfaceFit::Fit)
-                    .radius(6.0)
-            })
-            .on_link(|_s: &mut UiState, url| open_external_url(url))
-            .render(&md_style)
-            .key(format!("chat-md-{}", entry.id))
-            .min_w(0.0);
-
         let misheard = entry.markdown.clone();
         let mut meta = row()
             .center_y()
             .flex_wrap()
             .justify_end()
-            .gap(6.0)
-            .child(text("You").font(k.ty.caption()).color(k.c.text_muted));
+            .gap(6.0);
         if reverted {
             meta = meta.child(
                 row()
@@ -1576,11 +1706,10 @@ fn render_chat_entry(
             meta = meta.child(action);
         }
         let mut user_col = col()
-            .max_w(user_max_w)
             .min_w(0.0)
             .items_end()
             .gap(4.0)
-            .child(meta)
+            .child(meta.child(message.label(k)))
             .child(body);
         if let Some(error) = turn
             .and_then(|turn| turn.error.as_deref())
@@ -1589,20 +1718,8 @@ fn render_chat_entry(
             user_col = user_col.child(user_error_notice(&entry.id, error, k));
         }
 
-        return row()
-            .key(format!("chat-entry-{}", entry.id))
-            .w_full()
-            .min_w(0.0)
-            .py(4.0)
-            .justify_end()
-            .child(user_col);
+        return message.row(key, user_col);
     }
-
-    let (role_label, role_badge) = match entry.role {
-        TurnRole::Assistant => ("Kova", BadgeVariant::Accent),
-        TurnRole::System => ("System", BadgeVariant::Subtle),
-        TurnRole::User => unreachable!(),
-    };
 
     let tool_summary = if show_tools && entry.role == TurnRole::Assistant {
         format_tool_summary(&entry.tools_used)
@@ -1634,7 +1751,7 @@ fn render_chat_entry(
                 .center_y()
                 .flex_wrap()
                 .gap(8.0)
-                .child(Badge::new(role_label).variant(role_badge).build(k))
+                .child(message.label(k))
                 .child(if let Some(ref title) = entry.title {
                     text(title.as_str())
                         .font(k.ty.ui_medium)
@@ -1667,47 +1784,7 @@ fn render_chat_entry(
         header = header.child(right_meta);
     }
 
-    let md_avail_w = max_content_w.max(200.0);
-    let md_style = kova_markdown_style(k, md_avail_w, 1.0);
-
-    let cache_for_md = Arc::clone(img_cache);
-    let store_for_md = Arc::clone(img_store);
-    let body = Markdown::new(&full_md)
-        .images(move |src| resolve_chat_image(&cache_for_md, &store_for_md, src))
-        .image_frame(move |_el, frame| {
-            let (draw_w, draw_h) = if let Some([iw, ih]) = frame.image.size() {
-                let iw = iw.max(1) as f32;
-                let ih = ih.max(1) as f32;
-                let scale = (md_avail_w / iw).min(1.0);
-                (iw * scale, ih * scale)
-            } else {
-                (md_avail_w, md_avail_w * 0.5625)
-            };
-            el().role("image")
-                .label(if frame.alt.is_empty() {
-                    "Image preview"
-                } else {
-                    frame.alt
-                })
-                .w(draw_w)
-                .h(draw_h)
-                .pixels_fit(frame.image.pixels(), SurfaceFit::Fit)
-                .radius(6.0)
-        })
-        .on_link(|_s: &mut UiState, url| open_external_url(url))
-        .render(&md_style)
-        .key(format!("chat-md-{}", entry.id))
-        .w_full()
-        .min_w(0.0);
-
-    col()
-        .key(format!("chat-entry-{}", entry.id))
-        .w_full()
-        .min_w(0.0)
-        .py(4.0)
-        .gap(8.0)
-        .child(header)
-        .child(body)
+    message.row(key, col().min_w(0.).gap(4.).child(header).child(body))
 }
 
 fn chat_title(snap: &RuntimeSnapshot) -> String {
@@ -1881,6 +1958,7 @@ fn chat_surface(state: &UiState, k: &Kit, overlays: &mut Vec<El>, compact: bool,
         feed_inner = feed_inner.max_w(mw);
     }
 
+    let entry_max_w = chat_max_w.unwrap_or(width).min(width) - pad_x * 2.0;
     if snap.chat.is_empty() && snap.live_message().is_none() {
         feed_inner = feed_inner.child(
             col()
@@ -1907,7 +1985,6 @@ fn chat_surface(state: &UiState, k: &Kit, overlays: &mut Vec<El>, compact: bool,
         let show_tools = snap.config.show_tool_summary;
         let busy = chat_busy(state);
         let revert_pending = snap.revert_pending;
-        let entry_max_w = chat_max_w.unwrap_or(width).min(width) - pad_x * 2.0;
         for (index, entry) in snap.chat.iter().enumerate() {
             if duplicate_brain_failure(snap, index) {
                 continue;
@@ -1928,7 +2005,7 @@ fn chat_surface(state: &UiState, k: &Kit, overlays: &mut Vec<El>, compact: bool,
     }
 
     if let Some(draft) = snap.live_message() {
-        feed_inner = feed_inner.child(live_message_row(draft, k));
+        feed_inner = feed_inner.child(live_message_row(draft, entry_max_w, k));
     }
     if snap.phase == VoicePhase::Thinking {
         let live_summary = if snap.config.show_tool_summary {
@@ -1976,8 +2053,8 @@ fn chat_surface(state: &UiState, k: &Kit, overlays: &mut Vec<El>, compact: bool,
         .child(row().w_full().justify_center().child(feed_inner));
 
     // Unified `+` attachment popover menu (Files, Screen, Clipboard).
-    let allow_screen = snap.config.ambient.allow_screen_capture;
-    let allow_clip = snap.config.ambient.allow_clipboard_context;
+    let allow_screen = snap.config.ambient.allow_screen_capture.allows(true);
+    let allow_clip = snap.config.ambient.allow_clipboard_context.allows(true);
     let plus_trigger = Button::new("+")
         .variant(ButtonVariant::Neutral)
         .on_press(|s: &mut UiState| {
@@ -3187,6 +3264,69 @@ fn brain_page(state: &UiState, k: &Kit, overlays: &mut Vec<El>, mut page: El) ->
 // 4. Voice & Audio (real Select dropdowns for Mic, Speaker, Orpheus Voice)
 // ---------------------------------------------------------------------------
 
+fn level_meter(peak: f32, k: &Kit) -> El {
+    // Peak dBFS, not a wake confidence score.
+    let db = 20. * peak.max(0.001).log10();
+    let mut bar = row().gap(2.).center_y();
+    for step in 0..20 {
+        let threshold = -57. + step as f32 * 3.;
+        let color = if threshold >= -3. { k.c.danger.icon }
+            else if threshold < -30. { k.c.warning.icon } else { k.c.success.icon };
+        bar = bar.child(el().w(6.).h(10.).radius(2.).fill(if db >= threshold { color } else { k.c.border_muted }));
+    }
+    bar
+}
+
+fn level_controls(state: &UiState, mic: bool, k: &Kit) -> El {
+    let cfg = &state.snapshot.config.voice;
+    let (value, min, max, step) = if mic {
+        (cfg.microphone_level, 25, 400, 25)
+    } else {
+        (cfg.speech_volume as u16, 0, 150, 5)
+    };
+    let button = |label: &'static str, next: u16| {
+        Button::new(label).variant(ButtonVariant::Neutral).disabled(value == next)
+            .on_press(move |s: &mut UiState| {
+                let mut config = s.snapshot.config.clone();
+                if mic { config.voice.microphone_level = next; }
+                else { config.voice.speech_volume = next as u8; }
+                s.send(ControlRequest::UpdateConfig { config });
+            }).build(k).key(format!("level-{}-{label}", if mic { "mic" } else { "speech" }))
+    };
+    row().center_y().gap(8.)
+        .child(button("−", value.saturating_sub(step).max(min)))
+        .child(text(format!("{value}%")).font(k.ty.ui_medium).color(k.c.text_base))
+        .child(button("+", value.saturating_add(step).min(max)))
+        .child(button("Reset", 100))
+}
+
+fn audio_level_row(state: &UiState, mic: bool, k: &Kit) -> El {
+    let (title, peak) = if mic {
+        ("Microphone level", if state.snapshot.muted || !state.snapshot.listening { 0. } else { state.peaks.0 })
+    } else {
+        ("Assistant volume", state.peaks.1)
+    };
+    let detail = if mic {
+        if state.snapshot.muted { "Microphone muted." }
+        else if !state.snapshot.listening { "Listening paused." }
+        else if peak >= 0.95 { "Too loud. Lower the level to avoid distortion." }
+        else { "Say your wake phrase normally. Aim for green. Kova also boosts quiet wake words automatically." }
+    } else {
+        "Volume changes speech only. The meter includes cues. Above 100% can distort speech."
+    };
+    let controls = level_controls(state, mic, k);
+    let mut meter = row().center_y().gap(8.).child(level_meter(peak, k));
+    if !mic && state.snapshot.config.dictation.mode != kova_core::dictation::Mode::Dictation {
+        meter = meter.child(Button::new("Test")
+            .disabled(state.snapshot.config.voice.speech_volume == 0 || state.snapshot.phase == VoicePhase::Speaking
+                || state.snapshot.muted || state.snapshot.dictation.active)
+            .on_press(|s: &mut UiState| s.send(ControlRequest::SpeakTest {
+                text: "This is my current volume.".into(),
+            })).build(k).key("test-output-level"));
+    }
+    setting_row(title, detail, col().gap(6.).child(controls).child(meter), k)
+}
+
 fn audio_devices(state: &UiState, k: &Kit, overlays: &mut Vec<El>) -> El {
     let snap = &state.snapshot;
     let cfg = &snap.config;
@@ -3196,6 +3336,7 @@ fn audio_devices(state: &UiState, k: &Kit, overlays: &mut Vec<El>) -> El {
         microphone_select(state, k, overlays),
         k,
     )];
+    rows.push(audio_level_row(state, true, k));
     if state.panel.wizard == Some(3) && cfg.dictation.mode == kova_core::dictation::Mode::Dictation {
         return section_card("Audio devices", rows, k);
     }
@@ -3220,6 +3361,7 @@ fn audio_devices(state: &UiState, k: &Kit, overlays: &mut Vec<El>) -> El {
         .build(k, overlays);
 
     rows.push(setting_row("Speaker", "Output for spoken replies and previews.", speaker_select, k));
+    rows.push(audio_level_row(state, false, k));
     section_card("Audio devices", rows, k)
 }
 
@@ -3922,7 +4064,7 @@ fn microphone_select(state: &UiState, k: &Kit, overlays: &mut Vec<El>) -> El {
         .build(k, overlays)
 }
 fn choose_input_model(s: &mut UiState, model: SttModel) {
-    if s.snapshot.dictation.active || !s.connected_to_daemon {
+    if !model.available() || s.snapshot.dictation.active || !s.connected_to_daemon {
         return;
     }
     let installed = s.snapshot.models.iter().any(|m| m.id == model.id() && m.installed);
@@ -3934,11 +4076,19 @@ fn choose_input_model(s: &mut UiState, model: SttModel) {
     }
 }
 
+fn input_model_in_use(state: &UiState, model: SttModel) -> bool {
+    let snap = &state.snapshot;
+    snap.config.voice.stt_model.effective() == model
+        && snap.models_loaded
+        && snap.health.voice.ok
+}
+
 fn input_model_picker(state: &UiState, selected: SttModel, setup: bool) -> Select {
     let cfg = &state.snapshot.config;
+    let selected = selected.effective();
     let recommended = recommendations::Advice::for_state(state).input();
     let options = SttModel::ALL.into_iter()
-        .filter(|model| !cfg!(windows) || *model == SttModel::Sherpa)
+        .filter(|model| model.available())
         .map(|model| {
         let spec = kova_core::find_model_spec(model.id()).expect("input model in catalog");
         let installed = if setup {
@@ -3948,7 +4098,7 @@ fn input_model_picker(state: &UiState, selected: SttModel, setup: bool) -> Selec
         };
         let status = if !installed {
             human_bytes(spec.expected_bytes)
-        } else if !setup && cfg.voice.stt_model == model {
+        } else if !setup && input_model_in_use(state, model) {
             "In use".into()
         } else {
             "Installed".into()
@@ -3970,23 +4120,26 @@ fn recognition_card(state: &UiState, k: &Kit, overlays: &mut Vec<El>) -> El {
     let snap = &state.snapshot;
     let voice = &snap.config.voice;
     let locked = snap.dictation.active || !state.connected_to_daemon;
-    let model = state.pending_input_model.unwrap_or(voice.stt_model);
+    let active = voice.stt_model.effective();
+    let model = state.pending_input_model.unwrap_or(active);
     let id = model.id();
     let picker = input_model_picker(state, model, false)
         .disabled(locked)
         .on_choose(|s: &mut UiState, id, _| {
-            if let Some(m) = SttModel::ALL.into_iter().find(|m| m.id() == id) {
+            if let Some(m) = SttModel::ALL.into_iter().find(|m| m.id() == id && m.available()) {
                 choose_input_model(s, m);
             }
         }).build(k, overlays);
-    let detail = if model != voice.stt_model {
-        format!("Still using {} for commands and dictation.", voice.stt_model.label())
+    let detail = if voice.stt_model != active {
+        format!("{} is unavailable in this build. Kova keeps your saved choice and uses {} instead.", voice.stt_model.label(), active.label())
+    } else if model != active && input_model_in_use(state, active) {
+        format!("Still using {} for commands and dictation.", active.label())
     } else {
         format!("Recommended for this computer: {}.", recommendations::Advice::for_state(state).input().label())
     };
     let mut rows = vec![setting_row("Input model", &detail, picker, k)];
     if let Some(asset) = snap.models.iter().find(|m| m.id == id)
-        && (!asset.installed || model != voice.stt_model)
+        && (!asset.installed || model != active)
     {
         let installed = asset.installed;
         let dl = snap.model_downloads.iter().find(|d| d.model_id == id);
@@ -4018,7 +4171,7 @@ fn recognition_card(state: &UiState, k: &Kit, overlays: &mut Vec<El>) -> El {
             .label("Processor")
             .appearance(SelectAppearance::Inline)
             .width(240.)
-            .disabled(locked || model != voice.stt_model)
+            .disabled(locked || model != active)
             .current(DEVICES.iter().find(|(d, _)| *d == voice.stt_device).map(|(_, name)| *name))
             .open_state(&state.processor_dd, |s: &mut UiState| &mut s.processor_dd)
             .on_choose(|s: &mut UiState, id, _| {
@@ -4038,14 +4191,11 @@ fn ambient_page(state: &UiState, k: &Kit, overlays: &mut Vec<El>, mut page: El) 
     let amb = &snap.config.ambient;
 
     let cfg = &snap.config;
-    #[cfg(unix)]
     let aec_on = snap.config.voice.echo_cancel;
-    #[cfg(unix)]
     let cfg_aec = snap.config.clone();
-    #[cfg(unix)]
     let aec_row = setting_row(
         "Echo cancellation",
-        "Reduce sound from your speakers in the microphone signal.",
+        "Reduce speaker sound picked up by your microphone when supported. Otherwise Kova uses normal microphone input.",
         Switch::new(aec_on)
             .label("Speaker Echo Cancellation")
             .hide_label()
@@ -4076,7 +4226,6 @@ fn ambient_page(state: &UiState, k: &Kit, overlays: &mut Vec<El>, mut page: El) 
                         .build(k),
                     k,
                 ),
-                #[cfg(unix)]
                 aec_row,
             ],
             k,
@@ -5273,7 +5422,7 @@ fn ambient_page(state: &UiState, k: &Kit, overlays: &mut Vec<El>, mut page: El) 
 
     page
 }
-fn privacy_page(state: &UiState, k: &Kit, mut page: El) -> El {
+fn privacy_page(state: &UiState, k: &Kit, overlays: &mut Vec<El>, mut page: El) -> El {
     let snap = &state.snapshot;
     let amb = &snap.config.ambient;
     let spk_ctx_on = amb.capture_speaker_context;
@@ -5293,39 +5442,40 @@ fn privacy_page(state: &UiState, k: &Kit, mut page: El) -> El {
         k,
     );
 
-    let screen_on = amb.allow_screen_capture;
-    let cfg_screen = snap.config.clone();
-    let screen_row = setting_row(
-        "Screen access",
-        "Allow a screenshot when you explicitly request it or attach the screen in Chat.",
-        Switch::new(screen_on)
-            .label("Screen Capture")
-            .hide_label()
-            .on_toggle(move |s: &mut UiState| {
-                let mut next = cfg_screen.clone();
-                next.ambient.allow_screen_capture = !screen_on;
-                s.send(ControlRequest::UpdateConfig { config: next });
-            })
-            .build(k),
-        k,
-    );
-
-    let clip_on = amb.allow_clipboard_context;
-    let cfg_clip = snap.config.clone();
-    let clip_row = setting_row(
-        "Clipboard access",
-        "Allow Kova to attach your clipboard text or copied image when you say \"look at my clipboard\" or \"what I copied\".",
-        Switch::new(clip_on)
-            .label("Clipboard Context")
-            .hide_label()
-            .on_toggle(move |s: &mut UiState| {
-                let mut next = cfg_clip.clone();
-                next.ambient.allow_clipboard_context = !clip_on;
-                s.send(ControlRequest::UpdateConfig { config: next });
-            })
-            .build(k),
-        k,
-    );
+    use kova_core::config::ContextAccess::*;
+    let mut access_row = |screen: bool, label: &'static str, detail: &'static str| {
+        let policy = if screen { amb.allow_screen_capture } else { amb.allow_clipboard_context };
+        let key = if screen { "screen-access" } else { "clipboard-access" };
+        let select = Select::options(key, vec![
+            SelectOption::new("never", "Never"),
+            SelectOption::new("asked", "Only when asked"),
+            SelectOption::new("any", "Any time"),
+        ])
+        .label(label)
+        .appearance(SelectAppearance::Inline)
+        .width(210.0)
+        .current(Some(match policy { Never => "never", OnlyWhenAsked => "asked", AnyTime => "any" }))
+        .open_state(
+            if screen { &state.screen_access_dd } else { &state.clipboard_access_dd },
+            move |s: &mut UiState| if screen { &mut s.screen_access_dd } else { &mut s.clipboard_access_dd },
+        )
+        .on_choose(move |s: &mut UiState, id, _| {
+            let policy = match id { "never" => Never, "asked" => OnlyWhenAsked, "any" => AnyTime, _ => return };
+            let mut config = s.snapshot.config.clone();
+            if screen {
+                config.ambient.allow_screen_capture = policy;
+            } else {
+                config.ambient.allow_clipboard_context = policy;
+            }
+            s.send(ControlRequest::UpdateConfig { config });
+        })
+        .build(k, overlays);
+        setting_row(label, detail, select, k)
+    };
+    let screen_row = access_row(true, "Screen access",
+        "Any time lets the Brain inspect any monitor or the active window without asking you. Screenshots may go to your model provider.");
+    let clip_row = access_row(false, "Clipboard access",
+        "Any time lets the Brain read copied text or images without asking you. This can send passwords or other private data to your model provider.");
 
     page = page.child(section_card(
         "Context access",
@@ -5741,12 +5891,13 @@ fn preferences_page(state: &UiState, k: &Kit, overlays: &mut Vec<El>, mut page: 
         k,
     ));
 
+    let restart_pending = snap.lifetime_restart_pending;
     page = page.child(section_card(
         "Background service",
         vec![
             setting_row(
                 "Start at login",
-                "Launch the Kova background service automatically when your desktop starts.",
+                "Start Kova in the background when you sign in.",
                 Switch::new(autostart)
                     .disabled(KovaPaths::resolve().is_portable())
                     .label("Start at login")
@@ -5761,12 +5912,20 @@ fn preferences_page(state: &UiState, k: &Kit, overlays: &mut Vec<El>, mut page: 
             ),
             setting_row(
                 "Control panel window",
-                if snap.config.panel.foreground_only {
+                if restart_pending {
+                    "Kova keeps running in the background until you restart it as Window only. Select Quit Kova, then open Kova again."
+                } else if snap.config.panel.foreground_only {
                     "Kova stops when you close the window that started it."
                 } else {
-                    "Kova stays in the tray when you close the window."
+                    "Kova keeps running in the background when you close the window."
                 },
-                Badge::new(if snap.config.panel.foreground_only {"Window only"} else {"Background"})
+                Badge::new(if restart_pending {
+                    "Restart required"
+                } else if snap.config.panel.foreground_only {
+                    "Window only"
+                } else {
+                    "Background"
+                })
                     .variant(BadgeVariant::Subtle)
                     .build(k),
                 k,
@@ -5984,10 +6143,9 @@ fn setting_row(title: &str, description: &str, control: El, k: &Kit) -> El {
     result.child(labels).child(control)
 }
 
-pub(crate) fn live_message_row(draft: &str, k: &Kit) -> El {
-    col()
-        .key("live-message")
-        .w_full()
+pub(crate) fn live_message_row(draft: &str, width: f32, k: &Kit) -> El {
+    let message = Message::new(TurnRole::User, width);
+    let contents = col()
         .min_w(0.)
         .items_end()
         .gap(3.)
@@ -5996,13 +6154,15 @@ pub(crate) fn live_message_row(draft: &str, k: &Kit) -> El {
                 .font(k.ty.caption())
                 .color(k.c.text_muted),
         )
-        .child(
+        .child(message.body(draft,
             text(draft)
                 .font(k.ty.ui)
                 .color(k.c.text_base)
                 .wrap()
+                .wrap_anywhere()
                 .reveal(0.18),
-        )
+        ));
+    message.row("live-message".into(), contents)
 }
 
 pub(crate) fn status_dot(color: rune::Color, size: f32) -> El {
@@ -6336,6 +6496,60 @@ mod tests {
     }
 
     #[test]
+    fn chat_sides_follow_the_speaker_in_both_window_modes() {
+        for (width, compact) in [(400., true), (640., true), (980., false)] {
+            for dark in [false, true] {
+                let mut state = preview_state(NavPage::Chat);
+                state.compact_chat = compact;
+                state.snapshot.chat = vec![
+                    chat_fixture("u", TurnRole::User, None, "What time is it?"),
+                    chat_fixture("a", TurnRole::Assistant, None, "Three o'clock."),
+                    chat_fixture("long", TurnRole::User, None, "We're planning to hike the ridge trail and stop for lunch on the way back. What time should we leave to avoid the afternoon showers?"),
+                ];
+                let mut rt = rune::Runtime::new(state, view, (width, 800.), rune::Env::new(dark, 1.));
+                rt.frame(0.);
+                rt.frame(0.016);
+                let els = rt.elements();
+                let rect = |key: &str| els.iter().find(|e| e.key.as_deref() == Some(key)).unwrap().rect;
+                let [left, _, w, _] = rect("chat-entry-u");
+                let you = rect("chat-md-u");
+                let kova = rect("chat-md-a");
+                let long = rect("chat-md-long");
+                assert!(long[3] > you[3] && (long[0] - left).abs() < 2., "{long:?} {you:?} {left}");
+                for e in els.iter().filter(|e| e.text.as_deref() == Some("You")) {
+                    assert!((e.rect[0] + e.rect[2] - left - w).abs() < 2., "{:?} {left} {w}", e.rect);
+                }
+                assert!(you[0] > left + w * 0.2 && you[0] + you[2] <= left + w, "{you:?} {left} {w}");
+                assert!(kova[0] < left + w * 0.1 && kova[0] + kova[2] < left + w * 0.91, "{kova:?} {left} {w}");
+                for label in ["You", "Kova"] {
+                    assert!(els.iter().any(|e| e.text.as_deref() == Some(label)));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn same_message_changes_alignment_only_when_it_wraps() {
+        // Leave room for different system font metrics on Windows and Linux.
+        for (width, wraps) in [(400., true), (760., false)] {
+            let mut state = preview_state(NavPage::Chat);
+            state.compact_chat = true;
+            state.snapshot.chat = vec![chat_fixture("resize", TurnRole::User, None,
+                "When should we leave for the ridge trail to avoid the rain this afternoon?")];
+            let mut rt = rune::Runtime::new(state, view, (width, 650.), rune::Env::new(true, 1.));
+            rt.frame(0.);
+            rt.frame(0.016);
+            let els = rt.elements();
+            let rect = |key: &str| els.iter().find(|e| e.key.as_deref() == Some(key)).unwrap().rect;
+            let [left, _, w, _] = rect("chat-entry-resize");
+            let [x, _, body_w, h] = rect("chat-md-resize");
+            assert_eq!(h > 32., wraps, "width={width} h={h}");
+            assert_eq!((x - left).abs() < 2., wraps, "width={width} x={x} left={left}");
+            assert!((x + body_w - left - w).abs() < 2.);
+        }
+    }
+
+    #[test]
     fn chat_diagrams_fit_the_visible_feed() {
         for (width, compact) in [(440., true), (890., false)] {
             let mut state = preview_state(NavPage::Chat);
@@ -6461,6 +6675,27 @@ mod tests {
     }
 
     #[test]
+    fn general_listen_click_is_only_available_in_standby() {
+        let mut s = preview_state(NavPage::General);
+        let (tx, rx) = std_mpsc::channel();
+        s.cmd_tx = Some(tx);
+        s.connected_to_daemon = true;
+        s.snapshot.health.voice.ok = true;
+        s.snapshot.phase = VoicePhase::Listening;
+        s.snapshot.listening = true;
+        s.snapshot.muted = false;
+        s.snapshot.brain_pending = false;
+        let mut rt = rune::Runtime::new(s, view, (920., 700.), rune::Env::new(true, 1.));
+        rt.frame(0.);
+        rt.frame(0.016);
+        tap(&mut rt, "general-listen");
+        assert!(matches!(rx.try_recv(), Ok((ControlRequest::ListenNow, _))));
+        rt.update(|s, _| s.snapshot.brain_pending = true);
+        rt.frame(0.2);
+        assert!(rt.find("general-listen").is_none());
+    }
+
+    #[test]
     fn nested_settings_return_to_the_page_that_opened_them() {
         for (from, to) in [
             (NavPage::General, NavPage::Brain),
@@ -6513,7 +6748,7 @@ mod tests {
                 if page == NavPage::Diagnostics {
                     assert!(rt.find("setting-Record diagnostics").is_some());
                     assert_eq!(rt.find("setting-Gatekeeper dataset").is_some(), visible);
-                    assert_eq!(rt.find("setting-Wake replay").is_some(), cfg!(feature = "local-dev"));
+                    assert!(rt.find("setting-Wake replay").is_some());
                 }
             }
         }
@@ -6546,6 +6781,56 @@ mod tests {
                 ControlRequest::UpdateConfig {config} if config.ambient.verify_wake_voice != enabled
                     && config.ambient.speaker_verify_enabled != enabled)), allowed);
         }
+    }
+
+    #[test]
+    fn input_picker_only_marks_a_loaded_model_in_use() {
+        let mut s = preview_state(NavPage::Ambient);
+        let active = SttModel::Sherpa;
+        s.snapshot.config.voice.stt_model = active;
+        assert!(input_model_in_use(&s, active));
+        s.snapshot.health.voice.ok = false;
+        assert!(!input_model_in_use(&s, active));
+        s.snapshot.health.voice.ok = true;
+        s.snapshot.models_loaded = false;
+        assert!(!input_model_in_use(&s, active));
+        s.snapshot.models_loaded = true;
+        if let Some(unavailable) = SttModel::ALL
+            .into_iter()
+            .find(|model| !model.available())
+        {
+            s.snapshot.config.voice.stt_model = unavailable;
+            assert_eq!(s.snapshot.config.voice.stt_model, unavailable);
+            assert!(input_model_in_use(&s, unavailable.effective()));
+            assert!(!input_model_in_use(&s, unavailable));
+        }
+    }
+
+    #[cfg(any(feature = "windows-voice", feature = "native-voice"))]
+    #[test]
+    fn input_picker_uses_the_available_fallback_for_a_saved_unavailable_model() {
+        let Some(unavailable) = SttModel::ALL
+            .into_iter()
+            .find(|model| !model.available())
+        else {
+            return;
+        };
+        let mut s = preview_state(NavPage::Ambient);
+        let (tx, _rx) = std_mpsc::channel();
+        s.cmd_tx = Some(tx);
+        s.snapshot.config.voice.stt_model = unavailable;
+        let mut rt = rune::Runtime::new(s, view, (1280., 2800.), rune::Env::new(true, 1.));
+        rt.frame(0.);
+        let text = rt
+            .elements()
+            .iter()
+            .filter_map(|element| element.text.as_deref())
+            .collect::<Vec<_>>()
+            .join("\n");
+        let active = unavailable.effective();
+        assert!(text.contains(active.label()), "{text}");
+        assert!(text.contains("unavailable in this build"), "{text}");
+        assert_eq!(rt.state.snapshot.config.voice.stt_model, unavailable);
     }
 
     #[cfg(all(target_os = "linux", feature = "native-voice"))]
@@ -6602,6 +6887,59 @@ mod tests {
             assert!(plan.iter().any(|spec| spec.id == "nemotron_3_5_asr"));
             assert!(!plan.iter().any(|spec| spec.id == "parakeet_unified_en"));
         }
+    }
+
+    #[test]
+    fn audio_controls_and_test_share_the_settings_page() {
+        let mut state = preview_state(NavPage::System);
+        state.snapshot.config.dictation.mode = kova_core::dictation::Mode::Assistant;
+        state.snapshot.phase = VoicePhase::Listening;
+        let (meter_tx, meter_rx) = tokio::sync::watch::channel(false);
+        state.meter_enabled = Some(meter_tx);
+        let (tx, rx) = std_mpsc::channel();
+        state.cmd_tx = Some(tx);
+        let mut rt = rune::Runtime::new(state, view, (1000., 800.), rune::Env::new(false, 1.));
+        rt.frame(0.);
+        assert!(*meter_rx.borrow());
+        assert!(rt.find("setting-Microphone level").is_some());
+        assert!(rt.find("setting-Assistant volume").is_some());
+        let (x, y) = rt.find("test-output-level").unwrap();
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.1);
+        assert!(matches!(rx.try_recv(), Ok((ControlRequest::SpeakTest { .. }, _))));
+        for (i, (key, mic, speech)) in [
+            ("level-mic-+", 125, 100),
+            ("level-speech-−", 125, 95),
+            ("level-mic-Reset", 100, 95),
+            ("level-speech-Reset", 100, 100),
+        ].into_iter().enumerate() {
+            let (x, y) = rt.find(key).unwrap();
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+            let t = i as f64 + 1.;
+            rt.frame(t);
+            let (ControlRequest::UpdateConfig { config }, _) = rx.try_recv().unwrap() else { panic!("{key}") };
+            assert_eq!((config.voice.microphone_level, config.voice.speech_volume), (mic, speech));
+            rt.update(|s, _| s.snapshot.config = config);
+            rt.frame(t + 0.1);
+        }
+        rt.update(|s, _| s.snapshot.muted = true);
+        rt.frame(5.);
+        let (x, y) = rt.find("test-output-level").unwrap();
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(5.1);
+        assert!(rx.try_recv().is_err());
+        rt.update(|s, _| s.panel.search = TextEdit::new("voice"));
+        rt.frame(5.2);
+        assert!(!*meter_rx.borrow());
+        rt.update(|s, _| s.panel.search = TextEdit::new(""));
+        rt.frame(5.3);
+        assert!(*meter_rx.borrow());
+        rt.update(|s, _| s.page = NavPage::Chat);
+        rt.frame(6.);
+        assert!(!*meter_rx.borrow());
     }
 
     #[test]
@@ -7328,4 +7666,76 @@ mod tests {
             assert_eq!(config.voice.stop_phrases, "Stop Kova, Go away Kova");
         }
     }
+
+    #[test]
+    fn shared_browser_opener_accepts_only_http_urls() {
+        assert_eq!(
+            http_url("  https://example.com/path  ").unwrap().as_str(),
+            "https://example.com/path"
+        );
+        assert_eq!(
+            http_url("http://example.com").unwrap().as_str(),
+            "http://example.com/"
+        );
+        for url in [
+            "",
+            "   ",
+            "file:///tmp/example",
+            "javascript:alert(1)",
+            "mailto:user@example.com",
+            "not a url",
+        ] {
+            assert!(http_url(url).is_none(), "{url:?}");
+        }
+    }
+
+    #[test]
+    fn shell_execute_requires_a_value_above_32() {
+        for result in [0, 2, 32] {
+            assert!(!shell_execute_opened(result), "{result}");
+        }
+        assert!(shell_execute_opened(33));
+    }
+
+    #[test]
+    fn pending_window_only_restart_is_distinct_from_active_lifetimes() {
+        for (foreground, autostart, pending) in [
+            (false, true, false),
+            (true, false, false),
+            (true, false, true),
+        ] {
+            let mut state = preview_state(NavPage::Preferences);
+            state.snapshot.config.panel.foreground_only = foreground;
+            state.snapshot.config.autostart = autostart;
+            state.snapshot.lifetime_restart_pending = pending;
+            let mut rt = rune::Runtime::new(state, view, (1100., 1600.), rune::Env::new(false, 1.));
+            rt.frame(0.);
+            let rendered = rendered_text(&rt);
+            if pending {
+                assert!(rendered.contains("Restart required"), "{rendered}");
+                assert!(rendered.contains("until you restart it as Window only"), "{rendered}");
+                assert!(!rendered.contains("Kova stops when you close"), "{rendered}");
+            } else if foreground {
+                assert!(rendered.contains("Window only"), "{rendered}");
+                assert!(rendered.contains("Kova stops when you close the window that started it."), "{rendered}");
+                assert!(!rendered.contains("Restart required"), "{rendered}");
+            } else {
+                assert!(rendered.contains("Background"), "{rendered}");
+                assert!(rendered.contains("Kova keeps running in the background when you close the window."), "{rendered}");
+                assert!(!rendered.contains("Restart required"), "{rendered}");
+            }
+        }
+        let mut state = preview_state(NavPage::General);
+        state.snapshot.config.panel.foreground_only = true;
+        state.snapshot.config.autostart = false;
+        state.snapshot.lifetime_restart_pending = true;
+        let mut rt = rune::Runtime::new(state, view, (1100., 1600.), rune::Env::new(false, 1.));
+        rt.frame(0.);
+        assert!(
+            rendered_text(&rt).contains("Restart Kova to finish switching to Window only"),
+            "{}",
+            rendered_text(&rt)
+        );
+    }
+
 }

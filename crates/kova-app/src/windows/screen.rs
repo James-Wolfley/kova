@@ -1,11 +1,16 @@
-use super::{CaptureTarget, CapturedImage, DynamicImage, RgbaImage, encode_normalized_jpeg};
+use super::{
+    CaptureTarget, CapturedImage, DynamicImage, MonitorInfo, RgbaImage, encode_normalized_jpeg,
+};
 use std::ptr::{null, null_mut};
 use windows_sys::Win32::{
     Foundation::{HWND, LPARAM, POINT, RECT},
     Graphics::Gdi::*,
     Storage::Xps::PrintWindow,
     UI::{
-        HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext},
+        HiDpi::{
+            DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+            SetThreadDpiAwarenessContext,
+        },
         WindowsAndMessaging::{GetCursorPos, GetForegroundWindow, GetWindowRect},
     },
 };
@@ -24,6 +29,32 @@ fn info(handle: HMONITOR) -> Option<(String, RECT)> {
     ))
 }
 
+fn monitor_entries() -> Vec<(HMONITOR, String, RECT)> {
+    unsafe extern "system" fn collect(
+        monitor: HMONITOR,
+        _: HDC,
+        _: *mut RECT,
+        data: LPARAM,
+    ) -> i32 {
+        if let Some((name, rect)) = info(monitor) {
+            // SAFETY: EnumDisplayMonitors calls us synchronously with the list below.
+            unsafe { &mut *(data as *mut Vec<(HMONITOR, String, RECT)>) }
+                .push((monitor, name, rect));
+        }
+        1
+    }
+    let mut entries = Vec::new();
+    unsafe {
+        EnumDisplayMonitors(
+            null_mut(),
+            null(),
+            Some(collect),
+            &raw mut entries as LPARAM,
+        )
+    };
+    entries
+}
+
 pub fn cursor() -> Option<(String, RECT)> {
     let mut pos = POINT::default();
     // SAFETY: pos is initialized and writable.
@@ -35,17 +66,57 @@ pub fn cursor() -> Option<(String, RECT)> {
     }
 }
 
-pub fn monitors() -> Vec<String> {
-    unsafe extern "system" fn collect(m: HMONITOR, _: HDC, _: *mut RECT, data: LPARAM) -> i32 {
-        if let Some((name, _)) = info(m) {
-            // SAFETY: EnumDisplayMonitors calls us synchronously with the list below.
-            unsafe { &mut *(data as *mut Vec<String>) }.push(name);
-        }
-        1
+pub fn monitor_layout() -> Result<Vec<MonitorInfo>, String> {
+    let previous =
+        unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+    let result = monitor_layout_inner();
+    if !previous.is_null() {
+        unsafe { SetThreadDpiAwarenessContext(previous) };
     }
-    let mut names = Vec::new();
-    unsafe { EnumDisplayMonitors(null_mut(), null(), Some(collect), &raw mut names as LPARAM) };
-    names
+    result
+}
+
+fn monitor_layout_inner() -> Result<Vec<MonitorInfo>, String> {
+    let entries = monitor_entries();
+    if entries.is_empty() {
+        return Err("No active monitors were found.".into());
+    }
+    let mut cursor_pos = POINT::default();
+    let cursor_monitor = if unsafe { GetCursorPos(&mut cursor_pos) } != 0 {
+        Some(unsafe { MonitorFromPoint(cursor_pos, MONITOR_DEFAULTTONEAREST) })
+    } else {
+        None
+    };
+    let mut layout = Vec::with_capacity(entries.len());
+    for (handle, name, rect) in entries {
+        let physical_width = rect.right - rect.left;
+        let physical_height = rect.bottom - rect.top;
+        if physical_width <= 0 || physical_height <= 0 {
+            continue;
+        }
+        // Per-display scaling of origins would overlap adjacent mixed-DPI displays.
+        layout.push(MonitorInfo {
+            id: name,
+            x: rect.left,
+            y: rect.top,
+            width: physical_width,
+            height: physical_height,
+            cursor: cursor_monitor.map(|cursor_handle| cursor_handle == handle),
+        });
+    }
+    if layout.is_empty() {
+        Err("No active monitors with valid bounds were found.".into())
+    } else {
+        Ok(layout)
+    }
+}
+
+fn monitor_by_name(name: &str) -> Result<(String, RECT), String> {
+    monitor_entries()
+        .into_iter()
+        .find(|(_, monitor_name, _)| monitor_name == name)
+        .map(|(_, monitor_name, rect)| (monitor_name, rect))
+        .ok_or_else(|| format!("Monitor '{name}' was not found."))
 }
 
 pub fn capture(target: CaptureTarget, max_width: u32) -> Result<CapturedImage, String> {
@@ -71,6 +142,10 @@ fn pixels(target: CaptureTarget) -> Result<(RgbaImage, String), String> {
                 return Err("no active window".into());
             }
             ("Active window".into(), rect)
+        }
+        CaptureTarget::Monitor(name) => {
+            let (found_name, rect) = monitor_by_name(&name)?;
+            (format!("Monitor {found_name}"), rect)
         }
     };
     let (w, h) = (rect.right - rect.left, rect.bottom - rect.top);

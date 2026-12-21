@@ -4,7 +4,7 @@ use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
-use kova_core::{ControlRequest, KovaPaths};
+use kova_core::{ControlRequest, KovaConfig, KovaPaths};
 
 const UNIT_NAME: &str = "kova.service";
 
@@ -151,31 +151,44 @@ pub fn is_active() -> bool {
 }
 
 pub fn set_enabled(enabled: bool) -> Result<()> {
+    if KovaPaths::resolve().is_portable() {
+        if enabled {
+            bail!("Portable Kova runs only while open.");
+        }
+        return Ok(());
+    }
     if !has_systemd_user() {
-        bail!("systemd --user is not available in this session");
+        if enabled {
+            bail!("systemd --user is not available in this session");
+        }
+        return Ok(());
     }
     if enabled {
         install_unit()?;
         run_systemctl(&["enable", UNIT_NAME])?;
-    } else if unit_file_path().exists() {
+    } else if unit_file_path().exists() && is_enabled() {
         run_systemctl(&["disable", UNIT_NAME])?;
     }
     Ok(())
 }
 
+pub fn login_snapshot() -> bool {
+    is_enabled()
+}
+
+pub fn restore_login(previous: bool) -> Result<()> {
+    set_enabled(previous)
+}
+
 // Only this window owns the write end. Even a crashed UI closes it.
 #[cfg(target_os = "linux")]
 pub fn start_foreground(paths: &KovaPaths) -> Result<()> {
-    let mut child = Command::new(resolve_kova_binary())
+    let child = Command::new(resolve_kova_binary())
         .arg("daemon")
         .env("KOVA_WINDOW_PIPE", "1")
         .stdin(Stdio::piped())
         .spawn()?;
-    let pipe = child.stdin.take().context("Missing window lifetime pipe")?;
-    std::thread::spawn(move || {
-        let _pipe = pipe;
-        let _ = child.wait();
-    });
+    crate::install::own_window_daemon(child)?;
     wait_for_ready(paths);
     anyhow::ensure!(daemon_running_sync(paths), "Could not start Kova");
     Ok(())
@@ -183,6 +196,10 @@ pub fn start_foreground(paths: &KovaPaths) -> Result<()> {
 
 pub fn start_service(paths: &KovaPaths) -> Result<()> {
     anyhow::ensure!(!paths.is_portable(), "Portable Kova runs only while open.");
+    anyhow::ensure!(
+        !KovaConfig::load(paths)?.panel.setup_pending,
+        "Open Kova to finish setup first."
+    );
     if has_systemd_user() {
         install_unit()?;
         // If an unmanaged daemon was started manually outside systemd, quit it cleanly first.
@@ -220,6 +237,11 @@ pub fn stop_service(paths: &KovaPaths) -> Result<()> {
 }
 
 pub fn restart_service(paths: &KovaPaths) -> Result<()> {
+    anyhow::ensure!(!paths.is_portable(), "Portable Kova runs only while open.");
+    anyhow::ensure!(
+        !KovaConfig::load(paths)?.panel.setup_pending,
+        "Open Kova to finish setup first."
+    );
     if has_systemd_user() {
         install_unit()?;
         // If an unmanaged daemon is holding the socket, quit it before systemd starts the unit.
@@ -302,4 +324,22 @@ fn wait_for_stop(paths: &KovaPaths) {
         }
         std::thread::sleep(Duration::from_millis(100));
     }
+}
+
+#[test]
+fn start_service_rejects_pending_setup() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let paths = KovaPaths {
+        config_dir: tmp.path().join("config"),
+        state_dir: tmp.path().join("state"),
+        data_dir: tmp.path().join("data"),
+        runtime_dir: tmp.path().join("runtime"),
+    };
+    let mut config = KovaConfig::default();
+    config.ambient.dataset_dir = tmp.path().join("datasets");
+    config.panel.setup_pending = true;
+    config.save(&paths)?;
+    let error = start_service(&paths).unwrap_err().to_string();
+    assert!(error.contains("finish setup"), "{error}");
+    Ok(())
 }
