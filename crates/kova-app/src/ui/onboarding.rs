@@ -14,10 +14,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 type Gate = Arc<Mutex<std_mpsc::Receiver<()>>>;
 type Start = std_mpsc::Sender<()>;
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod sandbox;
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 
@@ -190,7 +190,7 @@ mod tests {
 
 #[derive(Default)]
 pub(super) struct Draft {
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     updates: Option<std_mpsc::Sender<sandbox::Update>>,
     portable: bool,
     locations: Option<Locations>,
@@ -305,11 +305,13 @@ pub(super) fn discover(paths: &KovaPaths, handle: &rune::AppHandle<UiState>) {
         s.snapshot.audio_inputs = inputs;
         s.snapshot.audio_outputs = outputs;
     });
-    let installed =
-        kova_opencode::installer::current(&paths.data_dir.join("runtime/opencode")).is_ok();
+    let data = paths.data_dir.clone();
+    let installed = kova_opencode::installer::current(&data.join("runtime/opencode")).is_ok();
     let hardware = system::Hardware::detect();
     handle.update(move |s, _| {
-        s.draft.managed_present = installed;
+        if s.draft.paths().data_dir == data {
+            s.draft.managed_present = installed;
+        }
         s.panel.system.hardware = Some(hardware);
         suggest_models(s);
     });
@@ -365,13 +367,10 @@ impl Draft {
         if path.metadata().is_ok_and(|m| m.len() > 256 * 1024) {
             let _ = std::fs::rename(&path, dir.join("setup.previous.log"));
         }
-        use std::os::unix::fs::OpenOptionsExt;
-        if let Ok(mut file) = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .mode(0o600)
-            .open(path)
-        {
+        let mut options = std::fs::OpenOptions::new();
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        if let Ok(mut file) = options.create(true).append(true).open(path) {
             for event in self.events.drain(..) {
                 let _ = writeln!(file, "{event}");
             }
@@ -460,9 +459,15 @@ fn scan(s: &mut UiState) {
     });
 }
 
-#[cfg(feature = "native-voice")]
+#[cfg(any(
+    all(target_os = "linux", feature = "native-voice"),
+    all(windows, feature = "windows-voice")
+))]
 fn test_mic(s: &mut UiState) {
-    use kova_voice::capture::PipeWireCapture;
+    #[cfg(all(target_os = "linux", feature = "native-voice"))]
+    use kova_voice::capture::PipeWireCapture as Capture;
+    #[cfg(all(windows, feature = "windows-voice"))]
+    use kova_voice::WasapiCapture as Capture;
     if s.draft.test.is_some() {
         s.draft.stop_test();
         return;
@@ -476,7 +481,7 @@ fn test_mic(s: &mut UiState) {
     s.draft.audio_error = "";
     std::thread::spawn(move || {
         let (tx, mut rx) = tokio::sync::mpsc::channel(16);
-        if let Ok(_capture) = PipeWireCapture::spawn(input, tx) {
+        if let Ok(_capture) = Capture::spawn(input, tx) {
             let mut last = Instant::now();
             let mut heard = last;
             let mut peak = 0f32;
@@ -521,9 +526,12 @@ fn voice(cfg: &KovaConfig) -> &str {
     }
 }
 
-#[cfg(feature = "native-voice")]
+#[cfg(any(
+    all(target_os = "linux", feature = "native-voice"),
+    all(windows, feature = "windows-voice")
+))]
 pub(super) fn play(s: &mut UiState) {
-    use kova_voice::{PLAYBACK_SAMPLE_RATE, PlaybackBuffer, playback::PipeWirePlayback};
+    use kova_voice::{PLAYBACK_SAMPLE_RATE, PlaybackBuffer};
     let Some(handle) = s.ui_handle.clone() else {
         return;
     };
@@ -540,7 +548,12 @@ pub(super) fn play(s: &mut UiState) {
         let play_clip = || -> anyhow::Result<()> {
             let (rate, pcm) = kova_voice::parse_wav_bytes(bytes).map_err(anyhow::Error::msg)?;
             let buffer = PlaybackBuffer::new();
-            let _stream = PipeWirePlayback::spawn(buffer.clone(), output)?;
+            #[cfg(target_os = "linux")]
+            let _stream = kova_voice::playback::PipeWirePlayback::spawn(buffer.clone(), output)?;
+            #[cfg(windows)]
+            let _stream = kova_voice::WasapiPlayback::spawn(
+                buffer.clone(), output, Arc::new(AtomicBool::new(false)),
+            )?;
             buffer.push_immediate(&kova_voice::resample_linear(
                 &pcm,
                 rate,
@@ -564,17 +577,23 @@ pub(super) fn play(s: &mut UiState) {
     });
 }
 
-#[cfg(not(feature = "native-voice"))]
+#[cfg(not(any(
+    all(target_os = "linux", feature = "native-voice"),
+    all(windows, feature = "windows-voice")
+)))]
 pub(super) fn play(_: &mut UiState) {}
-#[cfg(not(feature = "native-voice"))]
+#[cfg(not(any(
+    all(target_os = "linux", feature = "native-voice"),
+    all(windows, feature = "windows-voice")
+)))]
 fn test_mic(_: &mut UiState) {}
 
 fn run(s: &mut UiState) {
-    #[cfg(not(test))]
+    #[cfg(not(all(test, unix)))]
     let Some(handle) = s.ui_handle.clone() else {
         return;
     };
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     let Some(handle) = sandbox::Handle::for_state(s) else {
         return;
     };
@@ -860,16 +879,20 @@ fn welcome(s: &UiState, k: &Kit, o: &mut Vec<El>) -> El {
         d.background.map(|b| if b { "service" } else { "window" }),
         options(&[
             ("window", "Only while Kova is open"),
-            ("service", "Background service"),
+            ("service", if cfg!(windows) { "Start at login" } else { "Background service" }),
         ]),
         |s, id| s.draft.background = Some(id == "service"),
         k,
         o,
     );
     let mut rows = Vec::new();
-    if d.start.is_some()
-        && !KovaPaths::resolve().is_portable()
-        && std::env::current_exe().ok() != Some(Locations::installed().bin.join("kova"))
+    let resolve = KovaPaths::resolve();
+    let installed_bin = Locations::installed()
+        .bin
+        .join(format!("kova{}", std::env::consts::EXE_SUFFIX));
+    if !resolve.is_portable()
+        && (install::installer_entry(&resolve)
+            || std::env::current_exe().ok() != Some(installed_bin))
     {
         rows.push(setting_row(
             "Run Kova",
@@ -890,7 +913,14 @@ fn welcome(s: &UiState, k: &Kit, o: &mut Vec<El>) -> El {
                 |s, id| {
                     let portable = id == "portable";
                     let paths = if portable {
-                        KovaPaths::portable_paths().unwrap()
+                        let Some(paths) = KovaPaths::portable_paths() else {
+                            s.notice = Some((
+                                "Couldn't find the folder beside Kova for portable storage.".into(),
+                                true,
+                            ));
+                            return;
+                        };
+                        paths
                     } else {
                         KovaPaths::resolve()
                     };
@@ -913,9 +943,23 @@ fn welcome(s: &UiState, k: &Kit, o: &mut Vec<El>) -> El {
                         let d = &mut s.draft;
                         d.original = Some(cfg);
                         d.portable = portable;
+                        d.managed_present = false;
+                        d.verified = false;
                         d.background = portable.then_some(false);
                         d.existing = paths.config_file().is_file();
                         choose_source(s, s.draft.existing);
+                        if let Some(handle) = s.ui_handle.clone() {
+                            std::thread::spawn(move || {
+                                let installed = kova_opencode::installer::current(
+                                    &paths.data_dir.join("runtime/opencode"),
+                                ).is_ok();
+                                handle.update(move |s, _| {
+                                    if s.draft.paths().data_dir == paths.data_dir {
+                                        s.draft.managed_present = installed;
+                                    }
+                                });
+                            });
+                        }
                     }
                 },
                 k,
@@ -974,7 +1018,13 @@ fn welcome(s: &UiState, k: &Kit, o: &mut Vec<El>) -> El {
                                     }
                                     let l = s.draft.locations.as_mut().unwrap();
                                     let current = Locations::installed();
-                                    let name = ["kova", "config.toml", "", "chat.jsonl"][i];
+                                    let name = match i {
+                                        0 if cfg!(windows) => "kova.exe",
+                                        0 => "kova",
+                                        1 => "config.toml",
+                                        2 => "",
+                                        _ => "chat.jsonl",
+                                    };
                                     let old = [
                                         &current.bin,
                                         &current.settings,
@@ -1079,6 +1129,7 @@ fn welcome(s: &UiState, k: &Kit, o: &mut Vec<El>) -> El {
         rows.push(setting_row(
             "When should Kova run?",
             match d.background {
+                Some(true) if cfg!(windows) => "Start at login and keep running when the window closes.",
                 Some(true) => "Start at login and stay in the tray when the window closes.",
                 Some(false) => "Closing the window stops Kova and releases the microphone.",
                 None => "Choose whether Kova should stay available after you close it.",
@@ -1257,7 +1308,10 @@ fn audio(s: &UiState, k: &Kit, o: &mut Vec<El>) -> El {
         microphone_select(s, k, o),
         k,
     )];
-    #[cfg(all(target_os = "linux", feature = "native-voice"))]
+    #[cfg(any(
+        all(target_os = "linux", feature = "native-voice"),
+        all(windows, feature = "windows-voice")
+    ))]
     {
         rows.push(setting_row(
             "Input model",
@@ -1550,11 +1604,48 @@ fn audio(s: &UiState, k: &Kit, o: &mut Vec<El>) -> El {
     section_card("", rows, k)
 }
 
+// Keep in sync with the pinned managed OpenCode release in kova-opencode.
+const OPENCODE_INSTALLED_BYTES: u64 = if cfg!(windows) {
+    270_463_880
+} else {
+    268_363_952
+};
+
+fn app_bytes() -> u64 {
+    let Ok(exe) = std::env::current_exe() else {
+        return 0;
+    };
+    let total = exe.metadata().map_or(0, |m| m.len());
+    #[cfg(windows)]
+    let mut total = total;
+    #[cfg(windows)]
+    if let Some(dir) = exe.parent() {
+        for name in crate::updates::portable::REQUIRED
+            .into_iter()
+            .chain(crate::updates::portable::DATA)
+        {
+            let path = dir.join(name);
+            if path != exe {
+                total = total.saturating_add(path.metadata().map_or(0, |m| m.len()));
+            }
+        }
+    }
+    total
+}
+
 fn review(s: &UiState, k: &Kit) -> El {
     let d = &s.draft;
     let c = &s.snapshot.config;
     let assistant = c.dictation.mode != Mode::Dictation;
     let mut total = 0;
+    let mut footprint = app_bytes();
+    #[cfg(windows)]
+    if d.portable {
+        // The portable launcher stays alongside the unpacked application.
+        if let Some(source) = std::env::var_os("KOVA_SETUP_SOURCE") {
+            footprint = footprint.saturating_add(std::fs::metadata(source).map_or(0, |m| m.len()));
+        }
+    }
     let progress = d.downloads.snapshot();
     let mut list = col().w_full().gap(10.);
     let mut item = |name: &str, status: String, fraction: f32| {
@@ -1578,7 +1669,9 @@ fn review(s: &UiState, k: &Kit) -> El {
             id if id == c.voice.stt_model.id() => format!("Speech recognition · {}", c.voice.stt_model.label()),
             _ => spec.label.to_owned(),
         };
-        let installed = spec.is_installed(&c.tts.models_dir);
+        let installed_bytes = spec.installed_bytes(&c.tts.models_dir);
+        let installed = installed_bytes.is_some();
+        footprint = footprint.saturating_add(installed_bytes.unwrap_or(spec.extracted_bytes));
         if !installed {
             total += spec.expected_bytes;
         }
@@ -1602,6 +1695,7 @@ fn review(s: &UiState, k: &Kit) -> El {
         && (d.source == Some("managed")
             || (d.source == Some("saved") && c.brain.connection_id.as_deref() == Some("@managed")));
     if managed {
+        footprint = footprint.saturating_add(OPENCODE_INSTALLED_BYTES);
         let bytes = kova_opencode::installer::DOWNLOAD_BYTES;
         if !d.managed_present {
             total += bytes;
@@ -1620,10 +1714,17 @@ fn review(s: &UiState, k: &Kit) -> El {
         );
     }
     let mut rows = vec![list];
+    rows.push(hint(
+        &format!(
+            "Internet is required during installation. Estimated space after install: {}.",
+            human_bytes(footprint)
+        ),
+        k,
+    ));
     let startup = if d.portable {
         "Portable · Window only"
     } else if d.background == Some(true) {
-        "Background service at login"
+        if cfg!(windows) { "Start at login" } else { "Background service at login" }
     } else {
         "Only while open"
     };
@@ -2040,4 +2141,116 @@ pub(super) fn wizard(s: &UiState, step: usize, k: &Kit, o: &mut Vec<El>, height:
                 .event(&format!("page {step} pointer down {:.0} {:.0}", p.x, p.y))
         })
         .child(row().w_full().justify_center().child(content))
+}
+
+#[cfg(test)]
+mod shots {
+    use super::*;
+
+    fn screenshot_state(portable: bool, step: usize) -> UiState {
+        let mut s = crate::ui::preview_state(NavPage::General);
+        s.panel.wizard = Some(step);
+        s.snapshot.config.panel.setup_pending = true;
+        s.draft.offline = true;
+        s.draft.portable = portable;
+        s.draft.background = Some(false);
+        s.draft.mode_chosen = true;
+        s.draft.locations = Some(Locations::installed());
+        s.draft.existing = false;
+        s.draft.reuse = false;
+        s.draft.original = Some(s.snapshot.config.clone());
+        s.snapshot.config.dictation.mode = Mode::Assistant;
+        s
+    }
+
+    fn rendered_text(rt: &rune::Runtime<UiState>) -> String {
+        rt.elements()
+            .iter()
+            .filter_map(|element| element.text.as_deref())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    fn save_png(rt: &mut rune::Runtime<UiState>, name: &str) {
+        rt.frame(0.);
+        rt.frame(0.1);
+        use rune::render::{Gpu, OFFSCREEN_FORMAT, Offscreen, Renderer};
+        let Gpu { device, queue, .. } = Gpu::headless();
+        let mut renderer = Renderer::new(&device, OFFSCREEN_FORMAT);
+        let (width, height) = (1100, 1400);
+        let target = Offscreen::new(&device, width, height);
+        renderer.render_runtime_to_offscreen(&device, &queue, &target, rt);
+        let rgba = target.read(&device);
+        let dir = std::env::var_os("KOVA_SETUP_SHOTS_DIR")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::env::temp_dir().join("kova-setup-shots"));
+        std::fs::create_dir_all(&dir).unwrap();
+        rune::render::write_png(&dir.join(format!("{name}.png")), width, height, &rgba)
+            .expect("write setup screenshot");
+    }
+
+    #[test]
+    fn setup_review_states_internet_and_install_size() {
+        let mut state = screenshot_state(false, 5);
+        state.draft.source = Some("managed");
+        let mut rt = rune::Runtime::new(state, view, (1100., 1400.), rune::Env::new(true, 1.));
+        rt.frame(0.);
+        let text = rendered_text(&rt);
+        assert!(text.contains("Internet is required during installation."), "{text}");
+        assert!(text.contains("Estimated space after install:"), "{text}");
+        assert!(text.contains("Managed OpenCode"), "{text}");
+    }
+
+    #[test]
+    fn setup_welcome_shares_installation_and_folder_choices() {
+        let mut state = screenshot_state(false, 0);
+        state.draft.folders = true;
+        let mut rt = rune::Runtime::new(state, view, (1100., 1400.), rune::Env::new(true, 1.));
+        rt.frame(0.);
+        let text = rendered_text(&rt);
+        for expected in [
+            "Run Kova",
+            "Install on this computer",
+            "Hide folders",
+            "Application",
+            "Settings",
+            "Models",
+            "Local chat",
+        ] {
+            assert!(text.contains(expected), "missing {expected}: {text}");
+        }
+        assert!(!text.contains("DLL"), "{text}");
+    }
+
+    #[test]
+    fn setup_shots() {
+        if std::env::var_os("KOVA_SETUP_SHOTS").is_none() {
+            return;
+        }
+        let mut rt = rune::Runtime::new(
+            screenshot_state(false, 0),
+            view,
+            (1100., 1400.),
+            rune::Env::new(true, 1.),
+        );
+        save_png(&mut rt, "installed");
+
+        let mut rt = rune::Runtime::new(
+            screenshot_state(true, 0),
+            view,
+            (1100., 1400.),
+            rune::Env::new(true, 1.),
+        );
+        save_png(&mut rt, "portable");
+
+        let mut state = screenshot_state(false, 0);
+        state.draft.folders = true;
+        let mut rt = rune::Runtime::new(state, view, (1100., 1400.), rune::Env::new(true, 1.));
+        save_png(&mut rt, "folders");
+
+        let mut state = screenshot_state(false, 5);
+        state.draft.source = Some("managed");
+        let mut rt = rune::Runtime::new(state, view, (1100., 1400.), rune::Env::new(true, 1.));
+        save_png(&mut rt, "review");
+    }
 }

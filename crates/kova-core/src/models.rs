@@ -55,6 +55,8 @@ pub struct ModelSpec {
     pub sentinel_file: &'static str,
     pub archive: ModelArchive,
     pub expected_bytes: u64,
+    /// Estimated installed size after extraction, in bytes.
+    pub extracted_bytes: u64,
     pub sources: &'static [ModelSourceFile],
 }
 
@@ -146,7 +148,8 @@ pub const MODEL_CATALOG: &[ModelSpec] = &[
         rel_path: "kws",
         sentinel_file: "tokens.txt",
         archive: ModelArchive::TarBz2Strip1,
-        expected_bytes: 19_000_000,
+        expected_bytes: 17_626_723,
+        extracted_bytes: 20_126_636,
         sources: &[ModelSourceFile {
             filename: "sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01.tar.bz2",
             url: "https://github.com/k2-fsa/sherpa-onnx/releases/download/kws-models/sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01.tar.bz2",
@@ -162,6 +165,7 @@ pub const MODEL_CATALOG: &[ModelSpec] = &[
         sentinel_file: "",
         archive: ModelArchive::SingleFile,
         expected_bytes: 2_327_524,
+        extracted_bytes: 2_327_524,
         sources: &[ModelSourceFile {
             filename: "silero_vad.onnx",
             url: "https://raw.githubusercontent.com/snakers4/silero-vad/57053ec6ef95ab4704d380e3ff5b98c2f093586c/src/silero_vad/data/silero_vad.onnx",
@@ -181,6 +185,7 @@ pub const MODEL_CATALOG: &[ModelSpec] = &[
         sentinel_file: "",
         archive: ModelArchive::SingleFile,
         expected_bytes: 731_357_568,
+        extracted_bytes: 731_357_568,
         sources: &[ModelSourceFile {
             filename: "parakeet-unified-en-0.6b-Q8_0.gguf",
             url: "https://huggingface.co/handy-computer/parakeet-unified-en-0.6b-gguf/resolve/7e948f21b7bdbac698d3318db9d350f1096f3b6c/parakeet-unified-en-0.6b-Q8_0.gguf",
@@ -200,6 +205,7 @@ pub const MODEL_CATALOG: &[ModelSpec] = &[
         sentinel_file: "",
         archive: ModelArchive::SingleFile,
         expected_bytes: 751_094_240,
+        extracted_bytes: 751_094_240,
         sources: &[ModelSourceFile {
             filename: "nemotron-3.5-asr-streaming-0.6b-Q8_0.gguf",
             url: "https://huggingface.co/handy-computer/nemotron-3.5-asr-streaming-0.6b-gguf/resolve/53ce288f69326b415aeef030cfcb02a08a8096dd/nemotron-3.5-asr-streaming-0.6b-Q8_0.gguf",
@@ -215,6 +221,7 @@ pub const MODEL_CATALOG: &[ModelSpec] = &[
         sentinel_file: "",
         archive: ModelArchive::SingleFile,
         expected_bytes: 729_574_912,
+        extracted_bytes: 729_574_912,
         sources: &[ModelSourceFile {
             filename: "parakeet-tdt-0.6b-v2-Q8_0.gguf",
             url: "https://huggingface.co/handy-computer/parakeet-tdt-0.6b-v2-gguf/resolve/58239cf6d0ecb0af921e7936c1e5e0a8dba91dbb/parakeet-tdt-0.6b-v2-Q8_0.gguf",
@@ -230,6 +237,7 @@ pub const MODEL_CATALOG: &[ModelSpec] = &[
         sentinel_file: "",
         archive: ModelArchive::SingleFile,
         expected_bytes: 739_508_576,
+        extracted_bytes: 739_508_576,
         sources: &[ModelSourceFile {
             filename: "parakeet-tdt-0.6b-v3-Q8_0.gguf",
             url: "https://huggingface.co/handy-computer/parakeet-tdt-0.6b-v3-gguf/resolve/d8d8c32cb2017c57e5307767343e97870f8a7f53/parakeet-tdt-0.6b-v3-Q8_0.gguf",
@@ -244,7 +252,8 @@ pub const MODEL_CATALOG: &[ModelSpec] = &[
         rel_path: "parakeet",
         sentinel_file: "encoder.int8.onnx",
         archive: ModelArchive::TarBz2Strip1,
-        expected_bytes: 465_000_000,
+        expected_bytes: 482_440_461,
+        extracted_bytes: 661_532_833,
         sources: &[ModelSourceFile {
             filename: "sherpa-onnx-nemo-parakeet-tdt-0.6b-v2-int8.tar.bz2",
             url: "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-nemo-parakeet-tdt-0.6b-v2-int8.tar.bz2",
@@ -260,6 +269,7 @@ pub const MODEL_CATALOG: &[ModelSpec] = &[
         sentinel_file: "",
         archive: ModelArchive::SingleFile,
         expected_bytes: 26_600_000,
+        extracted_bytes: 26_600_000,
         sources: &[ModelSourceFile {
             filename: "wespeaker_en_voxceleb_resnet34_LM.onnx",
             url: "https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/wespeaker_en_voxceleb_resnet34_LM.onnx",
@@ -275,6 +285,7 @@ pub const MODEL_CATALOG: &[ModelSpec] = &[
         sentinel_file: "",
         archive: ModelArchive::MultiFile,
         expected_bytes: 14_500_000,
+        extracted_bytes: 14_500_000,
         sources: &[
             ModelSourceFile {
                 filename: "melspectrogram.onnx",
@@ -303,6 +314,7 @@ pub const MODEL_CATALOG: &[ModelSpec] = &[
         sentinel_file: "model.int8.onnx",
         archive: ModelArchive::TarBz2Strip1,
         expected_bytes: 132_353_410,
+        extracted_bytes: 189_884_007,
         sources: &[ModelSourceFile {
             filename: "kokoro-int8-multi-lang-v1_0.tar.bz2",
             url: "https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/kokoro-int8-multi-lang-v1_0.tar.bz2",
@@ -319,6 +331,7 @@ pub const MODEL_CATALOG: &[ModelSpec] = &[
         sentinel_file: "",
         archive: ModelArchive::SingleFile,
         expected_bytes: 80_200_000,
+        extracted_bytes: 80_200_000,
         sources: &[ModelSourceFile {
             filename: "snac.onnx",
             url: "https://huggingface.co/onnx-community/snac_24khz-ONNX/resolve/f317cdff7efb7b2a63148c9e68bbb0320fe629a1/onnx/decoder_model.onnx",
@@ -334,6 +347,7 @@ pub const MODEL_CATALOG: &[ModelSpec] = &[
         sentinel_file: "",
         archive: ModelArchive::SingleFile,
         expected_bytes: 2_019_000_000,
+        extracted_bytes: 2_019_000_000,
         sources: &[ModelSourceFile {
             filename: "orpheus-3b-q4_k_m.gguf",
             url: "https://huggingface.co/unsloth/orpheus-3b-0.1-ft-GGUF/resolve/e2b00302c46af8205f521f60016600aa25a068e6/orpheus-3b-0.1-ft-Q4_K_M.gguf",

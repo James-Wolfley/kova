@@ -1,27 +1,32 @@
 # Kova on Windows x64
 
-Extract the entire archive to a permanent folder your account can write to.
-Keep the DLLs beside `kova.exe`. Kova needs write access there to update itself.
-Windows builds currently lack a publisher signature. [Check the ZIP](alpha.md#windows-x64)
-before extraction. If SmartScreen offers
+Open `kova-windows-x64.exe` to set up Kova. Choose **Installed** for a Start menu
+shortcut or **Portable** to keep Kova and its `KovaData` folder together.
+Choose a writable location so Kova can update itself. Setup needs internet
+access for speech models and optional managed OpenCode.
+Windows builds currently lack a publisher signature. [Check the download](alpha.md#windows-x64)
+before opening it. If SmartScreen offers
 **More info → Run anyway**, that choice applies to this launch. If Smart App
 Control or an administrator blocks the app, leave those protections enabled.
 Kova cannot guarantee installation on those systems.
 After installation, **System → Updates** can automatically install releases
 with a valid Kova signature. See [updates and rollback](updates.md).
 Install Microsoft's Visual C++ 2015–2022 x64 Redistributable if the runtime is missing.
-Run `kova.exe` to open the control panel. In Brain settings, choose **Managed by Kova**
-to install a private copy of OpenCode or pair an existing server. For offline setup,
-choose **Use local file** and supply the [pinned baseline ZIP or EXE](opencode-brain-and-workers.md#managed-runtime-on-linux-and-windows).
-Use the model installer for local recognition and your chosen voice. Allow desktop
-apps microphone access in Windows privacy settings.
+Choose how you'll use Kova and when it should run.
+**Dictation only** works without an account. For the assistant, choose
+**Managed by Kova** to install a private copy of OpenCode or pair an existing server.
+Allow desktop apps microphone access in Windows privacy settings.
+Check your devices and review the downloads and licenses. Select **Install**,
+then **Continue to Kova** after verification. If you close setup early, Kova
+stops the processes it started and asks you to finish setup next time.
 
 Use **Assistant → Voice preview** to listen to a sample or check speed silently.
 To stop Kova completely, choose **Quit Kova** at the bottom of the sidebar.
 
 `service enable` adds the current executable to the current user's Run key.
 `service disable` removes that entry. The daemon runs in your desktop session.
-Closing the panel leaves it running. Stop it before replacing the executable.
+With **Only while Kova is open**, closing the panel stops Kova. With **Start
+at login**, use **Quit Kova** before replacing the executable.
 Settings live under `%APPDATA%\kova`, with models, state and `daemon.log` under
 `%LOCALAPPDATA%\kova`. The log is append-only.
 
@@ -57,7 +62,8 @@ pwsh -File .\scripts\test-windows-package.ps1
 ```
 
 The build script verifies the sherpa-onnx 2.0.3 archive, links its ONNX Runtime
-1.28.2 import library and creates `target\windows-vulkan\kova-x64.zip`.
+1.28.2 import library and creates `kova-windows-x64.exe` and the update archive
+`kova-x64.zip` under `target\windows-vulkan`.
 The local test starts a daemon in temporary directories and checks IPC,
 managed runtime status, mute and shutdown. Pass `-Exe` to test another
 unpacked package.
@@ -79,7 +85,7 @@ from the installed graphics driver. The build host needs no GPU.
 
 ```bash
 XWIN_ACCEPT_LICENSE=1 ./scripts/cross-windows.sh
-sha256sum target/packages/kova-windows-x64-vulkan.zip
+sha256sum target/packages/kova-windows-x64.{exe,zip}
 ```
 
 The first build caches the Windows SDK, CRT and Sherpa under `target/cross-tools`.
@@ -93,8 +99,8 @@ first, then run this with the digest from the build host:
 
 ```powershell
 $digest = Read-Host "SHA256 from the build host"
-python scripts\cross\smoke.py kova-windows-x64-vulkan.zip $digest kokoro
-python scripts\cross\smoke.py kova-windows-x64-vulkan.zip $digest orpheus
+python scripts\cross\smoke.py kova-windows-x64.zip $digest kokoro
+python scripts\cross\smoke.py kova-windows-x64.zip $digest orpheus
 ```
 
 The check extracts into a temporary directory, restricts `PATH` to System32,

@@ -258,7 +258,7 @@ fn install(state: &UiState, status: &Status, k: &Kit) -> El {
 }
 
 #[cfg(windows)]
-fn show_directory(folder: &Path) -> bool {
+pub(super) fn show_directory(folder: &Path) -> bool {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL};
     let wide: Vec<u16> = folder.as_os_str().encode_wide().chain([0]).collect();

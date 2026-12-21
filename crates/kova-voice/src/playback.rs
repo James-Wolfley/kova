@@ -326,6 +326,10 @@ impl PlaybackBuffer {
         q.cues.extend(samples.iter().copied());
     }
 
+    pub(crate) fn cue_pending(&self) -> bool {
+        self.inner.0.try_lock().map_or(true, |q| !q.cues.is_empty())
+    }
+
     /// Waits until all queued audio finishes draining (or `cancel` trips).
     pub fn wait_until_drained(&self, cancel: &Arc<AtomicBool>) {
         let (lock, cvar) = &*self.inner;

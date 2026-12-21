@@ -13,6 +13,9 @@ mod memory;
 mod model_manager;
 #[cfg_attr(windows, path = "windows/service.rs")]
 mod service;
+#[cfg(all(windows, feature = "ui"))]
+#[path = "windows/icon.rs"]
+mod icon;
 mod tts_cli;
 mod voice_preview;
 #[cfg(any(target_os = "linux", windows))]
@@ -24,6 +27,10 @@ mod overlay;
 mod tray;
 #[cfg(feature = "ui")]
 mod ui;
+#[cfg(feature = "ui")]
+mod uninstall;
+#[cfg(feature = "ui")]
+mod removal_window;
 mod local_opencode;
 
 use anyhow::Result;
@@ -44,6 +51,9 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    #[cfg(bundled_licenses)]
+    /// Print the license and third-party notices included in this download.
+    Licenses,
     #[cfg(any(target_os = "linux", windows))]
     /// Check, install or roll back signed Kova releases.
     Update {
@@ -177,10 +187,13 @@ enum OverlayCtlAction {
     Hide,
 }
 
-#[cfg(target_os = "linux")]
 mod install;
 
 fn main() -> Result<()> {
+    #[cfg(feature = "ui")]
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--finish-uninstall")) {
+        return uninstall::finish();
+    }
     #[cfg(all(windows, feature = "ui"))]
     {
         use windows_sys::Win32::System::Console::*;
@@ -208,8 +221,23 @@ fn main() -> Result<()> {
         .init();
 
     let paths = KovaPaths::resolve();
+    #[cfg(feature = "ui")]
+    let _in_use = match &cli.command {
+        None | Some(Command::Daemon | Command::Overlay | Command::Chat { .. }
+            | Command::Ui { .. } | Command::Update { .. }) => Some(uninstall::in_use(&paths)?),
+        _ => None,
+    };
 
     match cli.command {
+        #[cfg(bundled_licenses)]
+        Some(Command::Licenses) => {
+            use std::io::Write;
+            let mut out = std::io::stdout().lock();
+            out.write_all(include_bytes!("../../../LICENSE"))?;
+            out.write_all(b"\n")?;
+            out.write_all(include_bytes!(env!("KOVA_LINUX_NOTICES")))?;
+            Ok(())
+        }
         #[cfg(any(target_os = "linux", windows))]
         Some(Command::Update { action }) => {
             println!("{}", updates::run(&paths, action)?);
@@ -218,7 +246,6 @@ fn main() -> Result<()> {
         Some(Command::Tts(tts)) => tts.run(&paths),
         Some(Command::Transcribe { wav }) => transcribe(&paths, &wav),
         None => {
-            #[cfg(target_os = "linux")]
             if install::installer_entry(&paths)
                 || kova_core::KovaConfig::load(&paths)?.panel.setup_pending
             {
@@ -230,7 +257,7 @@ fn main() -> Result<()> {
                     use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR};
                     MessageBoxW(
                         std::ptr::null_mut(),
-                        windows_sys::w!("Kova couldn't start. Make sure you extracted the entire ZIP into a folder you can write to, then open Kova again."),
+                        windows_sys::w!("Kova couldn't start. Check that the application and data folders are writable, then try again."),
                         windows_sys::w!("Kova"),
                         MB_ICONERROR,
                     );
@@ -254,7 +281,6 @@ fn main() -> Result<()> {
             run_service(&paths, action)
         }
         Some(Command::Ui { rune_args }) => {
-            #[cfg(target_os = "linux")]
             if kova_core::KovaConfig::load(&paths)?.panel.setup_pending {
                 return launch_ui(paths);
             }
@@ -268,7 +294,6 @@ fn main() -> Result<()> {
             launch_ui(paths)
         }
         Some(Command::Chat { rune_args }) => {
-            #[cfg(target_os = "linux")]
             if kova_core::KovaConfig::load(&paths)?.panel.setup_pending {
                 return launch_ui(paths);
             }
@@ -293,6 +318,26 @@ fn main() -> Result<()> {
 fn launch_ui(paths: KovaPaths) -> Result<()> {
     #[cfg(feature = "ui")]
     {
+        #[cfg(windows)]
+        let _setup_lock = if install::installer_entry(&paths)
+            || kova_core::KovaConfig::load(&paths)?.panel.setup_pending {
+            use std::os::windows::fs::OpenOptionsExt;
+            std::fs::create_dir_all(&paths.runtime_dir)?;
+            match std::fs::File::options().write(true).create(true).truncate(false)
+                .share_mode(0).open(paths.runtime_dir.join("setup.lock"))
+            {
+                Ok(lock) => Some(lock),
+                Err(err) if err.raw_os_error() == Some(32) => {
+                    use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_OK};
+                    // SAFETY: both messages are static, null-terminated UTF-16.
+                    unsafe {
+                        MessageBoxW(std::ptr::null_mut(), windows_sys::w!("Setup is already open. Finish it in the first Kova window."), windows_sys::w!("Kova"), MB_OK);
+                    }
+                    return Ok(());
+                }
+                Err(err) => return Err(err.into()),
+            }
+        } else { None };
         ui::run_ui(paths);
         Ok(())
     }
@@ -344,6 +389,11 @@ fn run_service(paths: &KovaPaths, action: ServiceAction) -> Result<()> {
             println!("Kova service restarted.");
         }
         ServiceAction::Enable => {
+            #[cfg(windows)]
+            anyhow::ensure!(
+                !kova_core::KovaConfig::load(paths)?.panel.setup_pending,
+                "Finish setup before enabling startup at login."
+            );
             service::set_enabled(true)?;
             println!("Kova service enabled at login.");
         }
@@ -377,7 +427,6 @@ fn ensure_daemon_started(paths: &KovaPaths) -> Result<()> {
     if rt.block_on(ipc::is_daemon_running(paths)) {
         return Ok(());
     }
-    #[cfg(target_os = "linux")]
     if kova_core::KovaConfig::load(paths)?.panel.foreground_only {
         return service::start_foreground(paths);
     }

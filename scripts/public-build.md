@@ -31,13 +31,18 @@ for dependency downloads. It builds a Git archive in `/src` with a fresh
 home and hostname. Native compilers that ignore prefix maps can retain
 these generic paths.
 
-Use only the path printed on stdout after success. A failed build leaves
+Use only the paths printed on stdout after success. A failed build leaves
 any previous output untouched. The unsigned Linux executable or Windows
-ZIP lands in `target/public/<platform>-vulkan/`. Run the scan again
-on final files before publishing, including any repackaged or signed files:
+downloads land in `target/public/<platform>-vulkan/`. On Windows,
+`kova-windows-x64.exe` is the main user download and
+`kova-windows-x64.zip` remains the legacy signed in-app update payload.
+Run the scan again on final files before publishing, including any repackaged
+or signed files:
 
 ```sh
 python3 scripts/public-scan.py target/public/linux-vulkan/kova
+python3 scripts/public-scan.py target/public/windows-vulkan/kova-windows-x64.exe \
+    target/public/windows-vulkan/kova-windows-x64.zip
 python3 scripts/public-test.py
 ```
 

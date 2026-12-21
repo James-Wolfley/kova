@@ -6,12 +6,16 @@ Dictate locally on Windows or Linux, or connect OpenCode to ask questions and ru
 
 ## Install Kova
 
-Open the [downloads page](https://github.com/James-Wolfley/kova/releases) and look under **Assets**. During the alpha, choose the newest version marked **Pre-release**.
+Open the newest [pre-release](https://github.com/James-Wolfley/kova/releases) and choose your platform under **Download**. Kova handles the update metadata automatically.
 
 | Your computer | What to download | How to open it |
 | --- | --- | --- |
-| Windows 64-bit | `kova-windows-x64-vulkan.zip` | Right-click the ZIP, choose **Extract All**, then open **Kova** in the extracted folder. Keep the files together. |
-| Linux 64-bit | `kova-linux-x86_64` | Follow the [file manager steps](docs/alpha.md#linux-x64). This build requires glibc 2.44 or newer. |
+| Windows 64-bit | `kova-windows-x64.exe` | Open the downloaded program. Kova sets up its runtime libraries for you. |
+| Linux 64-bit | `kova-linux-x64` | Follow the [file manager steps](docs/alpha.md#linux-x64). This build requires glibc 2.44 or newer. |
+
+Choose **Installed** for an application menu entry and optional login startup. Use **Change folders** to choose where Kova saves the application, settings, models and local chat. For **Portable**, put the download in a writable folder first. Move it and its `KovaData` folder together. Portable Kova only runs while open.
+
+Connect to the internet during setup to download the selected models and, if requested, managed OpenCode. Local dictation works offline afterwards. **Review and install** shows the estimated disk space required.
 
 Kova needs the Vulkan loader to open. On Windows, install the latest graphics driver for your card. On Linux, install the Vulkan loader through your software manager.
 
@@ -38,6 +42,10 @@ If you keep speaking before the confirmation pause ends, "paste and send" stays 
 Say "Stop Kova" or "Go away Kova" to silence Kova and hide the overlay. During dictation, Kova keeps any available draft in Dictation without copying, pasting or sending it. Work you already submitted can finish in the background.
 
 Change your microphone or speaker in **System → Audio devices**. **Test dictation** keeps the result in Kova even when you normally paste into another app.
+
+Turn on **Mute speakers for assistant** in **Assistant → Output** or **Mute speakers for dictation** in **Dictation → Recording**. Both start off. Assistant muting starts when you speak. Dictation stays quiet through pauses until you finish or cancel. Kova mutes only the default playback device and restores that same device if it was previously audible. It leaves your microphone and individual app volumes alone. People in a call can still hear you.
+
+Use **Pause media** on either page to pause music and video independently of speaker muting. When you finish or cancel, Kova asks the player to resume only if the track Kova paused is still paused. Players must identify the track through MPRIS on Linux or Windows media sessions. For calls and other audio without playback controls, use **Mute speakers**.
 
 The pill shows up to three lines and scrolls as you speak. Turn on **System → Diagnostics → Preview diagnostics** to see how often live text changes earlier words. Counts reset with each recording. The diagnostic log excludes your words and audio.
 
@@ -85,6 +93,19 @@ Choose **Both** in Dictation to keep assistant listening and dictation shortcuts
 Open **System → Updates**. Choose **Dev** for early versions or **Release** for stable versions. New alpha installations start on Dev. Switching to Release keeps your current version until a newer stable one is available.
 
 Select **Check now**, then **Install** and confirm. Choose **Quit Kova** and reopen the app. To get future updates automatically, enable **Daily checks** and **Automatic installs**. If an update causes trouble, select **Roll back** to restore the previous version.
+
+## Uninstall Kova
+
+Open **System → Preferences → Uninstall Kova** on Linux or Windows.
+**Keep my data** removes the application and its startup entries so you can
+reinstall with the same settings, history, credentials and models. Choose
+**Delete my Kova data** for a fresh start. Review the paths and estimated
+sizes, then confirm deletion. Close other Kova windows first.
+
+Save any backup you want to keep outside Kova's data folders. A full wipe
+includes the local assistant workspace and managed OpenCode profile. It leaves
+external projects, separate OpenCode installations, downloaded installers
+and external backups alone. It doesn't delete online accounts.
 
 ## Need help?
 

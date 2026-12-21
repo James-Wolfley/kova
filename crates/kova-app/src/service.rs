@@ -34,11 +34,16 @@ fn resolve_kova_binary() -> String {
         .unwrap_or_else(|| "kova".to_string())
 }
 
-fn unit_contents() -> String {
-    let exe = resolve_kova_binary()
+pub(crate) fn unit_exec(exe: &str) -> String {
+    let exe = exe
         .replace('%', "%%")
         .replace('\\', "\\\\")
         .replace('"', "\\\"");
+    format!("ExecStart=\"{exe}\" daemon")
+}
+
+fn unit_contents() -> String {
+    let exec = unit_exec(&resolve_kova_binary());
     format!(
         "[Unit]\n\
          Description=Kova Voice Assistant & OpenCode Orchestrator\n\
@@ -47,7 +52,7 @@ fn unit_contents() -> String {
          \n\
          [Service]\n\
          Type=simple\n\
-         ExecStart=\"{exe}\" daemon\n\
+         {exec}\n\
          Restart=on-failure\n\
          RestartSec=2\n\
          Environment=RUST_LOG=info\n\

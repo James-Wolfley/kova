@@ -1,6 +1,4 @@
 use super::*;
-#[cfg(not(target_os = "linux"))]
-use kova_core::dictation::Mode;
 use kova_core::{KovaConfig, config::PanelPreferences};
 use serde_json::{Value, json};
 use std::{
@@ -124,7 +122,18 @@ const PORTABLE: &[(&str, &[&str])] = &[
             "toggle_hotkey",
         ],
     ),
-    ("", &["output_mode", "chat_width", "show_tool_summary"]),
+    (
+        "",
+        &[
+            "output_mode",
+            "chat_width",
+            "show_tool_summary",
+            "mute_speakers_assistant",
+            "mute_speakers_dictation",
+            "pause_media_assistant",
+            "pause_media_dictation",
+        ],
+    ),
 ];
 fn transfer(target: &mut Value, source: &Value, section: Option<&str>) {
     for &(group, keys) in PORTABLE {
@@ -247,7 +256,6 @@ fn write_backup(path: &Path, b: &Backup) -> anyhow::Result<()> {
     Ok(())
 }
 
-#[cfg(target_os = "linux")]
 pub(super) fn import_setup(s: &mut UiState, path: &std::path::Path) -> anyhow::Result<()> {
     let backup = read_backup(path)?;
     anyhow::ensure!(
@@ -272,6 +280,11 @@ pub(super) fn import_setup(s: &mut UiState, path: &std::path::Path) -> anyhow::R
     let mut config:KovaConfig=serde_json::from_value(current)
         .map_err(|_|anyhow::anyhow!("These settings are incompatible with Kova."))?;
     config.voice.clamp();
+    #[cfg(windows)]
+    if config.voice.stt_model != SttModel::Sherpa {
+        config.voice.stt_model = SttModel::Sherpa;
+        s.notice = Some(("This Windows build uses Parakeet with Sherpa for speech recognition.".into(), false));
+    }
     config.tts.clamp();
     if let Some(terms) = backup.vocabulary {
         config.vocabulary = terms;
@@ -512,13 +525,7 @@ pub(super) fn general_controls(state: &UiState, k: &Kit, mut page: El) -> El {
         .child(
             Button::new("Run setup")
                 .on_press(|s: &mut UiState| {
-                    #[cfg(target_os="linux")]
                     onboarding::reopen(s);
-                    #[cfg(not(target_os="linux"))]
-                    {
-                    s.check_system(false);
-                    s.panel.wizard = Some(0);
-                    }
                 })
                 .build(k),
         )
@@ -825,6 +832,7 @@ impl UiState {
         }
     }
 }
+#[cfg(unix)]
 fn command(program: &str, args: &[&str]) -> Option<String> {
     command_with_timeout(Command::new(program).args(args), PROBE_TIMEOUT)
 }
@@ -1046,179 +1054,6 @@ impl Hardware {
 }
 
 // Step IDs are shared with the setup, audio and voice controls.
-#[cfg(not(target_os = "linux"))]
-fn setup_route(mode: Mode) -> &'static [usize] {
-    match mode {
-        Mode::Dictation => &[0, 3, 7, 6],
-        Mode::Assistant => &[0, 1, 2, 3, 4, 5, 6],
-        Mode::Both => &[0, 1, 2, 3, 4, 7, 5, 6],
-    }
-}
-
-#[cfg(not(target_os = "linux"))]
-pub(super) fn wizard(state: &UiState, step: usize, k: &Kit, overlays: &mut Vec<El>) -> El {
-    let mode = state.snapshot.config.dictation.mode;
-    let route = setup_route(mode);
-    let position = route.iter().position(|&id| id == step).unwrap_or(0);
-    let step = route[position];
-    let names = [
-        "How will you use Kova?",
-        "Connect OpenCode",
-        "Choose your Brain",
-        "Audio devices",
-        "Listening mode",
-        "Choose a voice (optional)",
-        "Test Kova",
-        "Set up dictation",
-    ];
-    let mut content = col()
-        .w_full()
-        .gap(16.)
-        .px(20.)
-        .py(12.)
-        .scroll(ScrollSpec::default())
-        .grow(1.)
-        .min_h(0.);
-    content = match step {
-        0 => {
-            let content = content.child(section_card("", vec![dictation::mode_row(state, k, overlays)], k));
-            if mode == Mode::Dictation {
-                content.child(hint("You only need a microphone and the local listening models. You can add a voice later in Assistant.", k))
-            } else {
-                content.child(health(state, k)).child(
-                    Button::new("Check again")
-                        .on_press(|s: &mut UiState| s.check_system(false))
-                        .build(k),
-                )
-            }
-        }
-        1 => {
-            let content = content.child(setup::card(state, k));
-            if state.setup.pair && !state.setup.switching() && state.setup.confirm.is_none() {
-                connections_page(state, k, overlays, content)
-            } else {
-                content
-            }
-        }
-        2 => brain_page(state, k, overlays, content),
-        3 if mode == Mode::Dictation => content
-            .child(audio_devices(state, k, overlays))
-            .child(voice_installer(state, k)),
-        3 => content.child(audio_devices(state, k, overlays)),
-        4 => ambient_page(state, k, overlays, content),
-        5 => voice_page(state, k, overlays, content),
-        7 => content.child(dictation::output(state, k, overlays, false)).child(dictation::recording(state, k)),
-        6 if mode == Mode::Dictation => content.child(dictation::test(state, k)),
-        _ => content
-            .child(health(state, k))
-            .child(setting_row(
-                "Test Brain reply",
-                "Send \"Hello, Kova!\" to the current conversation. The reply appears below.",
-                Button::new("Send test message")
-                    .disabled(state.panel.sending || !state.connected_to_daemon
-                        || state.snapshot.config.brain.connection_id.is_none()
-                        || !state.snapshot.brain_project_ready)
-                    .on_press(|s: &mut UiState| {
-                        s.panel.sending = true;
-                        s.send(ControlRequest::SendTextTurn {
-                            text: "Hello, Kova!".into(),
-                            attach_screen: false,
-                            attach_clipboard: false,
-                            attach_files: Vec::new(),
-                        });
-                    })
-                    .build(k)
-                    .key("setup-test-brain"),
-                k,
-            ))
-            .child(
-                Button::new("Play test voice")
-                    .on_press(|s: &mut UiState| {
-                        s.send(ControlRequest::SpeakTest {
-                            text: crate::voice_preview::line(&s.snapshot),
-                        })
-                    })
-                    .build(k),
-            )
-            .child(
-                Button::new("Test microphone")
-                    .on_press(|s: &mut UiState| s.send(ControlRequest::ListenNow))
-                    .build(k),
-            )
-            .child(hint("Try saying “Hello Kova”. Check the response here.", k))
-            .child(hint(
-                &state
-                    .snapshot
-                    .chat
-                    .iter()
-                    .rev()
-                    .take(2)
-                    .map(|e| e.markdown.clone())
-                    .collect::<Vec<_>>()
-                    .join("\n"),
-                k,
-            )),
-    };
-    if step == 6 && mode == Mode::Both {
-        content = content.child(dictation::test(state, k));
-    }
-    let mut actions = row().gap(8.).px(18.).py(12.);
-    for (label, next) in [
-        ("Skip setup", None),
-        ("Back", position.checked_sub(1).map(|i| route[i])),
-        (
-            if step == 6 { "Finish" } else { "Next" },
-            route.get(position + 1).copied(),
-        ),
-    ] {
-        if label == "Back" && step == 0 {
-            continue;
-        }
-        actions = actions.child(
-            Button::new(label)
-                .disabled(state.setup.switching() || state.setup.confirm.is_some())
-                .variant(if label == "Next" || label == "Finish" {
-                    ButtonVariant::Contrast
-                } else {
-                    ButtonVariant::Ghost
-                })
-                .on_press(move |s: &mut UiState, tx: &mut Tx| {
-                    s.panel.wizard = next;
-                    if next == Some(1) {
-                        s.refresh_managed();
-                    }
-                    if next == Some(6) && mode != Mode::Assistant {
-                        s.refresh_dictations();
-                    }
-                    s.notice = None;
-                    tx.scroll_to_instant("setup", 0., 0.);
-                    if next.is_none() {
-                        let mut config = s.snapshot.config.clone();
-                        config.panel.setup_pending = false;
-                        s.send(ControlRequest::UpdateConfig { config });
-                        if mode == Mode::Dictation {
-                            navigate(s, tx, NavPage::Dictation);
-                        }
-                    }
-                })
-                .build(k)
-                .key(format!("setup-{label}")),
-        );
-    }
-    col()
-        .grow(1.)
-        .min_h(0.)
-        .child(
-            row().px(20.).py(14.).child(
-                text(format!("Setup  ·  {} of {}    {}", position + 1, route.len(), names[step]))
-                    .font(k.ty.body_medium)
-                    .color(k.c.text_base),
-            ),
-        )
-        .child(content.key("setup"))
-        .child(actions)
-}
-
 pub(super) fn diagnostics(state: &UiState, k: &Kit, mut page: El) -> El {
     let snap = &state.snapshot;
     let sys = &state.panel.system;
@@ -2040,10 +1875,14 @@ mod tests {
         cfg.ambient.openai_base_url = "https://secret@example.org".into();
         cfg.panel.text_scale = 1.25;
         cfg.voice.finish_phrases = "Wrap up now".into();
+        cfg.pause_media_assistant = true;
+        cfg.pause_media_dictation = true;
         let mut portable = json!({});
         transfer(&mut portable, &serde_json::to_value(cfg).unwrap(), None);
         assert_eq!(portable["panel"]["text_scale"], 1.25);
         assert_eq!(portable["voice"]["finish_phrases"], "Wrap up now");
+        assert_eq!(portable["pause_media_assistant"], true);
+        assert_eq!(portable["pause_media_dictation"], true);
         assert!(!portable.to_string().contains("secret"));
         assert!(portable.get("brain").is_none());
         assert!(portable.get("connections").is_none());

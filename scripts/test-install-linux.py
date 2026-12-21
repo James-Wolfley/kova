@@ -107,10 +107,12 @@ def main():
     parser.add_argument("--models", type=Path, required=True, help="Kova listening model cache")
     parser.add_argument("--opencode", type=Path, required=True, help="compatible standalone CLI")
     parser.add_argument("--case", choices=CASES, action="append")
+    parser.add_argument("--debug", action="store_true", help="Use the development binary")
     args = parser.parse_args()
     cargo = ["./scripts/cargo"]
     flags = ["--locked", "-p", "kova-app"]
-    subprocess.run(cargo + ["build", "--release", *flags], check=True)
+    profile = "debug" if args.debug else "release"
+    subprocess.run(cargo + ["build", *([] if args.debug else ["--release"]), *flags], check=True)
     artifacts = subprocess.check_output(cargo + [
         "test", "--no-run", "--message-format=json", *flags], text=True)
     test, = [obj["executable"] for obj in map(json.loads, artifacts.splitlines())
@@ -121,7 +123,7 @@ def main():
                "--clearenv", "--ro-bind", "/usr", "/usr", "--dev", "/dev", "--proc", "/proc",
                "--tmpfs", "/tmp", "--dir", "/etc", "--dir", "/run/test", "--dir", "/home/test",
                "--chdir", "/work", "--ro-bind", test, "/work/check",
-               "--ro-bind", "target/release/kova", "/work/kova",
+               "--ro-bind", f"target/{profile}/kova", "/work/kova",
                "--ro-bind", str(args.opencode.resolve()), "/opt/opencode",
                "--ro-bind", str(args.models.resolve()), "/models"]
         for name in ("bin", "lib", "lib64"):

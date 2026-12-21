@@ -368,6 +368,38 @@ fn phrase_editor(state: &UiState, k: &Kit, kind: Phrase) -> El {
 
 pub(super) fn recording(state: &UiState, k: &Kit) -> El {
     let cfg = &state.snapshot.config.dictation;
+    let mute_dictation = state.snapshot.config.mute_speakers_dictation;
+    let mute_dictation_row = setting_row(
+        "Mute speakers for dictation",
+        "Mute other audio until you finish or cancel dictation.",
+        Switch::new(mute_dictation)
+            .label("Mute speakers for dictation")
+            .hide_label()
+            .on_toggle(move |s: &mut UiState| {
+                let mut next = s.snapshot.config.clone();
+                next.mute_speakers_dictation = !mute_dictation;
+                s.send(ControlRequest::UpdateConfig { config: next });
+            })
+            .build(k)
+            .key("mute-dictation-toggle"),
+        k,
+    );
+    let pause_dictation = state.snapshot.config.pause_media_dictation;
+    let pause_dictation_row = setting_row(
+        "Pause media for dictation",
+        "Pause music and video until you finish or cancel dictation.",
+        Switch::new(pause_dictation)
+            .label("Pause media for dictation")
+            .hide_label()
+            .on_toggle(move |s: &mut UiState| {
+                let mut next = s.snapshot.config.clone();
+                next.pause_media_dictation = !pause_dictation;
+                s.send(ControlRequest::UpdateConfig { config: next });
+            })
+            .build(k)
+            .key("pause-dictation-toggle"),
+        k,
+    );
     let mut rows = vec![
         shortcut_row(state, "dictate", "Start or stop dictation", k),
         toggle(
@@ -377,6 +409,8 @@ pub(super) fn recording(state: &UiState, k: &Kit) -> El {
             |c, v| c.dictation.continuous = v,
             k,
         ),
+        mute_dictation_row,
+        pause_dictation_row,
     ];
     if cfg.mode == Mode::Assistant {
         rows.push(hint("Choose Both in Kova mode to use dictation shortcuts alongside the assistant.", k));
@@ -916,34 +950,184 @@ mod tests {
         assert_eq!(rt.state.panel.wizard,Some(5));
     }
 
+    #[cfg(not(target_os = "linux"))]
+    fn click(rt: &mut rune::Runtime<UiState>, key: &str) {
+        let (x, y) = rt.find(key).unwrap_or_else(|| panic!("missing {key}"));
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.1);
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn choose(rt: &mut rune::Runtime<UiState>, index: usize, option: &str) {
+        click(rt, &format!("first-{index}-trigger"));
+        rt.frame(0.2);
+        click(rt, &format!("first-{index}-option-{option}"));
+        rt.frame(0.2);
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn is_disabled(rt: &rune::Runtime<UiState>, key: &str) -> bool {
+        rt.elements()
+            .iter()
+            .find(|element| element.key.as_deref() == Some(key))
+            .unwrap_or_else(|| panic!("missing {key}"))
+            .disabled
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn rendered_text(rt: &rune::Runtime<UiState>) -> String {
+        rt.elements()
+            .iter()
+            .filter_map(|element| element.text.as_deref())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
     #[test]
     #[cfg(windows)]
-    fn windows_setup_routes_finish_and_persist() {
-        for (mode, steps) in [
-            (Mode::Assistant, &[0, 1, 2, 3, 4, 5, 6][..]),
-            (Mode::Both, &[0, 1, 2, 3, 4, 7, 5, 6][..]),
-            (Mode::Dictation, &[0, 3, 7, 6][..]),
-        ] {
+    fn windows_setup_uses_shared_onboarding_consent_and_completion() {
+        for (mode, option) in [(Mode::Assistant, "assistant"), (Mode::Both, "both")] {
             let mut state = preview_state(NavPage::General);
-            state.snapshot.config.dictation.mode = mode;
+            state.snapshot.config.dictation.mode = Mode::Assistant;
             state.snapshot.config.panel.setup_pending = true;
             state.panel.wizard = Some(0);
             let (tx, rx) = std_mpsc::channel();
             state.cmd_tx = Some(tx);
-            let mut rt = rune::Runtime::new(state, view, (980., 760.), rune::Env::new(true, 1.));
+            let mut rt =
+                rune::Runtime::new(state, view, (1100., 1400.), rune::Env::new(true, 1.));
             rt.frame(0.);
-            for &step in steps {
-                assert_eq!(rt.state.panel.wizard, Some(step));
-                let key = if step == 6 { "setup-Finish" } else { "setup-Next" };
-                let (x, y) = rt.find(key).unwrap();
-                rt.pointer_down(x, y);
-                rt.pointer_up(x, y);
-                rt.frame(0.);
+            let page = rendered_text(&rt);
+            assert!(page.contains("1 of 6"), "{mode:?}: {page}");
+            assert!(rt.find("setup-Skip setup").is_none());
+            assert!(is_disabled(&rt, "setup-Next"));
+            choose(&mut rt, 0, option);
+            choose(&mut rt, 1, "window");
+            assert_eq!(rt.state.snapshot.config.dictation.mode, mode);
+            assert!(!is_disabled(&rt, "setup-Next"));
+            click(&mut rt, "setup-Next");
+            assert_eq!(rt.state.panel.wizard, Some(1));
+            assert!(rendered_text(&rt).contains("2 of 6"));
+            assert!(is_disabled(&rt, "setup-Next"));
+            assert!(rendered_text(&rt).contains("Choose how to connect your assistant."));
+            choose(&mut rt, 2, "managed");
+            assert_eq!(rt.state.panel.wizard, Some(1));
+            assert!(is_disabled(&rt, "setup-Next"));
+            assert!(rendered_text(&rt).contains("Check the connection before continuing."));
+            click(&mut rt, "setup-Next");
+            assert_eq!(rt.state.panel.wizard, Some(1));
+
+            rt.update(|s, _| s.panel.wizard = Some(3));
+            rt.frame(0.);
+            assert!(rendered_text(&rt).contains("3 of 6"));
+            for key in [
+                "setting-Input device",
+                "setting-Speaker",
+                "setting-Output voice model",
+            ] {
+                assert!(rt.find(key).is_some(), "{mode:?} {key}");
             }
-            assert!(rt.state.panel.wizard.is_none());
-            assert!(rx.try_iter().any(|(req, _)| matches!(req,
-                ControlRequest::UpdateConfig {config} if !config.panel.setup_pending && config.dictation.mode == mode)));
+            assert!(!is_disabled(&rt, "setup-Next"));
+            click(&mut rt, "setup-Next");
+            assert_eq!(rt.state.panel.wizard, Some(5));
+            assert!(rendered_text(&rt).contains("4 of 6"));
+            assert!(rt.find("accept-licenses").is_some());
+            assert!(is_disabled(&rt, "setup-Install"));
+            assert!(rt.find("setup-Skip setup").is_none());
+            assert!(rt.find("setup-Finish").is_none());
+
+            rt.update(|s, _| s.panel.wizard = Some(2));
+            rt.frame(0.);
+            assert!(rendered_text(&rt).contains("5 of 6"));
+            assert!(rt.find("setup-Skip setup").is_none());
+            assert!(!is_disabled(&rt, "setup-Next"));
+            click(&mut rt, "setup-Next");
+            assert_eq!(rt.state.panel.wizard, Some(6));
+            assert!(rendered_text(&rt).contains("6 of 6"));
+            assert!(rt.find("setup-Finish").is_none());
+            assert!(rt.find("setup-Skip setup").is_none());
+            assert!(!is_disabled(&rt, "setup-Continue to Kova"));
+            click(&mut rt, "setup-Continue to Kova");
+            assert_eq!(rt.state.panel.wizard, Some(6));
+
+            let requests: Vec<_> = rx.try_iter().map(|(req, _)| req).collect();
+            assert_eq!(requests.len(), 2, "{mode:?}: {requests:?}");
+            assert!(matches!(requests[0], ControlRequest::ArmSetupCompletion));
+            assert!(matches!(requests[1], ControlRequest::FinishSetup));
+            assert!(
+                !requests
+                    .iter()
+                    .any(|req| matches!(req, ControlRequest::UpdateConfig { .. }))
+            );
+            assert!(rt.state.snapshot.config.panel.setup_pending);
         }
+
+        let mut state = preview_state(NavPage::General);
+        state.snapshot.config.dictation.mode = Mode::Assistant;
+        state.snapshot.config.panel.setup_pending = true;
+        state.panel.wizard = Some(0);
+        let (tx, rx) = std_mpsc::channel();
+        state.cmd_tx = Some(tx);
+        let mut rt = rune::Runtime::new(state, view, (1100., 1400.), rune::Env::new(true, 1.));
+        rt.frame(0.);
+        assert!(rendered_text(&rt).contains("1 of 6"));
+        assert!(rt.find("setup-Skip setup").is_none());
+        assert!(is_disabled(&rt, "setup-Next"));
+        choose(&mut rt, 0, "dictation");
+        assert!(rendered_text(&rt).contains("1 of 4"));
+        choose(&mut rt, 1, "service");
+        assert_eq!(rt.state.snapshot.config.dictation.mode, Mode::Dictation);
+        assert!(!is_disabled(&rt, "setup-Next"));
+        click(&mut rt, "setup-Next");
+        assert_eq!(rt.state.panel.wizard, Some(3));
+        assert!(rendered_text(&rt).contains("2 of 4"));
+        for key in ["setting-Input device", "setting-Dictated text"] {
+            assert!(rt.find(key).is_some(), "{key}");
+        }
+        for key in [
+            "setting-OpenCode",
+            "setting-Speaker",
+            "setting-Output voice model",
+            "setup-test-brain",
+            "setup-Skip setup",
+            "setup-Finish",
+        ] {
+            assert!(rt.find(key).is_none(), "{key}");
+        }
+        click(&mut rt, "setup-Next");
+        assert_eq!(rt.state.panel.wizard, Some(5));
+        assert!(rendered_text(&rt).contains("3 of 4"));
+        assert!(rt.find("accept-licenses").is_some());
+        assert!(is_disabled(&rt, "setup-Install"));
+        assert!(rt.find("setup-Skip setup").is_none());
+        assert!(rt.find("setup-Finish").is_none());
+        click(&mut rt, "setup-Install");
+        assert_eq!(rt.state.panel.wizard, Some(5));
+        assert!(!rt.state.draft.busy);
+        assert!(rx.try_recv().is_err());
+        click(&mut rt, "accept-licenses");
+        assert!(!is_disabled(&rt, "setup-Install"));
+        click(&mut rt, "setup-Install");
+        assert_eq!(rt.state.panel.wizard, Some(5));
+        assert!(!rt.state.draft.busy);
+        assert!(rt.state.snapshot.config.panel.setup_pending);
+        assert!(rx.try_recv().is_err());
+        rt.update(|s, _| s.panel.wizard = Some(6));
+        rt.frame(0.);
+        assert!(rendered_text(&rt).contains("4 of 4"));
+        assert!(rt.find("setup-Finish").is_none());
+        assert!(rt.find("setup-Skip setup").is_none());
+        assert!(!is_disabled(&rt, "setup-Continue to Kova"));
+        click(&mut rt, "setup-Continue to Kova");
+        let requests: Vec<_> = rx.try_iter().map(|(req, _)| req).collect();
+        assert_eq!(requests.len(), 1, "{requests:?}");
+        assert!(matches!(requests[0], ControlRequest::FinishSetup));
+        assert!(
+            !requests
+                .iter()
+                .any(|req| matches!(req, ControlRequest::UpdateConfig { .. }))
+        );
+        assert!(rt.state.snapshot.config.panel.setup_pending);
     }
 
     #[test]
@@ -951,29 +1135,38 @@ mod tests {
     fn local_setup_skips_brain_and_spoken_replies() {
         let mut state = preview_state(NavPage::General);
         state.snapshot.config.dictation.mode = Mode::Dictation;
+        state.snapshot.config.panel.setup_pending = true;
         state.panel.wizard = Some(0);
-        let mut rt = rune::Runtime::new(state, view, (890., 530.), rune::Env::new(false, 1.));
+        state.draft.mode_chosen = true;
+        state.draft.background = Some(false);
+        let mut rt = rune::Runtime::new(state, view, (1100., 1400.), rune::Env::new(false, 1.));
         rt.frame(0.);
-        for expected in [
-            "setting-Kova mode",
-            "setting-Input device",
-            "setting-Recording",
-            "setting-Dictate",
-        ] {
+        assert!(rendered_text(&rt).contains("1 of 4"));
+        assert!(rt.find("setting-How will you use Kova?").is_some());
+        assert!(rt.find("setup-Skip setup").is_none());
+        assert!(!is_disabled(&rt, "setup-Next"));
+        click(&mut rt, "setup-Next");
+        assert_eq!(rt.state.panel.wizard, Some(3));
+        assert!(rendered_text(&rt).contains("2 of 4"));
+        for expected in ["setting-Input device", "setting-Dictated text"] {
             assert!(rt.find(expected).is_some(), "{expected}");
-            assert!(rt.find("setup-test-brain").is_none());
-            let key = if expected == "setting-Dictate" {
-                "setup-Finish"
-            } else {
-                "setup-Next"
-            };
-            let (x, y) = rt.find(key).unwrap();
-            rt.pointer_down(x, y);
-            rt.pointer_up(x, y);
-            rt.frame(0.);
         }
-        assert_eq!(rt.state.panel.wizard, None);
-        assert_eq!(rt.state.page, NavPage::Dictation);
+        for absent in [
+            "setting-Speaker",
+            "setting-Output voice model",
+            "setting-OpenCode",
+            "setup-test-brain",
+        ] {
+            assert!(rt.find(absent).is_none(), "{absent}");
+        }
+        assert!(!is_disabled(&rt, "setup-Next"));
+        click(&mut rt, "setup-Next");
+        assert_eq!(rt.state.panel.wizard, Some(5));
+        assert!(rendered_text(&rt).contains("3 of 4"));
+        assert!(rt.find("accept-licenses").is_some());
+        assert!(rt.find("setup-Install").is_some());
+        assert!(rt.find("setup-Finish").is_none());
+        assert!(rt.find("setup-Skip setup").is_none());
     }
 
     #[test]

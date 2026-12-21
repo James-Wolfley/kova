@@ -53,7 +53,35 @@ try {
     }
     # Never include stale or locally installed helpers from a previous staging run.
     $files = @(Copy-Item -Path $inputs -Destination $stage -Force -PassThru | ForEach-Object FullName)
-    Compress-Archive -Path $files -DestinationPath "$env:CARGO_TARGET_DIR\kova-x64.zip" -Force
+    $zip = "$env:CARGO_TARGET_DIR\kova-x64.zip"
+    Compress-Archive -Path $files -DestinationPath $zip -Force
+
+    # Build the single-file bootstrap stub and append the verified package ZIP.
+    cargo build --release --locked --target x86_64-pc-windows-msvc `
+        --manifest-path (Join-Path $PSScriptRoot 'cross\stub\Cargo.toml')
+    if ($LASTEXITCODE) { throw 'Kova setup stub build failed' }
+    $stub = Join-Path $env:CARGO_TARGET_DIR 'x86_64-pc-windows-msvc\release\kova-setup.exe'
+    $setup = Join-Path $env:CARGO_TARGET_DIR 'kova-windows-x64.exe'
+    $stubSize = (Get-Item -LiteralPath $stub).Length
+    $zipSize = (Get-Item -LiteralPath $zip).Length
+    $footer = [byte[]]::new(24)
+    [Text.Encoding]::ASCII.GetBytes('KOVASET1').CopyTo($footer, 0)
+    [BitConverter]::GetBytes([UInt64]$stubSize).CopyTo($footer, 8)
+    [BitConverter]::GetBytes([UInt64]$zipSize).CopyTo($footer, 16)
+    $setupTmp = "$setup.tmp"
+    $output = [IO.File]::Open($setupTmp, [IO.FileMode]::Create, [IO.FileAccess]::Write, [IO.FileShare]::None)
+    try {
+        foreach ($part in $stub, $zip) {
+            $input = [IO.File]::OpenRead($part)
+            try { $input.CopyTo($output) } finally { $input.Dispose() }
+        }
+        $output.Write($footer, 0, $footer.Length)
+        $output.Flush($true)
+    } finally {
+        $output.Dispose()
+    }
+    if (Test-Path -LiteralPath $setup) { Remove-Item -LiteralPath $setup -Force }
+    Move-Item -LiteralPath $setupTmp -Destination $setup
 } finally {
     Pop-Location
     foreach ($key in $saved.Keys) {

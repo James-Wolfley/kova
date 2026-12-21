@@ -2,7 +2,7 @@ mod feed;
 #[cfg(target_os = "linux")]
 mod install;
 #[cfg(any(windows, test))]
-mod portable;
+pub(crate) mod portable;
 #[cfg(windows)]
 use portable as install;
 #[cfg(windows)]
@@ -197,6 +197,11 @@ pub fn run(paths: &KovaPaths, action: Action) -> Result<String> {
 
 // Manual and scheduled operations share the same lock, policy and verifier.
 fn execute(paths: &KovaPaths, action: Option<Action>) -> Result<String> {
+    #[cfg(windows)]
+    ensure!(
+        std::env::var_os("KOVA_SETUP_SOURCE").is_none(),
+        "Open the installed Kova app before managing updates."
+    );
     if matches!(action, Some(Action::Status)) {
         return Ok(format!(
             "Kova {} | {} | feed configured: {}\n{}",

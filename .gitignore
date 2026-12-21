@@ -1,4 +1,5 @@
 /target
+/scripts/cross/stub/target/
 /.toolchain
 *.log
 *.png

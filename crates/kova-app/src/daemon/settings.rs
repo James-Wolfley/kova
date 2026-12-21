@@ -40,6 +40,21 @@ pub(super) fn recording_times(args: &Value) -> Result<Value, String> {
     Ok(patch)
 }
 
+pub(super) fn apply_flat_speaker_mute(args: &Value, cfg: &mut KovaConfig) {
+    if let Some(v) = args.get("mute_speakers_assistant").and_then(Value::as_bool) {
+        cfg.mute_speakers_assistant = v;
+    }
+    if let Some(v) = args.get("mute_speakers_dictation").and_then(Value::as_bool) {
+        cfg.mute_speakers_dictation = v;
+    }
+    if let Some(v) = args.get("pause_media_assistant").and_then(Value::as_bool) {
+        cfg.pause_media_assistant = v;
+    }
+    if let Some(v) = args.get("pause_media_dictation").and_then(Value::as_bool) {
+        cfg.pause_media_dictation = v;
+    }
+}
+
 // Merge one level inside each settings section. Maps and lists are whole
 // values, so empty maps clear shortcuts and null resets optional fields.
 pub(super) fn patched(old: &KovaConfig, patch: &Value) -> Result<KovaConfig> {
@@ -66,7 +81,10 @@ pub(super) fn patched(old: &KovaConfig, patch: &Value) -> Result<KovaConfig> {
                 }
             }
             "vocabulary" | "output_mode" | "chat_width" | "project_routing"
-            | "show_tool_summary" => v[section] = fields.clone(),
+            | "show_tool_summary" | "mute_speakers_assistant" | "mute_speakers_dictation"
+            | "pause_media_assistant" | "pause_media_dictation" => {
+                v[section] = fields.clone()
+            }
             _ => anyhow::bail!("Unknown or dedicated setting: {section}"),
         }
     }
@@ -262,6 +280,38 @@ mod tests {
         assert_eq!(cfg.tts.backend, TtsBackendKind::Kokoro);
         assert_eq!(cfg.inactive_brain, old.inactive_brain);
         assert!(cfg.panel.labs_compact_tasks && cfg.ambient.verify_wake_voice);
+        let muted = patched(
+            &old,
+            &json!({
+                "mute_speakers_assistant": true,
+                "mute_speakers_dictation": true
+            }),
+        )
+        .unwrap();
+        assert!(muted.mute_speakers_assistant && muted.mute_speakers_dictation);
+        let assistant_only = patched(&old, &json!({"mute_speakers_assistant": true})).unwrap();
+        assert!(assistant_only.mute_speakers_assistant && !assistant_only.mute_speakers_dictation);
+        let dictation_only = patched(&old, &json!({"mute_speakers_dictation": true})).unwrap();
+        assert!(!dictation_only.mute_speakers_assistant && dictation_only.mute_speakers_dictation);
+        let paused = patched(
+            &old,
+            &json!({
+                "pause_media_assistant": true,
+                "pause_media_dictation": true
+            }),
+        )
+        .unwrap();
+        assert!(paused.pause_media_assistant && paused.pause_media_dictation);
+        let pause_assistant_only =
+            patched(&old, &json!({"pause_media_assistant": true})).unwrap();
+        assert!(
+            pause_assistant_only.pause_media_assistant && !pause_assistant_only.pause_media_dictation
+        );
+        let pause_dictation_only =
+            patched(&old, &json!({"pause_media_dictation": true})).unwrap();
+        assert!(
+            !pause_dictation_only.pause_media_assistant && pause_dictation_only.pause_media_dictation
+        );
         for p in [
             json!({"voice":{"typo":true}}),
             json!({"tts":{"voice":"unknown"}}),
@@ -270,6 +320,47 @@ mod tests {
         ] {
             assert!(patched(&old, &p).is_err());
         }
+    }
+
+    #[test]
+    fn flat_speaker_mute_settings_apply_independently() {
+        let mut cfg = KovaConfig::default();
+        apply_flat_speaker_mute(&json!({"mute_speakers_assistant": true}), &mut cfg);
+        assert!(cfg.mute_speakers_assistant);
+        assert!(!cfg.mute_speakers_dictation);
+
+        apply_flat_speaker_mute(&json!({"mute_speakers_dictation": true}), &mut cfg);
+        assert!(cfg.mute_speakers_assistant);
+        assert!(cfg.mute_speakers_dictation);
+
+        apply_flat_speaker_mute(&json!({"mute_speakers_assistant": false}), &mut cfg);
+        assert!(!cfg.mute_speakers_assistant);
+        assert!(cfg.mute_speakers_dictation);
+
+        apply_flat_speaker_mute(&json!({"mute_speakers_dictation": false}), &mut cfg);
+        assert!(!cfg.mute_speakers_assistant);
+        assert!(!cfg.mute_speakers_dictation);
+    }
+
+    #[test]
+    fn flat_media_pause_settings_apply_independently() {
+        let mut cfg = KovaConfig::default();
+        apply_flat_speaker_mute(&json!({"pause_media_assistant": true}), &mut cfg);
+        assert!(cfg.pause_media_assistant);
+        assert!(!cfg.pause_media_dictation);
+        assert!(!cfg.mute_speakers_assistant && !cfg.mute_speakers_dictation);
+
+        apply_flat_speaker_mute(&json!({"pause_media_dictation": true}), &mut cfg);
+        assert!(cfg.pause_media_assistant);
+        assert!(cfg.pause_media_dictation);
+
+        apply_flat_speaker_mute(&json!({"pause_media_assistant": false}), &mut cfg);
+        assert!(!cfg.pause_media_assistant);
+        assert!(cfg.pause_media_dictation);
+
+        apply_flat_speaker_mute(&json!({"pause_media_dictation": false}), &mut cfg);
+        assert!(!cfg.pause_media_assistant);
+        assert!(!cfg.pause_media_dictation);
     }
 
     #[test]

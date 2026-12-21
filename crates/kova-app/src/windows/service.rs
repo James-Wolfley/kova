@@ -13,17 +13,56 @@ use windows_registry::CURRENT_USER;
 const RUN: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 const VALUE: &str = "Kova";
 
+pub fn keep_running_after_close(config: &kova_core::KovaConfig) -> bool {
+    !config.panel.setup_pending && !config.panel.foreground_only && config.autostart
+}
+
+#[test]
+fn windows_setup_owns_daemon_until_background_confirmed() {
+    let mut config = kova_core::KovaConfig::default();
+    for pending in [false, true] {
+        for window in [false, true] {
+            for enabled in [false, true] {
+                config.panel.setup_pending = pending;
+                config.panel.foreground_only = window;
+                config.autostart = enabled;
+                assert_eq!(
+                    keep_running_after_close(&config),
+                    (pending, window, enabled) == (false, false, true)
+                );
+            }
+        }
+    }
+}
+
 pub fn is_enabled() -> bool {
+    !KovaPaths::resolve().is_portable() && !kova_core::paths::Locations::isolated() && login_command().is_some()
+}
+
+pub fn login_command() -> Option<String> {
     CURRENT_USER
         .open(RUN)
         .and_then(|key| key.get_string(VALUE))
-        .is_ok()
+        .ok()
+}
+
+pub fn restore_login(command: Option<String>) -> Result<()> {
+    if KovaPaths::resolve().is_portable() || kova_core::paths::Locations::isolated() {
+        return Ok(());
+    }
+    match command {
+        Some(command) => CURRENT_USER.create(RUN)?.set_string(VALUE, command)?,
+        None => set_enabled(false)?,
+    }
+    Ok(())
 }
 
 pub fn set_enabled(enabled: bool) -> Result<()> {
-    let key = CURRENT_USER.create(RUN)?;
+    if KovaPaths::resolve().is_portable() || kova_core::paths::Locations::isolated() {
+        return Ok(());
+    }
     if enabled {
-        let exe = std::env::current_exe()?;
+        let exe = crate::install::windows::application(&KovaPaths::resolve())?;
         let command = format!(
             "\"{}\" service start",
             exe.to_str().context("invalid executable path")?
@@ -31,9 +70,9 @@ pub fn set_enabled(enabled: bool) -> Result<()> {
         if command.encode_utf16().count() > 260 {
             bail!("Kova's login command exceeds the Windows Run key limit");
         }
-        key.set_string(VALUE, command)?;
+        CURRENT_USER.create(RUN)?.set_string(VALUE, command)?;
     } else if is_enabled() {
-        key.remove_value(VALUE)?;
+        CURRENT_USER.create(RUN)?.remove_value(VALUE)?;
     }
     Ok(())
 }
@@ -50,8 +89,27 @@ fn runtime() -> Result<tokio::runtime::Runtime> {
 }
 
 pub fn start_service(paths: &KovaPaths) -> Result<()> {
+    anyhow::ensure!(
+        !kova_core::KovaConfig::load(paths)?.panel.setup_pending,
+        "Open Kova to finish setup first."
+    );
+    start(paths, false)
+}
+
+// Setup also uses this pipe until the user confirms background startup.
+pub fn start_foreground(paths: &KovaPaths) -> Result<()> {
+    start(paths, true)
+}
+
+fn start(paths: &KovaPaths, window_owned: bool) -> Result<()> {
     let rt = runtime()?;
-    if rt.block_on(crate::ipc::is_daemon_running(paths)) {
+    let running = || rt.block_on(async {
+        tokio::time::timeout(Duration::from_secs(2), crate::ipc::is_daemon_running(paths))
+            .await
+            .context("Kova did not respond")
+    });
+    if running()? {
+        anyhow::ensure!(!window_owned, "Another Kova window is already running.");
         return Ok(());
     }
     std::fs::create_dir_all(&paths.state_dir)?;
@@ -59,15 +117,36 @@ pub fn start_service(paths: &KovaPaths) -> Result<()> {
         .create(true)
         .append(true)
         .open(paths.state_dir.join("daemon.log"))?;
-    let mut child = Command::new(std::env::current_exe()?)
+    let mut command = Command::new(crate::install::windows::application(paths)?);
+    command.env_remove("KOVA_SETUP_SOURCE");
+    if window_owned {
+        command.env("KOVA_WINDOW_PIPE", "1").stdin(Stdio::piped());
+    } else {
+        command.stdin(Stdio::null());
+    }
+    let mut child = command
         .arg("daemon")
         .creation_flags(0x08000000) // CREATE_NO_WINDOW
-        .stdin(Stdio::null())
         .stdout(log.try_clone()?)
         .stderr(log)
         .spawn()?;
-    for _ in 0..150 {
-        if rt.block_on(crate::ipc::is_daemon_running(paths)) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    while std::time::Instant::now() < deadline {
+        if running().unwrap_or(false) {
+            let pid = std::fs::read_to_string(paths.control_socket())
+                .ok().and_then(|value| value.parse::<u32>().ok());
+            if pid != Some(child.id()) {
+                child.kill()?;
+                child.wait()?;
+                bail!("Another Kova instance started. Close it and try again.");
+            }
+            if window_owned {
+                let pipe = child.stdin.take().context("Missing window lifetime pipe")?;
+                std::thread::spawn(move || {
+                    let _pipe = pipe;
+                    let _ = child.wait();
+                });
+            }
             return Ok(());
         }
         if let Some(status) = child.try_wait()? {
@@ -75,6 +154,8 @@ pub fn start_service(paths: &KovaPaths) -> Result<()> {
         }
         std::thread::sleep(Duration::from_millis(100));
     }
+    child.kill()?;
+    child.wait()?;
     bail!("Kova took too long to start. Close it and try again.")
 }
 

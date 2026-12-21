@@ -38,22 +38,22 @@ for part in rustup cargo/bin cargo/git cargo/registry; do
 done
 native="target/native/$platform"
 python3 scripts/native_inputs.py "$platform" "$native" "$src/.toolchain/reviewed"
+notices="target/notices/$platform-vulkan/THIRD-PARTY-NOTICES.txt"
+if [[ -e $notices || -L $notices ]]; then
+    [[ -f $notices && ! -L $notices ]] || { echo "Invalid notices file" >&2; exit 1; }
+    install -Dm644 "$notices" "$src/$notices"
+fi
 if [[ $platform == windows ]]; then
-    notices="target/notices/windows-vulkan/THIRD-PARTY-NOTICES.txt"
-    if [[ -e $notices || -L $notices ]]; then
-        [[ -f $notices && ! -L $notices ]] || { echo "Invalid notices file" >&2; exit 1; }
-        install -Dm644 "$notices" "$src/$notices"
-    fi
     cross=$(realpath -m "${CROSS_TOOLS:-target/cross-tools}")
     scan+=(--build-root "$cross")
     if [[ -d $cross ]]; then
         mkdir -p "$src/target"
         cp -a --reflink=auto "$cross" "$src/target/cross-tools"
     fi
-    artifact="target/packages/kova-windows-x64-vulkan.zip"
+    artifacts=(target/packages/kova-windows-x64.exe target/packages/kova-windows-x64.zip)
     build=(./scripts/cross-windows.sh)
 else
-    artifact=target/release/kova
+    artifacts=(target/release/kova)
     build=(./scripts/cargo build --release --locked -p kova-app)
 fi
 
@@ -77,9 +77,18 @@ done
 if [[ -n ${XWIN_ACCEPT_LICENSE:-} ]]; then
     box+=(--setenv XWIN_ACCEPT_LICENSE "$XWIN_ACCEPT_LICENSE")
 fi
+if [[ $platform == linux && -f $src/$notices ]]; then
+    box+=(--setenv KOVA_LINUX_NOTICES "/src/$notices")
+fi
 "${box[@]}" -- "${build[@]}" >&2
 
+scan_paths=()
+for artifact in "${artifacts[@]}"; do
+    scan_paths+=("$src/$artifact")
+done
 python3 scripts/public-scan.py --build-root "$work" --build-root "$tools" \
-    "${scan[@]}" "$src/$artifact"
-mv -T "$src/$artifact" "$out/${artifact##*/}"
-echo "$out/${artifact##*/}"
+    "${scan[@]}" "${scan_paths[@]}"
+for artifact in "${artifacts[@]}"; do
+    mv -T "$src/$artifact" "$out/${artifact##*/}"
+    echo "$out/${artifact##*/}"
+done

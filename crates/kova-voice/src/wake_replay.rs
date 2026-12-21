@@ -34,7 +34,7 @@ pub(crate) struct Replay {
 impl Replay {
     pub fn new() -> Self {
         let (tx, rx) = mpsc::sync_channel::<Clip>(2);
-        let root = KovaPaths::platform().state_dir.join("wake-replay");
+        let root = KovaPaths::resolve().state_dir.join("wake-replay");
         tracing::info!(directory = %root.display(), "Local developer wake replay enabled");
         std::thread::spawn(move || {
             loop {

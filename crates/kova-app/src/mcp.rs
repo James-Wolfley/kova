@@ -643,7 +643,9 @@ fn brain_tool_schemas() -> Value {
                         "dictation":{"type":"object","description":"Dictation settings; other dictation fields remain allowed. Mappings: Never = yolo:false, spoken_send:false; Only with send phrase = yolo:false, spoken_send:true; Always = yolo:true, spoken_send:false. Never combine yolo:true with spoken_send:true; ask when ambiguous before enabling Always.","properties":{"yolo":{"type":"boolean","description":"Always auto-send after paste (Always mode only). true requires spoken_send:false; never enable for an ambiguous request."},"spoken_send":{"type":"boolean","description":"Send only when the user speaks the configured send phrase (Only with send phrase). true pairs with yolo:false."}}},"overlay":{"type":"object"},"panel":{"type":"object"},
                         "brain":{"type":"object","description":"connection_id, agent, max_context_tokens. Switching server resets session and model."},
                         "vocabulary":{"type":"array","items":{"type":"object"}},"chat_width":{"type":"string"},
-                        "project_routing":{"type":"boolean"},"output_mode":{"type":"string"},"show_tool_summary":{"type":"boolean"}
+                        "project_routing":{"type":"boolean"},"output_mode":{"type":"string"},"show_tool_summary":{"type":"boolean"},
+                        "mute_speakers_assistant":{"type":"boolean"},"mute_speakers_dictation":{"type":"boolean"},
+                        "pause_media_assistant":{"type":"boolean"},"pause_media_dictation":{"type":"boolean"}
                     }
                 })),
                 ("control", json!({
@@ -674,6 +676,10 @@ fn brain_tool_schemas() -> Value {
                 ("output_mode", json!({ "type": "string", "enum": ["voice_only", "chat_only", "both"], "description": "Output mode: 'voice_only' (speak aloud only), 'chat_only' (silent formatted Kova Chat replies), or 'both' (voice + rich Kova Chat)." })),
                 ("chat_width", json!({ "type": "string", "enum": ["compact", "normal", "wide", "full"], "description": "Centered max column width for Kova Chat: 'compact' (760px), 'normal' (960px), 'wide' (1280px), or 'full'." })),
                 ("show_tool_summary", json!({ "type": "boolean", "description": "Show a compact text-only summary of tools used (e.g. 'Used 3 · Web Search, Shell') in Kova Chat reply headers." })),
+                ("mute_speakers_assistant", json!({ "type": "boolean", "description": "Mute other audio while you speak to the assistant; sound returns when capture ends." })),
+                ("mute_speakers_dictation", json!({ "type": "boolean", "description": "Mute other audio while recording dictation; sound returns when you finish or cancel." })),
+                ("pause_media_assistant", json!({ "type": "boolean", "description": "Pause media playback while you speak to the assistant; playback resumes when capture ends." })),
+                ("pause_media_dictation", json!({ "type": "boolean", "description": "Pause media playback while recording dictation; playback resumes when you finish or cancel." })),
                 ("overlay_enabled", json!({ "type": "boolean", "description": "Enable or disable the transparent click-through HUD overlay." })),
                 ("overlay_always_on", json!({ "type": "boolean", "description": "Keep the transparent chat overlay visible continuously instead of auto-hiding." })),
                 ("overlay_auto_fade", json!({ "type": "boolean", "description": "Fade the overlay completely away after fade_secs of inactivity." })),
@@ -1018,6 +1024,25 @@ mod tests {
     async fn mcp_lists_brain_and_worker_tools() {
         assert_eq!(brain_tool_schemas().as_array().unwrap().len(), 25);
         assert_eq!(worker_tool_schemas().as_array().unwrap().len(), 3);
+        let schemas = brain_tool_schemas();
+        let update = schemas
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["name"] == "update_settings")
+            .unwrap();
+        for key in [
+            "mute_speakers_assistant",
+            "mute_speakers_dictation",
+            "pause_media_assistant",
+            "pause_media_dictation",
+        ] {
+            assert_eq!(update["inputSchema"]["properties"][key]["type"], "boolean");
+            assert_eq!(
+                update["inputSchema"]["properties"]["patch"]["properties"][key]["type"],
+                "boolean"
+            );
+        }
         assert!(dispatch_worker_tool(&DummyBackend,"diagnostic_logs",json!({"session_id":"fake"}),None).await.is_err());
         let backend = DummyBackend;
         let out = dispatch_brain_tool(&backend, "speak", json!({ "text": "Hello Kova" }))

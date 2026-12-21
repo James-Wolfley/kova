@@ -19,6 +19,8 @@ If there are no builds on your channel, keep using your installed version.
 
 Public updates cover only the x86-64 Vulkan builds. Linux uses
 `kova-linux-x86_64.json` and Windows uses `kova-windows-x86_64-vulkan.json`.
+New Windows installs download `kova-windows-x64.exe`; in-app updates continue
+to fetch the signed `kova-windows-x64.zip` payload.
 
 | Command | Effect |
 | --- | --- |
@@ -55,11 +57,12 @@ file into place. Rollback checks both the installed digest and the backup digest
 This protects against damaged backups. A local account with write access to
 both the backup and the receipt can also replace the installed binary directly.
 
-On Windows the signed ZIP covers `LICENSE` and `THIRD-PARTY-NOTICES.txt`.
+On Windows the legacy signed ZIP covers `LICENSE` and `THIRD-PARTY-NOTICES.txt`.
 Kova tracks both as data, verifies installed and backup hashes before rollback,
 and restores the previous files or their absence. Older updaters may reject
 the additional ZIP entries. If that happens, install the full verified ZIP in
-a new folder. On Linux, download both texts alongside the binary from the
+a new folder. The Windows setup EXE appends this same verified ZIP to the
+setup bootstrap. On Linux, download both texts alongside the binary from the
 same release. The Linux updater only downloads and verifies the executable.
 
 ## Keeping release history
@@ -104,7 +107,8 @@ target/notices/linux-vulkan/THIRD-PARTY-NOTICES.txt
 target/notices/windows-vulkan/THIRD-PARTY-NOTICES.txt
 ```
 
-Rebuild the Windows ZIP with its reviewed file in place. The Windows
+Rebuild both platforms with their reviewed files in place. Linux embeds
+the texts in the executable. Run `kova licenses` to print them. The Windows
 packagers include the repository `LICENSE` and pick up the matching notice
 file when present. Development builds may omit notices. Production staging
 requires both files, checks the bundled license against the checkout and
@@ -112,7 +116,7 @@ rejects empty, blank or invalid UTF-8 text. Limits are 64 KiB for `LICENSE`
 and 16 MiB for the notices. Check the final contents against each build's
 dependency list. The scripts cannot verify legal completeness.
 
-Test both final builds, verify [the MPL sources](mpl-sources.md), scan the Linux texts and record seven hashes.
+Test both final builds, verify [the MPL sources](mpl-sources.md), scan the Linux texts and record eight hashes.
 Transfer the builds, Linux notices, MPL files and trusted checksum list to the signer
 using the same relative paths. Set `VERIFIED_SHA` to the full
 commit you tested, `VERSION` to the workspace version without `v`, and
@@ -125,20 +129,33 @@ python3 scripts/public-scan.py LICENSE target/notices/linux-vulkan/THIRD-PARTY-N
 sha256sum LICENSE target/notices/linux-vulkan/THIRD-PARTY-NOTICES.txt \
   target/mpl-sources/v"$VERSION"/* \
   target/public/linux-vulkan/kova \
-  target/public/windows-vulkan/kova-windows-x64-vulkan.zip > target/verified.sha256
+  target/public/windows-vulkan/kova-windows-x64.exe \
+  target/public/windows-vulkan/kova-windows-x64.zip > target/verified.sha256
 python3 scripts/release.py --verified-commit "$VERIFIED_SHA" \
   --version "$VERSION" --checksums target/verified.sha256 --key "$SIGNING_KEY"
 ```
 
-The script checks both executables for the public feed URL and signing key,
-checks Windows imports and runs the trusted Linux binary with `--version`.
-It stages two builds, two signed manifests and the separate Linux `LICENSE` and
-`THIRD-PARTY-NOTICES.txt` under `target/releases/v$VERSION/`. The two Linux
-texts have verified checksums during staging and remain outside the signed
-manifest. The standalone `release-manifest.py` helper rejects the production key.
+The script checks the Linux executable and Windows ZIP for the public feed URL
+and signing key, scans the Windows setup EXE, checks Windows imports and runs
+the trusted Linux binary with `--version`. It verifies that the Windows setup
+EXE embeds the tested ZIP with a valid setup footer. It checks `kova licenses`
+against the reviewed Linux texts before signing. Both platforms include the
+notices in the signed download; the Windows setup EXE embeds that signed ZIP.
+The standalone `release-manifest.py` helper rejects the production key.
 Create a draft GitHub release tagged `v$VERSION` on the corresponding public
-source snapshot. Attach all nine files unchanged, including the MPL archive,
-source notice and checksum list. Check the names and hashes
+source snapshot. Upload the six staged files with these display labels.
+Installed clients look up both JSON files by their exact legacy filenames.
+
+```sh
+cd "target/releases/v$VERSION"
+gh release upload "v$VERSION" kova-linux-x64 \
+  kova-windows-x64.exe kova-windows-x64.zip \
+  'kova-linux-x86_64.json#Update metadata (Linux)' \
+  'kova-windows-x86_64-vulkan.json#Update metadata (Windows)' \
+  "kova-mpl-sources-v$VERSION.tar.gz#Third-party source code"
+```
+
+Check the names and hashes
 before publishing. For Dev, select **This is a pre-release** and leave **Set as latest release** off.
 For Release, publish a stable version as latest. The script never tags,
 uploads or publishes.
@@ -164,6 +181,6 @@ The test runs its executable in a temporary installation, checks the
 Vulkan feed and rolls back to the original test executable.
 
 ```powershell
-$env:KOVA_TEST_WINDOWS_VULKAN_ZIP = (Resolve-Path .\kova-windows-x64-vulkan.zip).Path
+$env:KOVA_TEST_WINDOWS_VULKAN_ZIP = (Resolve-Path .\kova-windows-x64.zip).Path
 .\verify-vulkan.exe signed_portable_update_and_live_rollback --ignored
 ```

@@ -24,6 +24,64 @@ use crate::http_tts::RemoteOpenAiTts;
 use crate::playback::{AudioSink, PlaybackBuffer};
 use crate::tts::{SpeakRequest, TtsEngine, read_wav_mono_f32, resample_linear};
 
+// Start recording immediately. Only speaker muting waits for the cue to
+// reach the output callback and for the last device buffer to play.
+struct StartCue {
+    next: Instant,
+    limit: Instant,
+    drained: bool,
+}
+
+impl StartCue {
+    fn play(playback: &PlaybackBuffer, volume: u8) -> Option<Self> {
+        let samples = synthesize_cue(CueKind::CaptureStart, volume);
+        if samples.is_empty() {
+            return None;
+        }
+        playback.push_immediate(&samples);
+        let now = Instant::now();
+        Some(Self {
+            next: now + Duration::from_secs_f64(
+                samples.len() as f64 / crate::cue::PLAYBACK_SAMPLE_RATE as f64,
+            ),
+            limit: now + Duration::from_secs(1),
+            drained: false,
+        })
+    }
+
+    fn waiting(&mut self, playback: &PlaybackBuffer, now: Instant) -> bool {
+        if now < self.next {
+            return true;
+        }
+        if self.drained || now >= self.limit {
+            return false;
+        }
+        self.drained = !playback.cue_pending();
+        self.next = self.limit.min(now + Duration::from_millis(if self.drained { 90 } else { 10 }));
+        true
+    }
+}
+
+#[test]
+fn mute_waits_for_both_tones_and_output_latency_but_not_a_stalled_device() {
+    let playback = PlaybackBuffer::new();
+    assert!(StartCue::play(&playback, 0).is_none());
+    let mut cue = StartCue::play(&playback, 50).unwrap();
+    let duration = cue.next;
+    let mut audio = vec![0.; synthesize_cue(CueKind::CaptureStart, 50).len()];
+    let last = audio.len() - 1;
+    playback.read_into(&mut audio[..last]);
+    assert!(cue.waiting(&playback, duration));
+    playback.read_into(&mut audio[last..]);
+    assert_eq!(audio, synthesize_cue(CueKind::CaptureStart, 50));
+    let drained = cue.next;
+    assert!(cue.waiting(&playback, drained));
+    assert!(cue.waiting(&playback, drained + Duration::from_millis(89)));
+    assert!(!cue.waiting(&playback, drained + Duration::from_millis(90)));
+    let mut stalled = StartCue::play(&playback, 50).unwrap();
+    assert!(!stalled.waiting(&playback, stalled.limit));
+}
+
 #[derive(Debug, Clone)]
 pub struct SpeakerEnrollmentReport {
     pub samples: usize,
@@ -121,6 +179,260 @@ fn only_chat_only_previews_request_a_private_engine() {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DictationCapture {
+    None,
+    Test,
+    Real,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SpeakerCaptureState {
+    capturing: bool,
+    speech_seen: bool,
+    dictation: DictationCapture,
+    enrolling: bool,
+    listening: bool,
+    muted: bool,
+}
+
+/// Mute desktop speakers only for actual, opt-in speech capture.
+/// Assistant capture waits for speech onset; intentional dictation stays muted
+/// from accepted start across pauses/chunks until finish or cancel.
+fn speakers_should_mute(cfg: &KovaConfig, state: SpeakerCaptureState) -> bool {
+    state.active(cfg.mute_speakers_assistant, cfg.mute_speakers_dictation)
+}
+
+impl SpeakerCaptureState {
+    fn pause_media(self, cfg: &KovaConfig) -> bool {
+        self.active(cfg.pause_media_assistant, cfg.pause_media_dictation)
+    }
+
+    fn active(self, assistant: bool, dictation: bool) -> bool {
+        if self.muted || !self.listening || self.enrolling || !self.capturing {
+            return false;
+        }
+        match self.dictation {
+            DictationCapture::Real => dictation,
+            DictationCapture::Test => false,
+            DictationCapture::None => self.speech_seen && assistant,
+        }
+    }
+}
+
+#[test]
+fn media_pause_and_mute_are_independent_for_each_capture() {
+    let mut cfg = KovaConfig::default();
+    let assistant = SpeakerCaptureState {
+        capturing: true, listening: true, speech_seen: true,
+        dictation: DictationCapture::None, enrolling: false, muted: false,
+    };
+    let dictation = SpeakerCaptureState {
+        dictation: DictationCapture::Real, speech_seen: false, ..assistant
+    };
+    for bits in 0..16 {
+        cfg.pause_media_assistant = bits & 1 != 0;
+        cfg.pause_media_dictation = bits & 2 != 0;
+        cfg.mute_speakers_assistant = bits & 4 != 0;
+        cfg.mute_speakers_dictation = bits & 8 != 0;
+        assert_eq!(assistant.pause_media(&cfg), bits & 1 != 0);
+        assert_eq!(dictation.pause_media(&cfg), bits & 2 != 0);
+        assert_eq!(speakers_should_mute(&cfg, assistant), bits & 4 != 0);
+        assert_eq!(speakers_should_mute(&cfg, dictation), bits & 8 != 0);
+        for inactive in [
+            SpeakerCaptureState { speech_seen: false, ..assistant },
+            SpeakerCaptureState { capturing: false, ..dictation },
+            SpeakerCaptureState { dictation: DictationCapture::Test, ..dictation },
+        ] {
+            assert!(!inactive.pause_media(&cfg));
+        }
+    }
+}
+
+#[test]
+fn speaker_muting_stays_off_unless_speech_capture_is_opted_in() {
+    let mut cfg = KovaConfig::default();
+    let assistant = SpeakerCaptureState {
+        capturing: true,
+        speech_seen: true,
+        dictation: DictationCapture::None,
+        enrolling: false,
+        listening: true,
+        muted: false,
+    };
+    let dictation = SpeakerCaptureState {
+        dictation: DictationCapture::Real,
+        speech_seen: false,
+        ..assistant
+    };
+
+    // Independent switches; both default off.
+    assert!(!speakers_should_mute(&cfg, assistant));
+    assert!(!speakers_should_mute(&cfg, dictation));
+
+    cfg.mute_speakers_assistant = true;
+    assert!(speakers_should_mute(&cfg, assistant));
+    assert!(!speakers_should_mute(&cfg, dictation));
+
+    cfg.mute_speakers_assistant = false;
+    cfg.mute_speakers_dictation = true;
+    assert!(!speakers_should_mute(&cfg, assistant));
+    assert!(speakers_should_mute(&cfg, dictation));
+
+    cfg.mute_speakers_assistant = true;
+    assert!(speakers_should_mute(&cfg, assistant));
+    assert!(speakers_should_mute(&cfg, dictation));
+}
+
+#[test]
+fn real_dictation_mutes_from_accepted_start_across_pauses_and_chunks() {
+    let mut cfg = KovaConfig::default();
+    cfg.mute_speakers_assistant = true;
+    cfg.mute_speakers_dictation = true;
+    let dictation = SpeakerCaptureState {
+        capturing: true,
+        speech_seen: true,
+        dictation: DictationCapture::Real,
+        enrolling: false,
+        listening: true,
+        muted: false,
+    };
+    assert!(speakers_should_mute(&cfg, dictation));
+    // Before speech and during continuous pauses/chunks.
+    assert!(speakers_should_mute(
+        &cfg,
+        SpeakerCaptureState {
+            speech_seen: false,
+            ..dictation
+        }
+    ));
+    // Assistant still waits for speech onset.
+    let assistant = SpeakerCaptureState {
+        dictation: DictationCapture::None,
+        ..dictation
+    };
+    assert!(speakers_should_mute(&cfg, assistant));
+    assert!(!speakers_should_mute(
+        &cfg,
+        SpeakerCaptureState {
+            speech_seen: false,
+            ..assistant
+        }
+    ));
+    // Finishing/canceling releases (lifecycle ends), not falls back to assistant.
+    cfg.mute_speakers_assistant = true;
+    cfg.mute_speakers_dictation = true;
+    assert!(!speakers_should_mute(
+        &cfg,
+        SpeakerCaptureState {
+            capturing: false,
+            speech_seen: true,
+            dictation: DictationCapture::None,
+            enrolling: false,
+            listening: true,
+            muted: false,
+        }
+    ));
+}
+
+#[test]
+fn speaker_muting_excludes_idle_waiting_testing_enrollment_and_playback() {
+    let mut cfg = KovaConfig::default();
+    cfg.mute_speakers_assistant = true;
+    cfg.mute_speakers_dictation = true;
+    let active_assistant = SpeakerCaptureState {
+        capturing: true,
+        speech_seen: true,
+        dictation: DictationCapture::None,
+        enrolling: false,
+        listening: true,
+        muted: false,
+    };
+    let active_dictation = SpeakerCaptureState {
+        dictation: DictationCapture::Real,
+        speech_seen: false,
+        ..active_assistant
+    };
+    assert!(speakers_should_mute(&cfg, active_assistant));
+    assert!(speakers_should_mute(&cfg, active_dictation));
+
+    // No capture: idle/listening, transcription, playback, follow-up wait.
+    for active in [active_assistant, active_dictation] {
+        assert!(!speakers_should_mute(
+            &cfg,
+            SpeakerCaptureState {
+                capturing: false,
+                ..active
+            }
+        ));
+        assert!(!speakers_should_mute(
+            &cfg,
+            SpeakerCaptureState {
+                enrolling: true,
+                ..active
+            }
+        ));
+        assert!(!speakers_should_mute(
+            &cfg,
+            SpeakerCaptureState {
+                listening: false,
+                ..active
+            }
+        ));
+        assert!(!speakers_should_mute(
+            &cfg,
+            SpeakerCaptureState {
+                muted: true,
+                ..active
+            }
+        ));
+    }
+    // Assistant waiting for speech onset stays unmuted.
+    assert!(!speakers_should_mute(
+        &cfg,
+        SpeakerCaptureState {
+            speech_seen: false,
+            ..active_assistant
+        }
+    ));
+    // Test dictation is never real dictation.
+    assert!(!speakers_should_mute(
+        &cfg,
+        SpeakerCaptureState {
+            dictation: DictationCapture::Test,
+            speech_seen: true,
+            ..active_dictation
+        }
+    ));
+}
+
+#[test]
+fn disabling_speaker_muting_releases_an_active_capture() {
+    let mut cfg = KovaConfig::default();
+    cfg.mute_speakers_assistant = true;
+    cfg.mute_speakers_dictation = true;
+    let assistant = SpeakerCaptureState {
+        capturing: true,
+        speech_seen: true,
+        dictation: DictationCapture::None,
+        enrolling: false,
+        listening: true,
+        muted: false,
+    };
+    let dictation = SpeakerCaptureState {
+        dictation: DictationCapture::Real,
+        speech_seen: false,
+        ..assistant
+    };
+    assert!(speakers_should_mute(&cfg, assistant));
+    assert!(speakers_should_mute(&cfg, dictation));
+    cfg.mute_speakers_assistant = false;
+    assert!(!speakers_should_mute(&cfg, assistant));
+    assert!(speakers_should_mute(&cfg, dictation));
+    cfg.mute_speakers_dictation = false;
+    assert!(!speakers_should_mute(&cfg, dictation));
+}
+
 enum VoiceCmd {
     #[cfg(all(test, feature="onnx", not(any(windows,feature="pipewire"))))]
     Fixture(Vec<f32>),
@@ -151,7 +463,7 @@ enum VoiceCmd {
     ReloadTts,
     UnloadModels,
     ReloadModels,
-    Shutdown,
+    Shutdown(oneshot::Sender<()>),
 }
 
 #[derive(Clone)]
@@ -327,7 +639,13 @@ impl VoiceHandle {
 
     pub async fn shutdown(&self) {
         self.cancel_speech();
-        let _ = self.tx.send(VoiceCmd::Shutdown).await;
+        let (done_tx, done_rx) = oneshot::channel();
+        if self.tx.send(VoiceCmd::Shutdown(done_tx)).await.is_err() {
+            return;
+        }
+        // The actor drops AudioControl before acknowledging; its restore wait is
+        // bounded, and this outer bound keeps shutdown from hanging.
+        let _ = tokio::time::timeout(Duration::from_secs(6), done_rx).await;
     }
 }
 
@@ -829,7 +1147,7 @@ async fn capture_expires_even_when_no_microphone_frames_arrive() {
     })
     .await
     .unwrap();
-    handle.tx.send(VoiceCmd::Shutdown).await.unwrap();
+    handle.shutdown().await;
 }
 
 #[cfg(feature = "onnx")]
@@ -1553,6 +1871,7 @@ async fn run_voice_actor(
     let mut vad_pcm: Vec<f32> = Vec::with_capacity(1024);
     let mut capturing = false;
     let mut dictation: Option<Dictation> = None;
+    let mut dictation_capture = DictationCapture::None;
     let mut partial: Option<oneshot::Receiver<Option<String>>> = None;
     let mut next_preview: usize = 12000;
     let mut preview_start = 0;
@@ -1591,6 +1910,32 @@ async fn run_voice_actor(
     let mut enroll_last_speech_at = Instant::now();
     let mut enroll_audio: Vec<f32> = Vec::new();
 
+    // Speaker mute is owned by this actor and only engaged for active speech.
+    let mut audio_control = Some(crate::audio_control::AudioControl::default());
+    let mut media_control = Some(crate::audio_control::AudioControl::media());
+    let mut start_cue: Option<StartCue> = None;
+    macro_rules! sync_speakers {
+        () => {{
+            let state = SpeakerCaptureState {
+                capturing,
+                speech_seen,
+                dictation: dictation_capture,
+                enrolling: enrolling_speaker.is_some(),
+                listening,
+                muted,
+            };
+            if !capturing || start_cue.as_mut().is_some_and(|cue| !cue.waiting(&playback, Instant::now())) {
+                start_cue = None;
+            }
+            if let Some(control) = audio_control.as_mut() {
+                control.set(start_cue.is_none() && speakers_should_mute(&config, state));
+            }
+            if let Some(control) = media_control.as_mut() {
+                control.set(state.pause_media(&config));
+            }
+        }};
+    }
+
     loop {
         if muted || !listening || enrolling_speaker.is_some() {
             stop_pcm.clear();
@@ -1609,6 +1954,8 @@ async fn run_voice_actor(
             wake_voice.clear();
         }
         if !capturing && dictation.take().is_some() {
+            dictation_capture = DictationCapture::None;
+            sync_speakers!();
             let _ = events.send(VoiceEvent::DictationDone(Err("Dictation canceled."))).await;
             pre_roll.clear();
             vad_pcm.clear();
@@ -1621,17 +1968,26 @@ async fn run_voice_actor(
             preview_start = 0;
             preview_prefix.clear();
         }
+        sync_speakers!();
+        let cue_check = start_cue.as_ref().map(|cue| cue.next);
         tokio::select! {
+            _ = async { tokio::time::sleep_until(cue_check.unwrap().into()).await }, if cue_check.is_some() => {
+                continue;
+            }
             _ = async {
                 tokio::time::sleep_until((capture_started_at + Duration::from_millis(capture_grace_ms)).into()).await
             }, if capturing && !speech_seen => {
                 if dictation.as_ref().is_some_and(|d| !d.text.is_empty()) {
+                    capturing = false;
+                    sync_speakers!();
                     finish_segment(&mut dictation, &mut command_audio, &mut rt, &config, &events, Boundary::Limit).await;
                     pre_roll.clear();
                     vad_pcm.clear();
                 }
                 capturing = false;
+                dictation_capture = DictationCapture::None;
                 command_audio.clear();
+                sync_speakers!();
                 let _ = events.send(VoiceEvent::PhaseChanged(VoicePhase::Listening)).await;
             }
             Some(ended) = playback_done_rx.recv() => {
@@ -1670,6 +2026,7 @@ async fn run_voice_actor(
                             pre_roll.clear();
                             vad_pcm.clear();
                             ending_probe = None;
+                            sync_speakers!();
                             let _ = events.send(VoiceEvent::PhaseChanged(VoicePhase::Listening)).await;
                         }
                     }
@@ -1677,7 +2034,9 @@ async fn run_voice_actor(
                         listening = en;
                         follow_up_arm_at = None;
                         capturing = false;
+                        dictation_capture = DictationCapture::None;
                         command_audio.clear();
+                        sync_speakers!();
                         #[cfg(any(windows, feature = "pipewire"))]
                         {
                             if listening && !muted && rt.audio_capture.is_none() {
@@ -1700,7 +2059,9 @@ async fn run_voice_actor(
                         muted = m;
                         follow_up_arm_at = None;
                         capturing = false;
+                        dictation_capture = DictationCapture::None;
                         command_audio.clear();
+                        sync_speakers!();
                         if muted {
                             playback.interrupt(&tts_cancel);
                             #[cfg(any(windows, feature = "pipewire"))]
@@ -1745,13 +2106,16 @@ async fn run_voice_actor(
                         if dictation.is_some() {
                             if action == Some(Action::Test) { continue; }
                             if let Some(a) = action {
+                                capturing = false;
+                                sync_speakers!();
                                 if a != Action::Cancel {
                                     finish_segment(&mut dictation, &mut command_audio, &mut rt, &config, &events, Boundary::Finish).await;
                                 }
-                                capturing = false;
+                                dictation_capture = DictationCapture::None;
                                 command_audio.clear();
                                 pre_roll.clear();
                                 vad_pcm.clear();
+                                sync_speakers!();
                                 let _ = events.send(VoiceEvent::PhaseChanged(VoicePhase::Listening)).await;
                             }
                             continue;
@@ -1764,6 +2128,11 @@ async fn run_voice_actor(
                                 continue;
                             }
                             dictation = Some(Dictation { raw: a == Action::Raw, ..Default::default() });
+                            dictation_capture = if a == Action::Test {
+                                DictationCapture::Test
+                            } else {
+                                DictationCapture::Real
+                            };
                             pre_roll.clear();
                             vad_pcm.clear();
                             spk_audio.clear();
@@ -1787,12 +2156,9 @@ async fn run_voice_actor(
                                     det.reset();
                                 }
                             }
-                            if config.voice.cue_enabled {
-                                playback.push_immediate(&synthesize_cue(
-                                    CueKind::CaptureStart,
-                                    config.voice.cue_volume,
-                                ));
-                            }
+                            start_cue = if config.voice.cue_enabled {
+                                StartCue::play(&playback, config.voice.cue_volume)
+                            } else { None };
                             partial = None;
                             next_preview = 12000;
                             preview_start = 0;
@@ -1810,6 +2176,7 @@ async fn run_voice_actor(
                             if let Some(v) = rt.vad.as_mut() {
                                 v.reset();
                             }
+                            sync_speakers!();
                             let _ = events.send(VoiceEvent::PhaseChanged(VoicePhase::Capturing)).await;
                         }
                     }
@@ -1867,12 +2234,14 @@ async fn run_voice_actor(
                         local_config(&mut new_cfg);
                         if new_cfg.panel.setup_pending != config.panel.setup_pending || new_cfg.dictation.mode != config.dictation.mode || (dictation.is_some() && (new_cfg.dictation != config.dictation || new_cfg.voice.input_device != config.voice.input_device)) {
                             capturing = false;
+                            dictation_capture = DictationCapture::None;
                             command_audio.clear();
                             pre_roll.clear();
                             vad_pcm.clear();
                             ambient_audio.clear();
                             ambient_recording = false;
                             follow_up_arm_at = None;
+                            sync_speakers!();
                             if listening && !muted {
                                 let _ = events.send(VoiceEvent::PhaseChanged(VoicePhase::Listening)).await;
                             }
@@ -1932,6 +2301,7 @@ async fn run_voice_actor(
                             ending_probe = None;
                         }
                         config = new_cfg;
+                        sync_speakers!();
                         #[cfg(feature = "onnx")]
                         if stt_changed && last_models_loaded {
                             match crate::stt::Recognizer::load(&config) {
@@ -2082,6 +2452,7 @@ async fn run_voice_actor(
                             } else {
                                 playback.interrupt(&tts_cancel);
                                 capturing = false;
+                                dictation_capture = DictationCapture::None;
                                 follow_up_arm_at = None;
                                 ambient_recording = false;
                                 ambient_audio.clear();
@@ -2094,6 +2465,7 @@ async fn run_voice_actor(
                                 if let Some(v) = rt.vad.as_mut() {
                                     v.reset();
                                 }
+                                sync_speakers!();
                                 let _ = events
                                     .send(VoiceEvent::PhaseChanged(VoicePhase::Capturing))
                                     .await;
@@ -2113,6 +2485,7 @@ async fn run_voice_actor(
                         enrolling_speaker = None;
                         enroll_speech_samples = 0;
                         enroll_audio.clear();
+                        sync_speakers!();
                         let phase = if muted {
                             VoicePhase::Muted
                         } else if listening {
@@ -2184,10 +2557,12 @@ async fn run_voice_actor(
                     }
                     VoiceCmd::UnloadModels => {
                         capturing = false;
+                        dictation_capture = DictationCapture::None;
                         follow_up_arm_at = None;
                         ambient_recording = false;
                         ambient_audio.clear();
                         enrolling_speaker = None;
+                        sync_speakers!();
                         #[cfg(feature = "onnx")]
                         {
                             rt.kws_detector = None;
@@ -2225,7 +2600,7 @@ async fn run_voice_actor(
                             })
                             .await;
                     }
-                    VoiceCmd::Shutdown => {
+                    VoiceCmd::Shutdown(done) => {
                         #[cfg(any(windows, feature = "pipewire"))]
                         {
                             rt.stop_capture();
@@ -2237,6 +2612,12 @@ async fn run_voice_actor(
                             }
                         }
                         *tts_engine.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                        // Dropping the sole owner restores speakers synchronously (bounded)
+                        // before acknowledging shutdown.
+                        if let Some(media) = media_control.as_mut() { media.set(false); }
+                        drop(audio_control.take());
+                        drop(media_control.take());
+                        let _ = done.send(());
                         return;
                     }
                 }
@@ -2265,6 +2646,7 @@ async fn run_voice_actor(
                             if let Some(v) = rt.vad.as_mut() {
                                 v.reset();
                             }
+                            sync_speakers!();
                             let _ = events
                                 .send(VoiceEvent::PhaseChanged(VoicePhase::Capturing))
                                 .await;
@@ -2321,6 +2703,7 @@ async fn run_voice_actor(
                             wake_pcm.clear();
                             stop_pcm.clear();
                             capturing = false;
+                            dictation_capture = DictationCapture::None;
                             ambient_recording = false;
                             ambient_audio.clear();
                             command_audio.clear();
@@ -2330,6 +2713,7 @@ async fn run_voice_actor(
                             if let Some(kws) = rt.kws_detector.as_mut() {
                                 kws.reset();
                             }
+                            sync_speakers!();
                             let _ = events
                                 .send(VoiceEvent::SpeechStopRequested { phrase: stop_hit, draft })
                                 .await;
@@ -2448,6 +2832,7 @@ async fn run_voice_actor(
                             if !dictation_ready(&rt) { break; }
                             commands.reset();
                             dictation = Some(Dictation::default());
+                            dictation_capture = DictationCapture::Real;
                             pre_roll.clear();
                             vad_pcm.clear();
                             spk_audio.clear();
@@ -2461,12 +2846,9 @@ async fn run_voice_actor(
                         let was_speaking = playback.is_playing();
                         // Instant wake-word barge-in!
                         playback.interrupt(&tts_cancel);
-                        if !was_speaking && config.voice.cue_enabled {
-                            playback.push_immediate(&synthesize_cue(
-                                CueKind::CaptureStart,
-                                config.voice.cue_volume,
-                            ));
-                        }
+                        start_cue = if !was_speaking && config.voice.cue_enabled {
+                            StartCue::play(&playback, config.voice.cue_volume)
+                        } else { None };
                         capturing = true;
                         capture_grace_ms = if dictation.is_some() { 15000 } else { config.voice.wake_grace_ms };
                         follow_up_arm_at = None;
@@ -2480,6 +2862,7 @@ async fn run_voice_actor(
                         if let Some(v) = rt.vad.as_mut() {
                             v.reset();
                         }
+                        sync_speakers!();
                         let _ = events.send(VoiceEvent::PhaseChanged(VoicePhase::Capturing)).await;
                     }
                 }
@@ -2590,13 +2973,17 @@ async fn run_voice_actor(
                             if dictation.is_some() && quiet_samples >= 160 * 16 {
                                 commands.reset();
                             }
-                            if !speech_seen {
+                            let onset = !speech_seen;
+                            if onset {
                                 // Pre-roll already contains this hop and any queued samples.
                                 let end = pre_roll.len().saturating_sub(hop.len() + vad_pcm.len());
                                 command_audio.extend_from_slice(&pre_roll[..end]);
                             }
                             speech_seen = true;
                             quiet_samples = 0;
+                            if onset {
+                                sync_speakers!();
+                            }
                         } else if speech_seen {
                             quiet_samples += hop.len();
                         }
@@ -2680,6 +3067,10 @@ async fn run_voice_actor(
                                     dictation.as_mut().unwrap().previous = None;
                                     apply_segment(&mut dictation, Some(words), &config, &events, Boundary::Pause).await
                                 } else {
+                                    if matches!(boundary, Boundary::Finish | Boundary::Limit) {
+                                        capturing = false;
+                                        sync_speakers!();
+                                    }
                                     finish_segment(&mut dictation, &mut command_audio, &mut rt, &config, &events,
                                         boundary).await
                                 };
@@ -2695,10 +3086,13 @@ async fn run_voice_actor(
                                 pre_roll.clear();
                                 if done {
                                     capturing = false;
+                                    dictation_capture = DictationCapture::None;
                                     vad_pcm.clear();
+                                    sync_speakers!();
                                     let _ = events.send(VoiceEvent::PhaseChanged(VoicePhase::Listening)).await;
                                     break;
                                 }
+                                sync_speakers!();
                             }
                             continue;
                         }
@@ -2744,6 +3138,7 @@ async fn run_voice_actor(
                             pre_roll.clear();
                             command_audio.clear();
                             vad_pcm.clear();
+                            sync_speakers!();
                             let _ = events.send(VoiceEvent::SpeechStopRequested { phrase, draft: None }).await;
                             break;
                         }
@@ -2761,6 +3156,7 @@ async fn run_voice_actor(
                             info!("Wake capture expired without detected speech");
                             capturing = false;
                             command_audio.clear();
+                            sync_speakers!();
                             let _ = events
                                 .send(VoiceEvent::PhaseChanged(VoicePhase::Listening))
                                 .await;
@@ -2770,6 +3166,7 @@ async fn run_voice_actor(
                                 audio_ms = command_audio.len() / 16, "Voice capture ended");
                             ending_probe = None;
                             capturing = false;
+                            sync_speakers!();
                             if config.voice.cue_enabled && !playback.is_playing() {
                                 playback.push_immediate(&synthesize_cue(
                                     CueKind::CaptureEnd,

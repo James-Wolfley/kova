@@ -40,13 +40,12 @@ mod speed_test;
 mod system;
 mod tasks;
 mod turns;
+mod uninstall;
 use crate::voice_preview;
 #[cfg(any(target_os = "linux", windows))]
 mod update_page;
 mod providers;
-#[cfg(target_os = "linux")]
 mod onboarding;
-#[cfg(target_os = "linux")]
 mod greetings;
 use library::*;
 use panel::*;
@@ -56,7 +55,6 @@ use turns::*;
 
 type UiCommand = (ControlRequest, Option<InstalledSkills>);
 pub struct UiState {
-    #[cfg(target_os = "linux")]
     draft: onboarding::Draft,
     pub page: NavPage,
     pub compact_chat: bool,
@@ -196,7 +194,6 @@ impl Default for UiState {
         let remote_name = snap.config.tts.remote_voices.get(&remote_voice).cloned().unwrap_or_default();
         let custom_persona = snap.config.tts.custom_persona.clone();
         Self {
-            #[cfg(target_os = "linux")]
             draft: Default::default(),
             page: NavPage::General,
             compact_chat: false,
@@ -314,7 +311,6 @@ impl UiState {
     }
 
     fn send(&mut self, req: ControlRequest) {
-        #[cfg(target_os = "linux")]
         if self.draft.offline {
             if let ControlRequest::UpdateConfig { config } = req {
                 if self.snapshot.config.voice.input_device != config.voice.input_device {
@@ -330,7 +326,6 @@ impl UiState {
     }
 
     fn apply_snapshot(&mut self, snap: RuntimeSnapshot) {
-        #[cfg(target_os="linux")]
         if self.draft.offline { return; }
         let first = !self.connected_to_daemon;
         if first || self.snapshot.config.voice.stt_model != snap.config.voice.stt_model {
@@ -472,7 +467,6 @@ impl UiState {
             self.panel.library.refresh(&snap.config);
         }
         self.panel.sync(&snap, !self.connected_to_daemon && self.panel.wizard.is_none());
-        #[cfg(target_os = "linux")]
         if self.panel.wizard == Some(6) && !snap.config.panel.setup_pending {
             self.panel.wizard = None;
             self.page = if snap.config.dictation.mode == kova_core::dictation::Mode::Dictation {
@@ -567,7 +561,6 @@ fn run_window(paths: KovaPaths, compact_chat: bool) {
     });
     spec.poll = Some(|s, now, tx| {
         let mut changed = false;
-        #[cfg(target_os = "linux")]
         if s.draft.busy {
             s.draft.log_progress();
             tx.wake_at(now + 0.15);
@@ -667,12 +660,13 @@ fn run_window(paths: KovaPaths, compact_chat: bool) {
         "dev.kova.app"
     });
     let app = App::new(spec).color_scheme(ColorScheme::System);
+    #[cfg(windows)]
+    let app = app.on_window(crate::icon::apply);
     let handle = app.handle();
     let img_handle = handle.clone();
 
     let cmd_tx_init = cmd_tx.clone();
     let mut cmd_rx_slot = Some(cmd_rx);
-    #[cfg(target_os = "linux")]
     let (draft, gate) = onboarding::prepare(&paths);
     app.init(move || {
     let mut state = UiState {
@@ -693,7 +687,6 @@ fn run_window(paths: KovaPaths, compact_chat: bool) {
         }))),
         ..UiState::default()
     };
-    #[cfg(target_os = "linux")]
     if let Some((cfg, start)) = draft {
         onboarding::begin(&mut state, cfg, Some(start));
     }
@@ -705,12 +698,10 @@ fn run_window(paths: KovaPaths, compact_chat: bool) {
         };
         let handle = handle.clone();
         let paths = paths.clone();
-        #[cfg(target_os = "linux")]
         let gate = gate.clone();
         std::thread::Builder::new()
             .name("kova-ui-bridge".into())
             .spawn(move || {
-                #[cfg(target_os = "linux")]
                 if let Some(gate) = gate {
                     onboarding::discover(&paths, &handle);
                     if gate.lock().unwrap().recv().is_err() { return; }
@@ -720,7 +711,6 @@ fn run_window(paths: KovaPaths, compact_chat: bool) {
                     .enable_all()
                     .build()
                     .expect("tokio runtime for UI bridge");
-                #[cfg(target_os = "linux")]
                 let paths = KovaPaths::resolve();
                 rt.block_on(run_ui_bridge(paths, handle, cmd_rx));
             })
@@ -2924,7 +2914,6 @@ fn brain_page(state: &UiState, k: &Kit, overlays: &mut Vec<El>, mut page: El) ->
         return page;
     }
     let snap = &state.snapshot;
-    #[cfg(target_os="linux")]
     {
         page = page.child(section_card("", vec![panel::toggle(
             "Allow project tasks",
@@ -3353,6 +3342,38 @@ fn voice_page(state: &UiState, k: &Kit, overlays: &mut Vec<El>, mut page: El) ->
         .build(k, overlays);
 
     if state.panel.wizard.is_none() {
+        let mute_assistant = cfg.mute_speakers_assistant;
+        let mute_assistant_row = setting_row(
+            "Mute speakers for assistant",
+            "Mute other audio while you speak to Kova. Sound returns when you finish.",
+            Switch::new(mute_assistant)
+                .label("Mute speakers for assistant")
+                .hide_label()
+                .on_toggle(move |s: &mut UiState| {
+                    let mut next = s.snapshot.config.clone();
+                    next.mute_speakers_assistant = !mute_assistant;
+                    s.send(ControlRequest::UpdateConfig { config: next });
+                })
+                .build(k)
+                .key("mute-assistant-toggle"),
+            k,
+        );
+        let pause_assistant = cfg.pause_media_assistant;
+        let pause_assistant_row = setting_row(
+            "Pause media for assistant",
+            "Pause music and video while you speak. Resume when you finish.",
+            Switch::new(pause_assistant)
+                .label("Pause media for assistant")
+                .hide_label()
+                .on_toggle(move |s: &mut UiState| {
+                    let mut next = s.snapshot.config.clone();
+                    next.pause_media_assistant = !pause_assistant;
+                    s.send(ControlRequest::UpdateConfig { config: next });
+                })
+                .build(k)
+                .key("pause-assistant-toggle"),
+            k,
+        );
         page = page.child(section_card(
             "Output",
             vec![
@@ -3362,6 +3383,8 @@ fn voice_page(state: &UiState, k: &Kit, overlays: &mut Vec<El>, mut page: El) ->
                     voice_output_select,
                     k,
                 ),
+                mute_assistant_row,
+                pause_assistant_row,
             ],
             k,
         ));
@@ -3711,15 +3734,11 @@ fn voice_page(state: &UiState, k: &Kit, overlays: &mut Vec<El>, mut page: El) ->
         ));
     }
 
-    let bundled = cfg!(target_os = "linux")
-        && matches!(
+    let bundled = matches!(
             cfg.tts.backend,
             TtsBackendKind::Kokoro | TtsBackendKind::Orpheus
         );
-    #[cfg(target_os = "linux")]
     let playing = state.draft.playing;
-    #[cfg(not(target_os = "linux"))]
-    let playing = false;
     let greeting = TextEdit::new(voice_preview::line(snap));
     let recorded = bundled && !missing_tts.is_empty();
     let play_greeting = bundled
@@ -3747,7 +3766,6 @@ fn voice_page(state: &UiState, k: &Kit, overlays: &mut Vec<El>, mut page: El) ->
                 .disabled(playing || (!bundled && !missing_tts.is_empty()))
                 .variant(ButtonVariant::Contrast)
                 .on_press(move |s: &mut UiState| {
-                    #[cfg(target_os = "linux")]
                     if play_greeting {
                         return onboarding::play(s);
                     }
@@ -3919,7 +3937,9 @@ fn choose_input_model(s: &mut UiState, model: SttModel) {
 fn input_model_picker(state: &UiState, selected: SttModel, setup: bool) -> Select {
     let cfg = &state.snapshot.config;
     let recommended = recommendations::Advice::for_state(state).input();
-    let options = SttModel::ALL.into_iter().map(|model| {
+    let options = SttModel::ALL.into_iter()
+        .filter(|model| !cfg!(windows) || *model == SttModel::Sherpa)
+        .map(|model| {
         let spec = kova_core::find_model_spec(model.id()).expect("input model in catalog");
         let installed = if setup {
             spec.is_installed(&cfg.tts.models_dir)
@@ -4062,7 +4082,7 @@ fn ambient_page(state: &UiState, k: &Kit, overlays: &mut Vec<El>, mut page: El) 
             k,
         ));
     }
-    if cfg!(all(target_os = "linux", feature = "native-voice")) && state.panel.wizard.is_none() {
+    if cfg!(any(feature = "windows-voice", feature = "native-voice")) && state.panel.wizard.is_none() {
         page = page.child(recognition_card(state, k, overlays));
     }
     // Listening mode
@@ -5755,7 +5775,8 @@ fn preferences_page(state: &UiState, k: &Kit, overlays: &mut Vec<El>, mut page: 
         k,
     ));
 
-    general_controls(state, k, page)
+    let page = general_controls(state, k, page);
+    uninstall::controls(state, k, overlays, page)
 }
 
 // ---------------------------------------------------------------------------
@@ -6584,7 +6605,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg(target_os="linux")]
     fn setup_groups_audio_and_defers_install() {
         let mut state = preview_state(NavPage::General);
         state.snapshot.config.dictation.mode = kova_core::dictation::Mode::Assistant;
@@ -6687,6 +6707,128 @@ mod tests {
             rt.frame(0.);
             assert!(rt.find("setting-Remote voice").is_some());
             assert!(rt.find("setting-Add or rename voice").is_some());
+        }
+    }
+
+    #[test]
+    fn headless_speaker_mute_and_media_pause_controls_toggle_independently_and_render_screenshots() {
+        use rune::render::{Gpu, OFFSCREEN_FORMAT, Offscreen, Renderer, write_png};
+        let temp = tempfile::tempdir().unwrap();
+        let out = std::env::var_os("KOVA_MUTE_SHOTS").map(std::path::PathBuf::from)
+            .unwrap_or_else(|| temp.path().to_owned());
+        std::fs::create_dir_all(&out).unwrap();
+        let Gpu { device, queue, .. } = Gpu::headless();
+        let mut renderer = Renderer::new(&device, OFFSCREEN_FORMAT);
+        let size = (1120., 1400.);
+        let width = size.0 as u32;
+        let height = size.1 as u32;
+        for dark in [false, true] {
+            let theme = if dark { "dark" } else { "light" };
+            let initial = dark;
+
+            let mut state = preview_state(NavPage::Assistant);
+            let (tx, rx) = std_mpsc::channel();
+            state.cmd_tx = Some(tx);
+            state.snapshot.config.mute_speakers_assistant = initial;
+            state.snapshot.config.pause_media_assistant = !initial;
+            state.snapshot.config.mute_speakers_dictation = true;
+            state.snapshot.config.pause_media_dictation = false;
+            let text = rune::text::TextSystem::for_window(
+                rune_theme_opencode::FONTS,
+                rune_theme_opencode::FAMILIES,
+            );
+            let mut rt = rune::Runtime::with_text(
+                state,
+                view,
+                size,
+                rune::Env::new(dark, 1.),
+                text,
+            );
+            rt.frame(0.0);
+            rt.frame(0.016);
+            assert!(rt.find("setting-Mute speakers for assistant").is_some());
+            assert!(rt.find("mute-assistant-toggle").is_some());
+            assert!(rt.find("setting-Pause media for assistant").is_some());
+            assert!(rt.find("pause-assistant-toggle").is_some());
+            assert!(rt.find("setting-Mute speakers for dictation").is_none());
+            assert!(rt.find("setting-Pause media for dictation").is_none());
+            let target = Offscreen::new(&device, width, height);
+            renderer.render_runtime_to_offscreen(&device, &queue, &target, &mut rt);
+            write_png(
+                &out.join(format!("assistant-{theme}.png")),
+                width,
+                height,
+                &target.read(&device),
+            )
+            .unwrap();
+            tap(&mut rt, "mute-assistant-toggle");
+            let (ControlRequest::UpdateConfig { config }, _) = rx.try_recv().unwrap() else {
+                panic!()
+            };
+            assert_eq!(config.mute_speakers_assistant, !initial);
+            assert_eq!(config.pause_media_assistant, !initial);
+            assert!(config.mute_speakers_dictation);
+            assert!(!config.pause_media_dictation);
+            tap(&mut rt, "pause-assistant-toggle");
+            let (ControlRequest::UpdateConfig { config }, _) = rx.try_recv().unwrap() else {
+                panic!()
+            };
+            assert_eq!(config.mute_speakers_assistant, initial);
+            assert_eq!(config.pause_media_assistant, initial);
+            assert!(config.mute_speakers_dictation);
+            assert!(!config.pause_media_dictation);
+
+            let mut state = preview_state(NavPage::Dictation);
+            let (tx, rx) = std_mpsc::channel();
+            state.cmd_tx = Some(tx);
+            state.snapshot.config.mute_speakers_dictation = initial;
+            state.snapshot.config.pause_media_dictation = !initial;
+            state.snapshot.config.mute_speakers_assistant = true;
+            state.snapshot.config.pause_media_assistant = false;
+            let text = rune::text::TextSystem::for_window(
+                rune_theme_opencode::FONTS,
+                rune_theme_opencode::FAMILIES,
+            );
+            let mut rt = rune::Runtime::with_text(
+                state,
+                view,
+                size,
+                rune::Env::new(dark, 1.),
+                text,
+            );
+            rt.frame(0.0);
+            rt.frame(0.016);
+            assert!(rt.find("setting-Mute speakers for dictation").is_some());
+            assert!(rt.find("mute-dictation-toggle").is_some());
+            assert!(rt.find("setting-Pause media for dictation").is_some());
+            assert!(rt.find("pause-dictation-toggle").is_some());
+            assert!(rt.find("setting-Mute speakers for assistant").is_none());
+            assert!(rt.find("setting-Pause media for assistant").is_none());
+            let target = Offscreen::new(&device, width, height);
+            renderer.render_runtime_to_offscreen(&device, &queue, &target, &mut rt);
+            write_png(
+                &out.join(format!("dictation-{theme}.png")),
+                width,
+                height,
+                &target.read(&device),
+            )
+            .unwrap();
+            tap(&mut rt, "mute-dictation-toggle");
+            let (ControlRequest::UpdateConfig { config }, _) = rx.try_recv().unwrap() else {
+                panic!()
+            };
+            assert_eq!(config.mute_speakers_dictation, !initial);
+            assert_eq!(config.pause_media_dictation, !initial);
+            assert!(config.mute_speakers_assistant);
+            assert!(!config.pause_media_assistant);
+            tap(&mut rt, "pause-dictation-toggle");
+            let (ControlRequest::UpdateConfig { config }, _) = rx.try_recv().unwrap() else {
+                panic!()
+            };
+            assert_eq!(config.mute_speakers_dictation, initial);
+            assert_eq!(config.pause_media_dictation, initial);
+            assert!(config.mute_speakers_assistant);
+            assert!(!config.pause_media_assistant);
         }
     }
 

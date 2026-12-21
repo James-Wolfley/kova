@@ -9,7 +9,11 @@ use std::sync::{
     Arc,
     atomic::{AtomicU64, Ordering},
 };
-use std::{fs, path::Path, time::Duration};
+use std::{fs, time::Duration};
+use std::path::Path;
+#[cfg(windows)]
+#[path = "windows/install.rs"]
+pub(crate) mod windows;
 
 #[derive(Clone)]
 pub enum Connection {
@@ -202,11 +206,19 @@ pub async fn probe(
 }
 
 pub fn installer_entry(paths: &KovaPaths) -> bool {
-    !paths.is_portable()
-        && std::env::current_exe().is_ok_and(|p| {
-            p.file_name()
-                .is_some_and(|n| n.to_string_lossy().starts_with("kova-linux-"))
-        })
+    #[cfg(target_os = "linux")]
+    {
+        !paths.is_portable()
+            && std::env::current_exe().is_ok_and(|p| {
+                p.file_name()
+                    .is_some_and(|n| n.to_string_lossy().starts_with("kova-linux-"))
+            })
+    }
+    #[cfg(windows)]
+    {
+        std::env::var_os("KOVA_SETUP_SOURCE").is_some()
+            && (!paths.is_portable() || !paths.data_dir.parent().unwrap().join("app/kova.exe").is_file())
+    }
 }
 
 pub(crate) fn backup_settings(paths: &KovaPaths) -> Result<()> {
@@ -224,10 +236,11 @@ pub(crate) fn backup_settings(paths: &KovaPaths) -> Result<()> {
         .suffix(".zip")
         .tempfile_in(&dest)?;
     let mut archive = zip::ZipWriter::new(file.as_file_mut());
-    archive.start_file(
-        "config.toml",
-        zip::write::SimpleFileOptions::default().unix_permissions(0o600),
-    )?;
+    #[cfg(unix)]
+    let options = zip::write::SimpleFileOptions::default().unix_permissions(0o600);
+    #[cfg(not(unix))]
+    let options = zip::write::SimpleFileOptions::default();
+    archive.start_file("config.toml", options)?;
     let limit = 64 * 1024 * 1024;
     ensure!(
         std::io::copy(
@@ -250,7 +263,6 @@ pub(crate) fn backup_settings(paths: &KovaPaths) -> Result<()> {
     ensure!(check.by_name("config.toml").is_ok(), "Missing settings");
     // A failed connection can return here before any settings have changed.
     // Reuse only a byte-identical private archive from the previous attempt.
-    use std::os::unix::fs::PermissionsExt;
     let previous = fs::read_dir(&dest)?
         .flatten()
         .filter(|entry| entry.path() != file.path())
@@ -261,8 +273,7 @@ pub(crate) fn backup_settings(paths: &KovaPaths) -> Result<()> {
         })
         .filter_map(|entry| {
             let meta = entry.metadata().ok()?;
-            (meta.is_file() && meta.permissions().mode() & 0o077 == 0)
-                .then_some((meta.modified().ok()?, entry.path()))
+            private_backup(&meta).then_some((meta.modified().ok()?, entry.path()))
         })
         .max();
     if let Some((_, path)) = previous {
@@ -285,6 +296,17 @@ pub(crate) fn backup_settings(paths: &KovaPaths) -> Result<()> {
     }
     file.keep()?;
     Ok(())
+}
+
+#[cfg(unix)]
+fn private_backup(meta: &fs::Metadata) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    meta.is_file() && meta.permissions().mode() & 0o077 == 0
+}
+
+#[cfg(not(unix))]
+fn private_backup(meta: &fs::Metadata) -> bool {
+    meta.is_file()
 }
 
 impl Plan {
@@ -397,6 +419,7 @@ fn publish(path: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
 pub(crate) fn installer_binary() -> std::io::Result<std::path::PathBuf> {
     #[cfg(test)]
     if std::env::var_os("KOVA_INSTALL_CASE").is_some() {
@@ -405,6 +428,7 @@ pub(crate) fn installer_binary() -> std::io::Result<std::path::PathBuf> {
     std::env::current_exe()
 }
 
+#[cfg(target_os = "linux")]
 fn launcher(folder: &Path, data: &Path, source: &Path) -> Result<()> {
     let bin = folder.join("kova");
     if bin != source {
@@ -443,6 +467,7 @@ fn private_failure_details_are_never_shown() {
     assert!(text.contains("401") && !text.contains("private"));
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 #[ignore = "requires a running Rune OpenCode service on Linux"]
 async fn desktop_discovery_uses_running_cli_without_pairing() -> Result<()> {
@@ -461,6 +486,7 @@ async fn desktop_discovery_uses_running_cli_without_pairing() -> Result<()> {
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 #[ignore = "requires an isolated OpenCode service and disposable Kova directories"]
 async fn paired_install_retry_keeps_one_connection() -> Result<()> {
@@ -531,6 +557,7 @@ async fn link_check_does_not_redeem_and_rejects_old_servers() {
     }
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn setup_launcher_stays_in_the_selected_home() -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
@@ -654,6 +681,7 @@ fn wipe_personal(paths: &KovaPaths) -> Result<()> {
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn portable_setup_relocates_and_wipes_only_local_data() -> Result<()> {
     let tmp = tempfile::tempdir()?;
@@ -686,6 +714,7 @@ fn portable_setup_relocates_and_wipes_only_local_data() -> Result<()> {
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn portable_setup_refuses_an_occupied_folder() -> Result<()> {
     let tmp = tempfile::tempdir()?;
@@ -702,9 +731,13 @@ pub fn activate_portable(paths: &KovaPaths) -> Result<()> {
     if paths.is_portable() {
         return Ok(());
     }
-    use std::os::unix::fs::DirBuilderExt;
     if !root.exists() {
+        #[cfg(unix)]
+        use std::os::unix::fs::DirBuilderExt;
+        #[cfg(unix)]
         fs::DirBuilder::new().mode(0o700).create(root)?;
+        #[cfg(windows)]
+        fs::create_dir(root)?;
     }
     ensure!(
         root.symlink_metadata()?.is_dir() && root.read_dir()?.next().is_none(),
@@ -728,7 +761,7 @@ pub async fn install(
     if !paths.is_portable() {
         let current = kova_core::paths::Locations::installed();
         for (folder, old, name) in [
-            (&locations.bin, &current.bin, "kova"),
+            (&locations.bin, &current.bin, if cfg!(windows) { "kova.exe" } else { "kova" }),
             (&locations.settings, &paths.config_dir, "config.toml"),
             (&locations.chat, &current.chat, "chat.jsonl"),
         ] {
@@ -741,6 +774,7 @@ pub async fn install(
             !KovaPaths::beside(&locations.bin).is_portable(),
             "Choose an application folder without portable Kova."
         );
+        #[cfg(unix)]
         ensure!(
             !locations
                 .bin
@@ -749,6 +783,8 @@ pub async fn install(
             "Choose another application folder."
         );
     }
+    #[cfg(windows)]
+    windows::preflight(&paths, &locations)?;
     {
         report("Checking saved settings.");
         ensure!(
@@ -844,22 +880,29 @@ pub async fn install(
         }
         report("Saving settings.");
         plan.config.panel.setup_pending = true;
-        let mut destination = paths.clone();
-        if !paths.is_portable() {
-            destination.config_dir = locations.settings.clone();
-            ensure!(
-                destination.config_dir == paths.config_dir || !destination.config_file().exists(),
-                "The destination already has settings. Choose an empty settings folder."
-            );
-            report("Installing Kova and its application shortcut.");
-            launcher(
-                &locations.bin,
-                &dirs::data_local_dir().context("No application directory")?,
-                &installer_binary()?,
-            )?;
-        } else {
-            plan.config.make_portable(&paths);
-        }
+        let destination = {
+            let mut destination = paths.clone();
+            if !paths.is_portable() {
+                destination.config_dir = locations.settings.clone();
+                ensure!(
+                    destination.config_dir == paths.config_dir
+                        || !destination.config_file().exists(),
+                    "The destination already has settings. Choose an empty settings folder."
+                );
+                report("Installing Kova and its application shortcut.");
+                #[cfg(unix)]
+                launcher(
+                    &locations.bin,
+                    &dirs::data_local_dir().context("No application directory")?,
+                    &installer_binary()?,
+                )?;
+            } else {
+                plan.config.make_portable(&paths);
+            }
+            destination
+        };
+        #[cfg(windows)]
+        windows::deploy(&destination, &locations)?;
         plan.config.save(&destination)?;
         if !paths.is_portable() {
             publish(
@@ -878,20 +921,28 @@ pub async fn install(
             crate::daemon::replace_chat_log(&destination.chat_log(), &entries)?;
         }
         report("Starting Kova. If startup fails, try running only while open.");
-        let foreground = plan.config.panel.foreground_only;
-        let p = destination;
-        tokio::task::spawn_blocking(move || {
-            if foreground {
-                if !p.is_portable() && service::is_enabled() {
-                    service::set_enabled(false)?;
+        #[cfg(target_os = "linux")]
+        {
+            let foreground = plan.config.panel.foreground_only;
+            let p = destination;
+            tokio::task::spawn_blocking(move || {
+                if foreground {
+                    if !p.is_portable() && service::is_enabled() {
+                        service::set_enabled(false)?;
+                    }
+                    service::start_foreground(&p)
+                } else {
+                    service::set_enabled(true)?;
+                    service::start_service(&p)
                 }
-                service::start_foreground(&p)
-            } else {
-                service::set_enabled(true)?;
-                service::start_service(&p)
-            }
-        })
-        .await??;
+            })
+            .await??;
+        }
+        #[cfg(windows)]
+        {
+            let p = destination;
+            tokio::task::spawn_blocking(move || service::start_foreground(&p)).await??;
+        }
     }
     report("Checking the microphone, speech models and selected connections.");
     let deadline = tokio::time::Instant::now() + Duration::from_secs(60);

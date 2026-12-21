@@ -102,6 +102,7 @@ pub(super) struct Panel {
     pub back: Option<NavPage>,
     pub library: Library,
     pub system: SystemState,
+    pub uninstall: uninstall::State,
     #[cfg(any(target_os = "linux", windows))]
     pub updates: update_page::State,
     pub notice_due: Option<f64>,
@@ -326,6 +327,8 @@ const SEARCH: &[(NavPage, &str, &str)] = &[
     (Ambient, "Listening mode", "wake word ambient always-on assistant"),
     #[cfg(all(target_os = "linux", feature = "native-voice"))]
     (Ambient, "Input model", "speech recognition parakeet unified nemotron sherpa processor vulkan cpu"),
+    #[cfg(feature = "windows-voice")]
+    (Ambient, "Input model", "speech recognition parakeet sherpa cpu"),
     (Diagnostics, "Record diagnostics", "listening logging recording"),
     (Diagnostics, "Gatekeeper dataset", "training data transcripts"),
     (Ambient, "Activation", "wake sensitivity cue phrases"),
@@ -402,10 +405,7 @@ const SEARCH: &[(NavPage, &str, &str)] = &[
 pub(super) fn panel_body(state: &UiState, k: &Kit, overlays: &mut Vec<El>, width: f32, _height: f32) -> El {
     let mut body = col().grow(1.).min_w(0.).h_full();
     if let Some(step) = state.panel.wizard {
-        #[cfg(target_os = "linux")]
         return body.child(onboarding::wizard(state, step, k, overlays, _height));
-        #[cfg(not(target_os = "linux"))]
-        return body.child(wizard(state, step, k, overlays));
     }
     if state.page != Chat {
         body = body

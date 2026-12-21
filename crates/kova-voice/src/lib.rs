@@ -1,5 +1,9 @@
 #[cfg(windows)]
 mod wasapi;
+#[cfg(windows)]
+pub use wasapi::{Capture as WasapiCapture, Playback as WasapiPlayback};
+mod audio_control;
+mod media_control;
 pub mod capture;
 pub mod cue;
 pub mod ending;

@@ -42,7 +42,6 @@ mod linux {
 use linux::*;
 
 pub const DOWNLOAD_BYTES: u64 = ARCHIVE_BYTES;
-#[cfg(target_os = "linux")]
 pub const DOWNLOAD_URL: &str = URL;
 #[cfg(any(windows, test))]
 mod win {

@@ -72,7 +72,13 @@ class Privacy(unittest.TestCase):
         (scripts / "cargo").write_text("""#!/bin/bash
 set -eu
 [[ $PWD == /src && $HOME == /build && $USER == builder && $(id -un) == builder ]]
-[[ -z ${UNRELATED_PRIVATE_VALUE:-} && ! -e .git && ! -e target ]]
+[[ -z ${UNRELATED_PRIVATE_VALUE:-} && ! -e .git ]]
+if [[ -n ${KOVA_LINUX_NOTICES:-} ]]; then
+    [[ $(cat "$KOVA_LINUX_NOTICES") == reviewed ]]
+    [[ ! -e target/notices/linux-vulkan/private ]]
+else
+    [[ ! -e target ]]
+fi
 [[ $(cat "$KOVA_REVIEWED_LIB_DIR/libonnxruntime.a") == linux ]]
 [[ ! -e $KOVA_REVIEWED_LIB_DIR/private ]]
 [[ $* == 'build --release --locked -p kova-app' ]]
@@ -89,8 +95,10 @@ set -eu
 mkdir -p target/packages
 python3 - <<'PY'
 import zipfile
-with zipfile.ZipFile("target/packages/kova-windows-x64-vulkan.zip", "w") as z:
+from pathlib import Path
+with zipfile.ZipFile("target/packages/kova-windows-x64.zip", "w") as z:
     z.writestr("kova.exe", b"MZ fixture")
+Path("target/packages/kova-windows-x64.exe").write_bytes(b"MZ fixture setup")
 PY
 """)
         for name in ("cargo", "cross-windows.sh"):
@@ -124,6 +132,10 @@ PY
         error = self.run_command(build, "linux", "--forbid", "main.cpp", success=False)
         self.assertIn("additional identifier", error)
         self.assertFalse((out / "linux-vulkan/kova").exists())
+        notices = self.root / "target/notices/linux-vulkan"
+        notices.mkdir(parents=True)
+        (notices / "THIRD-PARTY-NOTICES.txt").write_text("reviewed")
+        (notices / "private").write_text("unrelated")
         self.run_command(build, "linux")
         binary = out / "linux-vulkan/kova"
         self.assertIn(subprocess.check_output([binary]).strip(), (b"main.cpp", b"./main.cpp"))
@@ -131,8 +143,15 @@ PY
         notices.mkdir(parents=True)
         (notices / "THIRD-PARTY-NOTICES.txt").write_text("reviewed")
         (notices / "private").write_text("unrelated")
+        error = self.run_command(build, "windows", "vulkan", "--forbid", "fixture setup",
+                                 success=False)
+        self.assertIn("additional identifier", error)
+        self.assertFalse((out / "windows-vulkan/kova-windows-x64.exe").exists())
+        self.assertFalse((out / "windows-vulkan/kova-windows-x64.zip").exists())
         self.run_command(build, "windows", "vulkan")
-        self.assertTrue(zipfile.is_zipfile(out / "windows-vulkan/kova-windows-x64-vulkan.zip"))
+        self.assertTrue(zipfile.is_zipfile(out / "windows-vulkan/kova-windows-x64.zip"))
+        self.assertEqual((out / "windows-vulkan/kova-windows-x64.exe").read_bytes(),
+                         b"MZ fixture setup")
 
 
 if __name__ == "__main__":

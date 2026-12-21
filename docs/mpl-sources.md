@@ -30,17 +30,19 @@ to overwrite a stage. Use `--output DIR` for a separate parent directory.
 2. `scripts/combine-notices.py` appends `MPL-SOURCES.txt` verbatim to the distributed third-party notices
    before packaging and signing. Include the notice with Linux and every
    Windows variant. Keep the existing native and Rust attributions.
-3. Stage all three files alongside the binaries for the matching `vX.Y.Z`
-   tag. `scripts/release.py` checks the embedded notice, both platform copies
+3. Provide all three inputs to staging for the matching `vX.Y.Z` tag.
+   Publish only the source archive alongside the builds and manifests.
+   `scripts/release.py` checks the embedded notice, both platform copies
    and the SHA-256 of every archived source file against a pinned inventory.
    When dependencies change, review the complete source diff before updating
    `MPL_TREE`. Its input is the original `SHA256SUMS` without the first line
    for the versioned notice. Check the
    repository and tag in the notice. Publish the source before offering the
    binaries. Keep access available to recipients.
-4. In a clean directory, download all three assets without credentials using
-   the release URL in the notice. Compare the hashes with the trusted release
-   records. Substitute the actual tag below and verify the contents.
+4. In a clean directory, download the archive without credentials using
+   the release URL in the notice. Copy `MPL-SHA256SUMS` and `MPL-SOURCES.txt`
+   from the trusted build records into this directory. Substitute the actual
+   tag below and verify the contents.
 
 ```sh
 tag=v0.1.0

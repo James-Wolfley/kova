@@ -11,7 +11,7 @@ use std::{
 };
 
 const EXE: &str = "kova.exe";
-const REQUIRED: [&str; 5] = [
+pub(crate) const REQUIRED: [&str; 5] = [
     EXE,
     "onnxruntime.dll",
     "onnxruntime_providers_shared.dll",
@@ -21,7 +21,7 @@ const REQUIRED: [&str; 5] = [
 const DOC: &str = "windows.md";
 const LICENSE: &str = "LICENSE";
 const NOTICES: &str = "THIRD-PARTY-NOTICES.txt";
-const DATA: [&str; 3] = [DOC, LICENSE, NOTICES];
+pub(crate) const DATA: [&str; 3] = [DOC, LICENSE, NOTICES];
 type Files = BTreeMap<String, String>;
 
 #[cfg(windows)]
@@ -109,7 +109,9 @@ mod running {
 #[cfg(windows)]
 pub use running::remember_executable;
 #[cfg(windows)]
-pub(super) use running::{ensure_current, installed, recovery_path, running_root};
+pub(crate) use running::ensure_current;
+#[cfg(windows)]
+pub(super) use running::{installed, recovery_path, running_root};
 
 // Resolve the directory only. During a swap kova.exe may have no public name.
 pub(super) fn installation_id(root: &Path) -> Result<String> {
@@ -290,7 +292,7 @@ fn receipt(dir: &Path, root: &Path) -> Result<Receipt> {
     Ok(record)
 }
 
-fn folder_name(name: &str, prefix: &str) -> bool {
+pub(crate) fn folder_name(name: &str, prefix: &str) -> bool {
     name.strip_prefix(prefix)
         .is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric()))
 }

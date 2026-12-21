@@ -1,0 +1,3 @@
+// Resource id 1 is both the executable's Explorer icon and the icon loaded by
+// `src/windows/icon.rs` at runtime for windows' title bars and taskbars.
+1 ICON "kova.ico"

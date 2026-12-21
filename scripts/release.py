@@ -31,9 +31,10 @@ FEED = "https://github.com/James-Wolfley/kova/releases/latest/download"
 LINUX = "linux-x86_64"
 WINDOWS = "windows-x86_64-vulkan"
 LINUX_TEXTS = (Path("LICENSE"), Path("target/notices/linux-vulkan") / package.NOTICES)
+WINDOWS_EXE = Path("target/public/windows-vulkan/kova-windows-x64.exe")
 INPUTS = {
     LINUX: Path("target/public/linux-vulkan/kova"),
-    WINDOWS: Path("target/public/windows-vulkan/kova-windows-x64-vulkan.zip"),
+    WINDOWS: Path("target/public/windows-vulkan/kova-windows-x64.zip"),
 }
 STABLE = re.compile(r"(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2}")
 VERSION = re.compile(STABLE.pattern + r"(?:-(alpha|beta|dev|rc)\.(0|[1-9][0-9]*))?")
@@ -168,6 +169,26 @@ def check_contents(path, markers, pin=None, version=None, target=None):
             raise ValueError(f"Missing public Vulkan feed in {path.name}")
 
 
+def check_windows_setup(path, archive_path, markers):
+    check_contents(path, markers)
+    size = path.stat().st_size
+    if size <= package.FOOTER.size:
+        raise ValueError(f"Invalid Windows setup executable: {path.name}")
+    with path.open("rb") as exe, archive_path.open("rb") as archive:
+        if exe.read(2) != b"MZ":
+            raise ValueError(f"Invalid Windows setup executable: {path.name}")
+        exe.seek(-package.FOOTER.size, 2)
+        magic, offset, length = package.FOOTER.unpack(exe.read(package.FOOTER.size))
+        if (magic != package.FOOTER_MAGIC or not 0 < offset < size
+                or not 0 < length <= 2 * 1024**3 or length != archive_path.stat().st_size
+                or offset + length + package.FOOTER.size != size):
+            raise ValueError(f"Invalid Windows setup footer: {path.name}")
+        exe.seek(offset)
+        while chunk := archive.read(1024 * 1024):
+            if exe.read(len(chunk)) != chunk:
+                raise ValueError(f"Windows setup payload mismatch: {path.name}")
+
+
 def check_windows(path, version, pin, markers):
     required = {"kova.exe", "windows.md", *package.RUNTIME, *package.TEXT_LIMITS}
     with path.open("rb") as src:
@@ -284,8 +305,8 @@ def stage(args):
             raise ValueError("Expected unique sha256sum lines")
         hashes[name] = sha
     tag = f"v{args.version}"
-    if set(hashes) != set(map(str, (*INPUTS.values(), *LINUX_TEXTS, *mpl_files(tag)))):
-        raise ValueError("Expected checksums for both Vulkan builds, Linux license files and MPL sources")
+    if set(hashes) != set(map(str, (*INPUTS.values(), WINDOWS_EXE, *LINUX_TEXTS, *mpl_files(tag)))):
+        raise ValueError("Expected checksums for both Vulkan builds, Windows setup, Linux license files and MPL sources")
     out = ROOT / "target" / "releases" / tag
     if out.exists() or out.is_symlink():
         raise ValueError(f"Stage already exists: {out}")
@@ -305,7 +326,7 @@ def stage(args):
             check_contents(text, markers)
         verified = {}
         for target, source in INPUTS.items():
-            artifact = staged / (f"kova-{target}" if target == LINUX else source.name)
+            artifact = staged / ("kova-linux-x64" if target == LINUX else source.name)
             original = ROOT / source
             if original.is_symlink() or not original.is_file() or original.samefile(key):
                 raise ValueError(f"Expected regular release artifact: {source}")
@@ -317,18 +338,37 @@ def stage(args):
                 check_contents(artifact, markers, pin, target=LINUX)
                 if linux_version(artifact) != (target, args.version):
                     raise ValueError("Wrong Linux target or version")
+                expected = b"\n".join((staged / path.name).read_bytes() for path in LINUX_TEXTS)
+                if subprocess.check_output([artifact, "licenses"]) != expected:
+                    raise ValueError("Wrong bundled Linux licenses")
             else:
                 check_contents(artifact, markers)
                 check_windows(artifact, args.version, pin, markers)
             verified[target] = artifact, sha
+        exe_source = ROOT / WINDOWS_EXE
+        if exe_source.is_symlink() or not exe_source.is_file() or exe_source.samefile(key):
+            raise ValueError(f"Expected regular release artifact: {WINDOWS_EXE}")
+        exe_artifact = staged / WINDOWS_EXE.name
+        shutil.copyfile(exe_source, exe_artifact)
+        exe_sha = digest(exe_artifact, 1024 + 64)
+        if hashes[str(WINDOWS_EXE)] != exe_sha:
+            raise ValueError(f"Verified checksum mismatch: {WINDOWS_EXE}")
+        check_windows_setup(exe_artifact, verified[WINDOWS][0], markers)
         stage_sources(staged, tag, hashes, key, markers)
+        # Both downloads carry their notices. The source archive contains its
+        # own notice and full SHA256SUMS. Keep the review inputs off GitHub.
+        for path in (*LINUX_TEXTS, *mpl_files(tag)[1:]):
+            (staged / path.name).unlink()
         # Never use the signing key until every package has passed review checks.
         for target, (artifact, sha) in verified.items():
             url = f"{DOWNLOAD}/{tag}/{artifact.name}"
             envelope = sign(key, target, args.version, artifact.stat().st_size, sha, url, args.days)
             (staged / f"kova-{target}.json").write_text(envelope + "\n")
         staged.rename(out)
-    print(f"Upload the nine files in {out.relative_to(ROOT)} manually to GitHub release {tag}")
+    print(f"Upload the six files in {out.relative_to(ROOT)} to GitHub release {tag}")
+    print("Use these GitHub asset labels for the legacy updater filenames:")
+    for target, platform in ((LINUX, "Linux"), (WINDOWS, "Windows")):
+        print(f'"kova-{target}.json#Update metadata ({platform})"')
 
 
 def main():

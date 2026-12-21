@@ -37,7 +37,30 @@ the Windows test machine. Use the ZIP hash recorded on the build machine.
 ```
 
 The script extracts the ZIP into a temporary directory and sets private Kova
-paths and mute state. It tests the three wizard routes headlessly, then sends
-the dictation finish request to the packaged daemon and checks a restart.
+paths and mute state. It tests the three wizard routes headlessly, checks
+that setup blocks background startup, and verifies that a settings update
+cannot bypass setup, even after restarting the daemon.
 The test shares the Windows session. It leaves startup registration and
 shortcuts alone. A second daemon cannot bind an occupied MCP port.
+
+## Uninstall and reinstall
+
+Use a disposable copy of the app. Set `KOVA_CONFIG_DIR`, `KOVA_DATA_DIR`,
+`KOVA_STATE_DIR` and `KOVA_RUNTIME_DIR` to fresh directories in a test folder
+for every launch. Keep a test file outside these directories. On Linux,
+also isolate `HOME` and the XDG directories. Avoid an existing portable marker.
+Directory overrides skip login and desktop integration. Test those separately
+in a disposable OS account with the default paths.
+
+1. Complete Dictation setup with **Only while Kova is open**. Record the
+   settings hash and installed models.
+2. Open **System → Preferences → Uninstall Kova**. Review the default
+   **Keep my data** option. Check the paths, uninstall and close the result.
+   Verify the executable is gone and the settings hash and models match.
+3. Restore only the app files. Confirm Kova opens directly in Dictation.
+   Choose **Delete my Kova data**. Verify the button remains disabled
+   until you acknowledge deletion. Check all paths before proceeding.
+4. Close the result. Verify no test process, app files, test credentials,
+   models or Windows `KovaRemove-*` helper remain. Check the outside file.
+5. Restore the app files again. Complete **Start fresh**, close Kova
+   and reopen it. Check that setup completed and the new models load.

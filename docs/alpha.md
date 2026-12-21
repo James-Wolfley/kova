@@ -7,9 +7,10 @@ Provider usage may cost money.
 
 ## Windows x64
 
-1. Download `kova-windows-x64-vulkan.zip` from [Releases](https://github.com/James-Wolfley/kova/releases). NVIDIA users can use the same ZIP. Update your graphics driver first.
-2. Check the ZIP before opening it. With [7-Zip](https://www.7-zip.org/) installed, right-click the ZIP, choose **Show more options** if needed, then **CRC SHA → SHA-256**. Compare the letters and numbers with the SHA-256 value beside the download on GitHub. Ignore upper and lower case. Stop if the value is missing or different.
-3. Choose **Extract All** and use a permanent folder you can write to. Keep the DLLs beside `kova.exe`. Open `kova.exe`.
+1. Choose **Windows x64** under **Download** on the [release page](https://github.com/James-Wolfley/kova/releases). The file is `kova-windows-x64.exe`. Update your graphics driver first.
+2. In PowerShell, open your download folder and run `Get-FileHash .\kova-windows-x64.exe`. Compare the result with the SHA-256 value beside the download on GitHub. Ignore upper and lower case. Stop if the value is missing or different.
+3. Open the program. Choose **Installed** to add Kova to the Start menu or **Portable** to keep it with its data. For portable use, move the download to a writable folder before starting setup.
+4. Choose when Kova should run. Check your microphone on **Listening and voice**, review the downloads and licenses, then select **Install**. Select **Continue to Kova** when verification finishes.
 
 Windows may warn about the unsigned publisher. Keep security protections enabled. If Windows blocks the app, stop there. If it reports a missing Visual C++ runtime, install [Microsoft's x64 runtime](https://aka.ms/vs/17/release/vc_redist.x64.exe) and reopen Kova.
 
@@ -17,10 +18,12 @@ Windows may warn about the unsigned publisher. Keep security protections enabled
 
 This build needs glibc 2.44 or newer and the Vulkan loader. Check your distribution's package manager for glibc or libc6 and for vulkan-loader or libvulkan1.
 
-1. Download `kova-linux-x86_64`, `LICENSE` and `THIRD-PARTY-NOTICES.txt` from the same release.
+1. Choose **Linux x64** under **Download** on the [release page](https://github.com/James-Wolfley/kova/releases). The file is `kova-linux-x64`.
 2. Use a checksum app such as **GtkHash** to open the downloaded program. Choose **Hash** and compare its SHA-256 value with GitHub's. Stop if it differs or is missing.
-3. Right-click `kova-linux-x86_64`, choose **Properties → Permissions** and allow it to run as a program. Double-click it and choose **Run**.
+3. Right-click `kova-linux-x64`, choose **Properties → Permissions** and allow it to run as a program. Double-click it and choose **Run**.
 4. Choose an installed or portable setup. On **Listening and voice**, check the recommended models and test your microphone. Review the download sizes and licenses before selecting **Install**.
+
+To read the bundled license and third-party notices, run `./kova-linux-x64 licenses` in your download folder.
 
 ## Try a conversation
 

@@ -73,7 +73,9 @@ class ReleaseTests(unittest.TestCase):
         subprocess.run(["cc", "-x", "c", "-", "-o", self.binary], text=True, check=True,
                        input=f'#include <stdio.h>\nconst char pin[]="{self.pin}";\n'
                              f'const char feed[]="{r.FEED}/kova-{r.LINUX}.json";\n'
-                             'int main(){puts("kova 1.2.3");}\n')
+                             'int main(int argc,char **argv){if(argc==2 && argv[1][0]==\'l\')'
+                             f'puts("Kova license\\nLinux license texts\\n{self.access.strip()}");'
+                             'else puts("kova 1.2.3");}\n')
         from native_inputs import WINDOWS
         pins = self.root / "target/native/windows/SHA256SUMS"
         pins.parent.mkdir(parents=True)
@@ -122,10 +124,25 @@ class ReleaseTests(unittest.TestCase):
             for name, data in (files | (extra or {})).items():
                 if data is not None:
                     archive.writestr(name, data)
+        self.setup_exe()
+
+    def setup_exe(self):
+        archive = self.root / r.INPUTS[r.WINDOWS]
+        stub = bytearray(64)
+        stub[:2] = b"MZ"
+        stub[60:64] = (64).to_bytes(4, "little")
+        stub = bytes(stub) + b"PE\0\0\x64\x86" + b"\0" * 64
+        path = self.root / r.WINDOWS_EXE
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("wb") as output:
+            output.write(stub)
+            output.write(archive.read_bytes())
+            output.write(r.package.FOOTER.pack(r.package.FOOTER_MAGIC, len(stub), archive.stat().st_size))
 
     def hashes(self):
         self.args.checksums.write_text("".join(
-            f"{r.digest(self.root / path)}  {path}\n" for path in (*r.INPUTS.values(), *r.LINUX_TEXTS, *self.mpl)
+            f"{r.digest(self.root / path)}  {path}\n"
+            for path in (*r.INPUTS.values(), r.WINDOWS_EXE, *r.LINUX_TEXTS, *self.mpl)
         ))
 
     def verify(self, envelope):
@@ -160,23 +177,69 @@ class ReleaseTests(unittest.TestCase):
         with patch.object(r.package, "imports", imports), patch("builtins.print"):
             r.stage(self.args)
         self.assertEqual({p.name for p in self.out.iterdir()}, {
-            "kova-linux-x86_64", "kova-linux-x86_64.json",
-            "kova-windows-x64-vulkan.zip", "kova-windows-x86_64-vulkan.json",
-            "LICENSE", "THIRD-PARTY-NOTICES.txt",
-            *(p.name for p in self.mpl),
+            "kova-linux-x64", "kova-linux-x86_64.json",
+            "kova-windows-x64.exe", "kova-windows-x64.zip",
+            "kova-windows-x86_64-vulkan.json", self.mpl[0].name,
         })
-        for source in r.LINUX_TEXTS:
-            self.assertEqual((self.out / source.name).read_bytes(), (self.root / source).read_bytes())
+        self.assertEqual((self.out / "kova-windows-x64.exe").read_bytes(),
+                         (self.root / r.WINDOWS_EXE).read_bytes())
+        self.assertEqual(subprocess.check_output([self.out / "kova-linux-x64", "licenses"]),
+                         b"\n".join((self.root / p).read_bytes() for p in r.LINUX_TEXTS))
         for target, path in r.INPUTS.items():
             manifest = self.out / f"kova-{target}.json"
             payload = self.verify(json.loads(manifest.read_bytes()))
-            artifact = self.out / ("kova-linux-x86_64" if target == r.LINUX else path.name)
+            artifact = self.out / ("kova-linux-x64" if target == r.LINUX else path.name)
             self.assertEqual(payload["target"], target)
             self.assertEqual(payload["url"], f"{r.DOWNLOAD}/v1.2.3/{artifact.name}")
             self.assertEqual(payload["sha256"], r.digest(artifact))
             self.assertEqual(payload["size"], artifact.stat().st_size)
         with self.assertRaisesRegex(ValueError, "already exists"):
             r.stage(self.args)
+
+    def test_windows_setup_required_and_scanned(self):
+        exe = self.root / r.WINDOWS_EXE
+        original = exe.read_bytes()
+        with patch.object(r, "sign") as sign, patch.object(r.package, "runtime_files"):
+            self.args.checksums.write_text("".join(
+                line for line in self.args.checksums.read_text().splitlines(True)
+                if not line.endswith(f"  {r.WINDOWS_EXE}\n")
+            ))
+            with self.assertRaisesRegex(ValueError, "Expected checksums"):
+                r.stage(self.args)
+            self.hashes()
+            exe.write_bytes(original + b"\0")
+            with self.assertRaisesRegex(ValueError, "checksum"):
+                r.stage(self.args)
+            exe.write_bytes(b"MZ PrivateBuilder" + original[2:])
+            self.hashes()
+            with self.assertRaisesRegex(ValueError, "Private path"):
+                r.stage(self.args)
+            exe.write_bytes(b"MZ " + self.key.read_bytes() + original[70:])
+            self.hashes()
+            with self.assertRaisesRegex(ValueError, "Private key"):
+                r.stage(self.args)
+            sign.assert_not_called()
+        self.assertFalse(self.out.exists())
+
+    def test_windows_setup_matches_verified_zip(self):
+        exe = self.root / r.WINDOWS_EXE
+        original = exe.read_bytes()
+        with exe.open("rb") as source:
+            source.seek(-r.package.FOOTER.size, 2)
+            _, offset, _ = r.package.FOOTER.unpack(source.read(r.package.FOOTER.size))
+        with patch.object(r, "sign") as sign, patch.object(r.package, "runtime_files"):
+            changed = bytearray(original)
+            changed[offset] ^= 0xff
+            exe.write_bytes(changed)
+            self.hashes()
+            with self.assertRaisesRegex(ValueError, "payload mismatch"):
+                r.stage(self.args)
+            exe.write_bytes(original[:-1] + bytes([original[-1] ^ 0xff]))
+            self.hashes()
+            with self.assertRaisesRegex(ValueError, "setup footer"):
+                r.stage(self.args)
+            sign.assert_not_called()
+        self.assertFalse(self.out.exists())
 
     def test_mpl_required_before_signing(self):
         with patch.object(r, "sign") as sign, patch.object(r.package, "runtime_files"):
@@ -194,6 +257,10 @@ class ReleaseTests(unittest.TestCase):
 
     def test_linux_notices_required_before_signing(self):
         with patch.object(r, "sign") as sign:
+            self.notices.write_text("different reviewed text\n" + self.access)
+            self.hashes()
+            with self.assertRaisesRegex(ValueError, "Wrong bundled Linux licenses"):
+                r.stage(self.args)
             self.notices.write_text("unreviewed change")
             with self.assertRaisesRegex(ValueError, "checksum"):
                 r.stage(self.args)

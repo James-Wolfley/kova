@@ -114,7 +114,7 @@ def main():
     if args.build == "linux":
         if args.zip:
             parser.error("--zip requires Windows")
-    elif not args.zip or args.zip.name != f"kova-windows-x64-{args.build.removeprefix('windows-')}.zip":
+    elif not args.zip or args.zip.name != "kova-windows-x64.zip":
         parser.error("provide the matching Windows cross-build --zip")
     try:
         output = combine(args)

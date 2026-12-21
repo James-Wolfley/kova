@@ -4,6 +4,18 @@ This changelog tracks changes after [v0.1.0](https://github.com/James-Wolfley/ko
 
 ## Unreleased
 
+## [0.5.0](https://github.com/James-Wolfley/kova/releases/tag/v0.5.0) · Dev · 2026-12-20
+
+- Hear the full start sound before Kova mutes your speakers. Recording still starts immediately.
+- Choose whether to mute speakers, pause media, or do both while speaking to the assistant or recording dictation. All four switches start off. Kova skips players that don't identify the track and resumes playback only if the same track is still paused.
+- Mute speakers affects only the default playback device on Linux and Windows. Your microphone and individual app volumes stay unchanged.
+
+- Uninstall Kova from **System → Preferences** on Linux and Windows. Keep your data for a reinstall or review and permanently remove local Kova data, including downloaded models and saved credentials.
+
+- Download `kova-windows-x64.exe` or `kova-linux-x64`. Windows setup handles the runtime libraries automatically. Both downloads include the license and third-party notices.
+- Choose installed or portable setup on Windows and Linux. Change folders for the app, settings, models and chat, then review estimated disk space before downloading. Closing unfinished setup stops the processes it started.
+- Windows shows the Kova icon in File Explorer, the title bar and the taskbar.
+
 ## [0.4.0](https://github.com/James-Wolfley/kova/releases/tag/v0.4.0) · Dev · 2026-12-20
 
 - Say "I'm done Kova" to submit a voice request without waiting for silence. Kova keeps the phrase in reported speech like "Tell Sam I'm done Kova". You can change the phrase or clear it in settings.

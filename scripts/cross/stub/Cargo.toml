@@ -1,0 +1,24 @@
+[package]
+name = "kova-setup"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[[bin]]
+name = "kova-setup"
+path = "src/main.rs"
+
+# Keep the bootstrap stub independent from the main Kova workspace.
+[workspace]
+
+[dependencies]
+tempfile = "3"
+zip = { version = "9", default-features = false, features = ["deflate"] }
+
+[profile.release]
+strip = true
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"

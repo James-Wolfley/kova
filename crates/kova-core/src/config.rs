@@ -1222,6 +1222,18 @@ pub struct KovaConfig {
     pub output_mode: OutputMode,
     pub chat_width: ChatWidth,
     pub show_tool_summary: bool,
+    /// Mute other audio while the assistant is capturing speech.
+    #[serde(default)]
+    pub mute_speakers_assistant: bool,
+    /// Mute other audio while recording dictation.
+    #[serde(default)]
+    pub mute_speakers_dictation: bool,
+    /// Pause media playback while the assistant is capturing speech.
+    #[serde(default)]
+    pub pause_media_assistant: bool,
+    /// Pause media playback while recording dictation.
+    #[serde(default)]
+    pub pause_media_dictation: bool,
     pub overlay: OverlayConfig,
     pub vocabulary: Vec<VocabEntry>,
     pub autostart: bool,
@@ -1244,6 +1256,10 @@ impl Default for KovaConfig {
             output_mode: OutputMode::Both,
             chat_width: ChatWidth::Normal,
             show_tool_summary: true,
+            mute_speakers_assistant: false,
+            mute_speakers_dictation: false,
+            pause_media_assistant: false,
+            pause_media_dictation: false,
             overlay: OverlayConfig::default(),
             vocabulary: vec![
                 VocabEntry {
@@ -1275,6 +1291,52 @@ fn listening_defaults_respect_saved_choices() {
             let saved = KovaConfig::parse_file(&raw).unwrap().voice;
             assert_eq!((saved.cue_enabled, saved.echo_cancel), (cue, echo));
         }
+    }
+}
+
+#[test]
+fn speaker_mute_and_media_pause_options_default_false_and_round_trip_independently() {
+    let legacy = KovaConfig::parse_file("[voice]\ncue_enabled = true").unwrap();
+    assert!(
+        !legacy.mute_speakers_assistant
+            && !legacy.mute_speakers_dictation
+            && !legacy.pause_media_assistant
+            && !legacy.pause_media_dictation
+    );
+    for (assistant, dictation, pause_assistant, pause_dictation) in [
+        (true, false, false, false),
+        (false, true, false, false),
+        (true, true, false, false),
+        (false, false, true, false),
+        (false, false, false, true),
+        (false, false, true, true),
+        (true, true, true, true),
+    ] {
+        let raw = format!(
+            "mute_speakers_assistant = {assistant}\nmute_speakers_dictation = {dictation}\n\
+             pause_media_assistant = {pause_assistant}\npause_media_dictation = {pause_dictation}"
+        );
+        let saved = KovaConfig::parse_file(&raw).unwrap();
+        assert_eq!(
+            (
+                saved.mute_speakers_assistant,
+                saved.mute_speakers_dictation,
+                saved.pause_media_assistant,
+                saved.pause_media_dictation,
+            ),
+            (assistant, dictation, pause_assistant, pause_dictation)
+        );
+        let encoded = toml::to_string_pretty(&saved).unwrap();
+        let reloaded = KovaConfig::parse_file(&encoded).unwrap();
+        assert_eq!(
+            (
+                reloaded.mute_speakers_assistant,
+                reloaded.mute_speakers_dictation,
+                reloaded.pause_media_assistant,
+                reloaded.pause_media_dictation,
+            ),
+            (assistant, dictation, pause_assistant, pause_dictation)
+        );
     }
 }
 

@@ -233,7 +233,6 @@ pub(crate) async fn start(cli: &Path) -> Result<String> {
     endpoint(&status).context("No local OpenCode service found. Use a pairing link instead.")
 }
 
-#[cfg(target_os = "linux")]
 pub(crate) async fn verify_running(cli: &Path, base: &str) -> Result<()> {
     let version = run(cli, &["--version"])
         .await

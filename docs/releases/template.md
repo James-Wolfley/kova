@@ -4,8 +4,8 @@ Describe the most useful change in one sentence. Mention any required action her
 
 ## Download
 
-- [Windows x64](https://github.com/James-Wolfley/kova/releases/download/vVERSION/kova-windows-x64-vulkan.zip): Choose **Extract All**, then open **Kova** in the extracted folder.
-- [Linux x64](https://github.com/James-Wolfley/kova/releases/download/vVERSION/kova-linux-x86_64): Follow the [installation guide](https://github.com/James-Wolfley/kova/blob/vVERSION/docs/alpha.md#linux-x64).
+- [Windows x64](https://github.com/James-Wolfley/kova/releases/download/vVERSION/kova-windows-x64.exe): Open the program and choose installed or portable setup.
+- [Linux x64](https://github.com/James-Wolfley/kova/releases/download/vVERSION/kova-linux-x64): Follow the [installation guide](https://github.com/James-Wolfley/kova/blob/vVERSION/docs/alpha.md#linux-x64).
 
 ## What's new
 

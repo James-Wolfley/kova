@@ -56,7 +56,6 @@ mod settings;
 mod providers;
 mod housekeeping;
 mod managed;
-#[cfg(target_os = "linux")]
 pub(crate) use managed::switch as select_setup_brain;
 mod dictation;
 use kova_core::dictation::Mode as VoiceMode;
@@ -586,6 +585,15 @@ fn mute_survives_restart_until_explicitly_cleared() {
 impl DaemonCore {
     pub async fn run(paths: KovaPaths) -> Result<()> {
         let mut config = KovaConfig::load(&paths)?;
+        let (window_tx, mut window_rx) = tokio::sync::oneshot::channel();
+        let window_owned = std::env::var_os("KOVA_WINDOW_PIPE").is_some();
+        if window_owned {
+            std::thread::spawn(move || {
+                use std::io::Read;
+                let _ = std::io::stdin().read(&mut [0u8]);
+                let _ = window_tx.send(());
+            });
+        }
         #[cfg(all(windows, feature = "ui", feature = "windows-voice"))]
         if !paths.config_file().exists() {
             config.tts.backend = crate::ui::initial_windows_voice();
@@ -595,7 +603,9 @@ impl DaemonCore {
         let memory = managed::notebook(&paths, managed::selected(&config))?;
         #[cfg(any(target_os = "linux", windows))]
         crate::updates::start_scheduler(paths.clone());
-        config.autostart = service::is_enabled();
+        if !cfg!(windows) || !config.panel.setup_pending {
+            config.autostart = service::is_enabled();
+        }
 
         let (voice_ev_tx, mut voice_ev_rx) = mpsc::channel::<VoiceEvent>(64);
         let (oc_ev_tx, mut oc_ev_rx) = mpsc::channel::<OpenCodeEvent>(128);
@@ -780,6 +790,9 @@ impl DaemonCore {
         }
 
         // Start the local control API.
+        if window_owned && window_rx.try_recv().is_ok() {
+            return Ok(());
+        }
         serve_ipc(&paths, core.clone()).await?;
 
         // Connect all saved OpenCode servers and start their SSE watchers.
@@ -934,19 +947,24 @@ impl DaemonCore {
         });
 
         info!("Kova daemon ready");
-        let (window_tx, window_rx) = tokio::sync::oneshot::channel();
-        let window_owned = std::env::var_os("KOVA_WINDOW_PIPE").is_some();
-        if window_owned {
-            std::thread::spawn(move || {
-                use std::io::Read;
-                let _ = std::io::stdin().read(&mut [0u8]);
-                let _ = window_tx.send(());
-            });
-        }
-
         // Wait for either Ctrl-C/SIGTERM or IPC Quit.
+        let window_closed = async {
+            let _ = window_rx.await;
+            #[cfg(windows)]
+            {
+                // Setup always starts with a lifetime pipe. Only the final
+                // confirmation can let a background daemon outlive its UI.
+                let keep_running = {
+                    let inner = core.inner.read().await;
+                    service::keep_running_after_close(&inner.config)
+                };
+                if keep_running {
+                    std::future::pending::<()>().await;
+                }
+            }
+        };
         tokio::select! {
-            _ = window_rx, if window_owned => {}
+            _ = window_closed, if window_owned => {}
             result = wait_for_sigterm() => {
                 result?;
                 info!("Received SIGTERM; shutting down Kova daemon");
@@ -1001,11 +1019,11 @@ impl DaemonCore {
         {
             let should_run_overlay = {
                 let inner = self.inner.read().await;
-                inner.config.overlay.enabled
+                !(cfg!(windows) && inner.config.panel.setup_pending) && (inner.config.overlay.enabled
                     || inner.config.overlay.toggle_hotkey.is_some()
                     || !inner.config.panel.shortcuts.is_empty()
                     || inner.overlay_pinned
-                    || inner.preview_overlay.is_some()
+                    || inner.preview_overlay.is_some())
             };
             let has_display = cfg!(windows) ||
                 std::env::var_os("WAYLAND_DISPLAY").is_some() || std::env::var_os("DISPLAY").is_some();
@@ -3590,6 +3608,7 @@ impl McpBackend for DaemonCore {
             if let Some(sts) = args.get("show_tool_summary").and_then(Value::as_bool) {
                 inner.config.show_tool_summary = sts;
             }
+            settings::apply_flat_speaker_mute(&args, &mut inner.config);
             if let Some(v) = args.get("overlay_enabled").and_then(Value::as_bool) {
                 inner.config.overlay.enabled = v;
                 if !v {
@@ -4434,12 +4453,24 @@ impl DaemonCore {
         }
         let mut cfg = inner.config.clone();
         cfg.panel.setup_pending = false;
+        #[cfg(windows)]
+        let previous = service::login_command();
+        #[cfg(windows)]
+        if let Err(error) = service::set_enabled(cfg.autostart) {
+            return ControlResponse::Error { message: format!("Could not set startup at login: {error}") };
+        }
         if cfg.save(&self.paths).is_err() {
+            #[cfg(windows)]
+            if let Err(error) = service::restore_login(previous) {
+                return ControlResponse::Error { message: format!("Could not save setup or restore startup at login: {error}") };
+            }
             return ControlResponse::Error { message: "Could not save setup. Check disk space and try again.".into() };
         }
         inner.config = cfg.clone();
         inner.setup_armed = false;
         drop(inner);
+        #[cfg(windows)]
+        self.sync_overlay_process().await;
         self.voice.update_config(cfg).await;
         self.publish_snapshot().await;
         self.ok_snap(None)
@@ -4607,6 +4638,12 @@ impl ControlHandler for DaemonCore {
                         return ControlResponse::Error { message: "Brain changed. Refresh Settings.".into() };
                     }
                     config.inactive_brain = inner.config.inactive_brain.clone();
+                    config.panel.setup_pending = inner.config.panel.setup_pending;
+                    #[cfg(windows)]
+                    {
+                        config.panel.foreground_only = inner.config.panel.foreground_only;
+                        config.autostart = inner.config.autostart;
+                    }
                     if let Err(e) = managed::validate(&config, &self.paths).and_then(|_| Ok(config.save(&self.paths)?)) {
                         return ControlResponse::Error { message: e.to_string() };
                     }
@@ -4951,6 +4988,12 @@ impl ControlHandler for DaemonCore {
                 self.ok_snap(Some("Reloading models".into()))
             }
             ControlRequest::SetAutostart { enabled } => {
+                if self.paths.is_portable() {
+                    return ControlResponse::Error { message: "Portable Kova runs only while open.".into() };
+                }
+                if self.inner.read().await.config.panel.setup_pending {
+                    return ControlResponse::Error { message: "Finish setup before changing startup.".into() };
+                }
                 if let Err(e) = service::set_enabled(enabled) {
                     return ControlResponse::Error {
                         message: e.to_string(),
