@@ -6,6 +6,12 @@ stay on Dev until the maintainer explicitly approves a stable release.
 Kova checks GitHub Releases only when you request a check or enable a schedule.
 Open **System → Updates** to choose a channel, check for updates or restore the last build.
 
+You can also ask Kova to check for updates in Chat or by voice. To install,
+say or type **Install Kova 0.6.2**, replacing the example with the exact
+version Kova found. If the version changes, check again before confirming.
+Kova uses the same updater as the Control Panel and leaves your channel and
+schedule alone. Quit and reopen Kova to run the new version.
+
 | Channel | What you get |
 | --- | --- |
 | Release | GitHub's latest stable release for your platform. |

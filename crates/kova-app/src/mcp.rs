@@ -68,6 +68,7 @@ pub trait McpBackend: Send + Sync + 'static {
     async fn list_screens(&self, session: &str) -> Result<Value, String>;
     async fn capture_screen(&self, session: &str, target: String) -> Result<Vec<McpContentBlock>, String>;
     async fn read_clipboard(&self, session: &str) -> Result<Vec<McpContentBlock>, String>;
+    async fn self_update(&self, session: &str, action: &str) -> Result<String, String>;
     async fn get_settings(&self) -> Result<Value, String>;
     async fn update_settings(&self, args: Value) -> Result<Value, String>;
     async fn list_inventory(
@@ -420,6 +421,15 @@ async fn dispatch_brain_tool(
             #[cfg(not(feature = "ui"))]
             Err("This build has no Control Panel.".into())
         }
+        "self_update" => {
+            let action = args["action"].as_str().ok_or("Missing update action")?;
+            if args.as_object().map(|o| o.len()) != Some(1)
+                || !matches!(action, "status" | "check" | "install")
+            {
+                return Err("Use only status, check or install.".into());
+            }
+            backend.self_update(brain()?, action).await.map(|s| json_to_blocks(json!(s)))
+        }
         "get_settings" => backend.get_settings().await.map(json_to_blocks),
         "diagnostic_logs" => crate::diagnostics::recent(args).await.map(json_to_blocks),
         "update_settings" => backend.update_settings(args).await.map(json_to_blocks),
@@ -766,6 +776,11 @@ fn brain_tool_schemas() -> Value {
                 "properties": {"navigate":{"type":"string","minLength":1,"maxLength":256,"description":"Setting or path, e.g. microphone level or Assistant.OpenCode.Connections. Returns only matching UI routes and prerequisites. Try fewer keywords if empty."}}
             }
         }),
+        json!({
+            "name":"self_update",
+            "description":"Manage Kova itself on the selected channel. Use status for the running version. Check first. If the user wants to update and a newer version is available, ask them to say or type 'Install Kova <version>' with the exact version. Only then use install. Report the result. Never quit, restart or use shell commands.",
+            "inputSchema":{"type":"object","additionalProperties":false,"required":["action"],"properties":{"action":{"type":"string","enum":["status","check","install"]}}}
+        }),
         update_settings_schema(),
         json!({
             "name": "list_inventory",
@@ -960,6 +975,9 @@ mod tests {
         async fn get_settings(&self) -> Result<Value, String> {
             Ok(json!({ "ok": true }))
         }
+        async fn self_update(&self, session: &str, action: &str) -> Result<String, String> {
+            Ok(format!("{session}:{action}"))
+        }
         async fn update_settings(&self, args: Value) -> Result<Value, String> {
             Ok(args)
         }
@@ -1126,7 +1144,14 @@ mod tests {
     async fn mcp_lists_brain_and_worker_tools() {
         let brain = brain_tool_schemas();
         let tools = brain.as_array().unwrap();
-        assert_eq!(tools.len(), 26);
+        assert_eq!(tools.len(), 27);
+        let check = json!({"action":"check"});
+        assert!(dispatch_worker_tool(&DummyBackend, "self_update", check.clone(), None).await.is_err());
+        assert!(dispatch_brain_tool(&DummyBackend, "self_update", check.clone(), None).await.is_err());
+        assert!(dispatch_brain_tool(&DummyBackend, "self_update", check, Some("brain")).await.is_ok());
+        for args in [json!({"action":"rollback"}), json!({"action":"install","confirmed":true})] {
+            assert!(dispatch_brain_tool(&DummyBackend, "self_update", args, Some("brain")).await.is_err());
+        }
         assert_eq!(tools.iter().filter(|s| s["name"] == "list_screens").count(), 1);
         assert!(dispatch_worker_tool(&DummyBackend, "list_screens", json!({}), None).await.is_err());
         assert_eq!(worker_tool_schemas().as_array().unwrap().len(), 3);

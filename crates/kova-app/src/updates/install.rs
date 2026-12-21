@@ -72,12 +72,18 @@ fn replace(file: NamedTempFile, path: &Path) -> Result<()> {
 
 // Name the receipt after the replacement so an interrupted update cannot
 // destroy the rollback path for the still-installed executable.
-pub(super) fn apply(
+#[cfg(test)]
+pub(super) fn apply(dir: &Path, path: &Path, current: &File, release: &Release, input: impl Read) -> Result<()> {
+    apply_guarded(dir, path, current, release, input, || Ok(()))
+}
+
+pub(super) fn apply_guarded(
     dir: &Path,
     path: &Path,
     current: &File,
     release: &Release,
     input: impl Read,
+    authorize: impl FnOnce() -> Result<()>,
 ) -> Result<()> {
     let mut stage = NamedTempFile::new_in(path.parent().unwrap())?;
     ensure!(
@@ -89,6 +95,7 @@ pub(super) fn apply(
     let previous = copy_hash(current, &mut backup, current.metadata()?.len())?;
     ensure!(previous != release.sha256, "Release has identical binary");
     backup.as_file().sync_all()?;
+    authorize()?;
     backup.persist(dir.join(format!("backup-{previous}")))?;
     super::write_atomic(
         dir,
@@ -168,6 +175,8 @@ mod tests {
         assert!(apply(dir, &path, &running, &release, wrong.as_slice()).is_err());
         release.sha256 = expected;
         assert!(apply(dir, &path, &running, &release, wrong.as_slice()).is_err());
+        assert_eq!(fs::read(&path)?, b"old");
+        assert!(apply_guarded(dir, &path, &File::open(&path)?, &release, binary.as_slice(), || anyhow::bail!("cancelled")).is_err());
         assert_eq!(fs::read(&path)?, b"old");
         apply(dir, &path, &running, &release, binary.as_slice())?;
         assert_ne!(running.metadata()?.ino(), path.metadata()?.ino());

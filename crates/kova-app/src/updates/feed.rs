@@ -348,10 +348,14 @@ mod tests {
         portable::remember_executable();
         portable::apply(&dir, &root, &release, fs::File::open(zip)?)?;
         assert_ne!(digest(&exe)?, old);
+        // Rollback is available only after first-run setup has completed.
+        let config = temp.path().join("config");
+        fs::create_dir_all(&config)?;
+        fs::write(config.join("config.toml"), "[panel]\nsetup_pending = false\n")?;
         let status = Command::new(&exe)
             .current_dir(&root)
             .env("KOVA_STATE_DIR", &state)
-            .env("KOVA_CONFIG_DIR", temp.path().join("config"))
+            .env("KOVA_CONFIG_DIR", &config)
             .env("KOVA_RUNTIME_DIR", temp.path().join("runtime"))
             .env("KOVA_DATA_DIR", temp.path().join("data"))
             .args(["update", "status"])
@@ -365,7 +369,7 @@ mod tests {
             Command::new(&exe)
                 .current_dir(&root)
                 .env("KOVA_STATE_DIR", state)
-                .env("KOVA_CONFIG_DIR", temp.path().join("config"))
+                .env("KOVA_CONFIG_DIR", &config)
                 .env("KOVA_RUNTIME_DIR", temp.path().join("runtime"))
                 .env("KOVA_DATA_DIR", temp.path().join("data"))
                 .args(["update", "rollback"])

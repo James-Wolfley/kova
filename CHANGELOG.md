@@ -4,6 +4,11 @@ This changelog tracks changes after [v0.1.0](https://github.com/James-Wolfley/ko
 
 ## Unreleased
 
+## [0.6.1](https://github.com/James-Wolfley/kova/releases/tag/v0.6.1) · Dev · 2026-12-21
+
+- Ask Kova to check for updates. Say or type “Install Kova” followed by the exact version to confirm. Kova uses the same signed downloads as System → Updates.
+- After restarting into an update, Kova shows the running version instead of asking you to restart again.
+
 ## [0.6.0](https://github.com/James-Wolfley/kova/releases/tag/v0.6.0) · Dev · 2026-12-21
 
 - Quitting Kova closes Chat and the Control Panel on Linux and Windows. Windows with unsaved work stay open.

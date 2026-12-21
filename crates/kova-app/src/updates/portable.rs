@@ -473,7 +473,12 @@ fn move_file(src: &Path, dst: &Path) -> std::io::Result<()> {
     fs::rename(src, dst)
 }
 
+#[cfg(test)]
 pub(super) fn apply(dir: &Path, root: &Path, release: &Release, input: impl Read) -> Result<()> {
+    apply_guarded(dir, root, release, input, || Ok(()))
+}
+
+pub(super) fn apply_guarded(dir: &Path, root: &Path, release: &Release, input: impl Read, authorize: impl FnOnce() -> Result<()>) -> Result<()> {
     let stage = tempfile::Builder::new()
         .prefix(".kova-stage-")
         .tempdir_in(root)?;
@@ -501,6 +506,7 @@ pub(super) fn apply(dir: &Path, root: &Path, release: &Release, input: impl Read
         previous,
         current,
     };
+    authorize()?;
     let name = format!("previous-{}", record.current[EXE]);
     write_atomic(dir, &name, &serde_json::to_vec(&record)?)?;
     ensure!(now() < release.expires, "Release expired during download");
@@ -690,6 +696,8 @@ mod tests {
             assert!(apply(dir, root, &release, &zip[..]).is_err());
             assert_eq!(inventory(root)?, old);
             release.expires = u64::MAX;
+            assert!(apply_guarded(dir, root, &release, &zip[..], || anyhow::bail!("cancelled")).is_err());
+            assert_eq!(inventory(root)?, old);
             apply(dir, root, &release, &zip[..])?;
             let record = receipt(dir, root)?;
             assert_eq!(inventory(root)?, record.current);

@@ -172,7 +172,29 @@ fn write_atomic(dir: &Path, name: &str, bytes: &[u8]) -> Result<()> {
 }
 
 pub fn status(paths: &KovaPaths) -> Result<Status> {
-    status_in(&state_dir(paths)?)
+    let mut state = status_in(&state_dir(paths)?)?;
+    state.refresh_message(env!("CARGO_PKG_VERSION"));
+    Ok(state)
+}
+
+impl Status {
+    fn refresh_message(&mut self, running: &str) {
+        if self.message == format!("Installed Kova {running}. Select Quit Kova and reopen the app.") {
+            self.message = format!("Kova {running} is running.");
+        }
+    }
+}
+
+#[test]
+fn restart_notice_tracks_running_version() {
+    let mut state = Status {
+        message: "Installed Kova 0.6.1. Select Quit Kova and reopen the app.".into(),
+        ..Status::default()
+    };
+    state.refresh_message("0.6.0");
+    assert!(state.message.contains("Quit"));
+    state.refresh_message("0.6.1");
+    assert_eq!(state.message, "Kova 0.6.1 is running.");
 }
 
 fn status_in(dir: &Path) -> Result<Status> {
@@ -197,6 +219,14 @@ pub fn run(paths: &KovaPaths, action: Action) -> Result<String> {
 
 // Manual and scheduled operations share the same lock, policy and verifier.
 fn execute(paths: &KovaPaths, action: Option<Action>) -> Result<String> {
+    guarded(paths, action, &|_| Ok(()))
+}
+
+pub(crate) fn guarded(
+    paths: &KovaPaths,
+    action: Option<Action>,
+    authorize: &dyn Fn(&Version) -> Result<()>,
+) -> Result<String> {
     #[cfg(windows)]
     ensure!(
         std::env::var_os("KOVA_SETUP_SOURCE").is_none(),
@@ -300,7 +330,7 @@ fn execute(paths: &KovaPaths, action: Option<Action>) -> Result<String> {
             state.last_attempt = now();
             state.message = "Check started".into();
             state.save(&dir)?;
-            let result = check(&dir, matches!(action, Action::Apply), state.channel);
+            let result = check(&dir, matches!(action, Action::Apply), state.channel, authorize);
             state.message = match &result {
                 Ok(message) => message.clone(),
                 Err(e) => format!("Update failed: {e}"),
@@ -314,7 +344,7 @@ fn execute(paths: &KovaPaths, action: Option<Action>) -> Result<String> {
     }
 }
 
-fn check(dir: &Path, apply: bool, channel: Channel) -> Result<String> {
+fn check(dir: &Path, apply: bool, channel: Channel, authorize: &dyn Fn(&Version) -> Result<()>) -> Result<String> {
     #[cfg(windows)]
     install::ensure_current()?;
     let Some(release) = Feed::configured()?.latest(channel)? else {
@@ -337,12 +367,13 @@ fn check(dir: &Path, apply: bool, channel: Channel) -> Result<String> {
     if !apply {
         return Ok(format!("Kova {version} is available"));
     }
+    authorize(version)?;
     let path = install::installed()?;
     let input = feed::download(&release.url, release.size, 600)?;
     #[cfg(target_os = "linux")]
-    install::apply(dir, &path, &File::open("/proc/self/exe")?, &release, input)?;
+    install::apply_guarded(dir, &path, &File::open("/proc/self/exe")?, &release, input, || authorize(version))?;
     #[cfg(windows)]
-    install::apply(dir, &path, &release, input)?;
+    install::apply_guarded(dir, &path, &release, input, || authorize(version))?;
     Ok(format!(
         "Installed Kova {version}. Select Quit Kova and reopen the app."
     ))

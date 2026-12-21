@@ -371,7 +371,7 @@ def stage(args):
             envelope = sign(key, target, args.version, artifact.stat().st_size, sha, url, args.days)
             (staged / f"kova-{target}.json").write_text(envelope + "\n")
         staged.rename(out)
-    print(f"Upload the six files in {out.relative_to(ROOT)} to GitHub release {tag}")
+    print(f"Upload the {len(list(out.iterdir()))} files in {out.relative_to(ROOT)} to GitHub release {tag}")
     print("Use these GitHub asset labels for the legacy updater filenames:")
     for target, platform in ((LINUX, "Linux"), (WINDOWS, "Windows")):
         print(f'"kova-{target}.json#Update metadata ({platform})"')

@@ -599,6 +599,7 @@ impl DispatchGuard<'_> {
 // Only user turns require delivery. Background notices have no implicit output.
 #[derive(Default)]
 struct Delivery {
+    update_confirmation: Option<semver::Version>,
     origin: kova_voice::support::Origin,
     // V2 tools carry a session ID, but no inbox ID. Keep exactly one prompt
     // eligible for output until its own idle marker, including across a nudge.
@@ -640,7 +641,9 @@ impl Delivery {
 
     fn new(turn: u64, mode: OutputMode, text: &str) -> Self {
         let silent = !mode.speaks_aloud() || wants_text_only(text);
-        Self { turn: Some(turn), chat: silent || mode == OutputMode::Both, voice: !silent, silent, ..Self::default() }
+        let update_confirmation = text.trim().trim_end_matches(['.', '!']).to_ascii_lowercase()
+            .strip_prefix("install kova ").and_then(|v| semver::Version::parse(v).ok());
+        Self { turn: Some(turn), update_confirmation, chat: silent || mode == OutputMode::Both, voice: !silent, silent, ..Self::default() }
     }
 
     fn take_voice(&mut self) -> bool {
@@ -693,6 +696,15 @@ impl Delivery {
         self.diagnostic(DeliveryStep::Nudge);
         self.duplicate_replies = 0;
         Some(message)
+    }
+}
+
+#[test]
+fn self_update_requires_exact_user_confirmation() {
+    let confirm = |s| Delivery::new(1, OutputMode::Both, s).update_confirmation;
+    assert_eq!(confirm("Install Kova 0.6.2.").unwrap().to_string(), "0.6.2");
+    for s in ["yes", "check for updates", "don't install Kova 0.6.2", "install Kova 0.6.2?", "install Kova latest"] {
+        assert!(confirm(s).is_none());
     }
 }
 
@@ -4004,6 +4016,36 @@ impl McpBackend for DaemonCore {
                 "Clipboard is currently empty.".into(),
             )]),
         }
+    }
+
+    async fn self_update(&self, session: &str, action: &str) -> Result<String, String> {
+        use crate::updates::{self, Action};
+        let (inbox, command, expected) = {
+            let mut inner = self.inner.write().await;
+            let inbox = inner.delivery.owner(Some(session))
+                .filter(|_| inner.delivery.turn.is_some() && !inner.turn_stopped && !inner.dictation.status.active)
+                .ok_or("Updates require a current Kova user turn.")?.to_owned();
+            let (command, expected) = match action {
+                "status" => (Action::Status, None),
+                "check" => (Action::Check, None),
+                "install" => (Action::Apply, Some(inner.delivery.update_confirmation.take()
+                    .ok_or("Ask the user to say or type 'Install Kova <version>' with the available version.")?)),
+                _ => return Err("Unknown update action.".into()),
+            };
+            (inbox, command, expected)
+        };
+        let paths = self.paths.clone();
+        let inner = self.inner.clone();
+        let session = session.to_owned();
+        tokio::task::spawn_blocking(move || {
+            updates::guarded(&paths, Some(command), &|version| {
+                anyhow::ensure!(expected.as_ref() == Some(version), "Version changed. Check again and confirm the new version.");
+                let state = inner.blocking_read();
+                anyhow::ensure!(!state.turn_stopped && !state.dictation.status.active
+                    && state.delivery.owner(Some(&session)) == Some(inbox.as_str()), "Update cancelled.");
+                Ok(())
+            }).map_err(|e| e.to_string())
+        }).await.map_err(|_| "Update task interrupted.".to_owned())?
     }
 
     async fn get_settings(&self) -> Result<Value, String> {
